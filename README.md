@@ -23,7 +23,8 @@ cargo install --path .
 ### Homebrew (macOS / Linux)
 
 ```bash
-brew install --build-from-source Formula/evento.rb
+brew tap gratluri/evento https://github.com/gratluri/evento
+brew install evento
 ```
 
 ### Docker Compose (Local Postgres or External Postgres)

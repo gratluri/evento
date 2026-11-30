@@ -24,6 +24,7 @@ cargo install --path .
 
 ```bash
 brew tap gratluri/evento https://github.com/gratluri/evento
+brew trust gratluri/evento
 brew install evento
 ```
 

@@ -1,4 +1,5 @@
 use crate::engine::config::parse_duration;
+use crate::engine::state::ContextChange;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -23,12 +24,73 @@ pub struct VuContext {
     pub clients: ProtocolClients,
 }
 
+/// Masks sensitive keys (passwords, tokens, secrets, auth headers, cookies) as `"[REDACTED]"`.
+#[must_use]
+pub fn redact_map(map: &HashMap<String, String>) -> HashMap<String, String> {
+    map.iter()
+        .map(|(k, v)| {
+            let lower = k.to_ascii_lowercase();
+            if SENSITIVE_KEY_FRAGMENTS
+                .iter()
+                .any(|frag| lower.contains(frag))
+            {
+                (k.clone(), "[REDACTED]".to_string())
+            } else {
+                (k.clone(), v.clone())
+            }
+        })
+        .collect()
+}
+
+/// Computes only added, modified, and removed context keys between `before` and `after`.
+#[must_use]
+pub fn compute_context_diff(
+    before: &HashMap<String, String>,
+    after: &HashMap<String, String>,
+) -> HashMap<String, ContextChange> {
+    let mut diff = HashMap::new();
+    for (k, after_val) in after {
+        match before.get(k) {
+            None => {
+                diff.insert(
+                    k.clone(),
+                    ContextChange::Added {
+                        value: after_val.clone(),
+                    },
+                );
+            }
+            Some(before_val) if before_val != after_val => {
+                diff.insert(
+                    k.clone(),
+                    ContextChange::Modified {
+                        before: before_val.clone(),
+                        after: after_val.clone(),
+                    },
+                );
+            }
+            _ => {}
+        }
+    }
+    for (k, before_val) in before {
+        if !after.contains_key(k) {
+            diff.insert(
+                k.clone(),
+                ContextChange::Removed {
+                    before: before_val.clone(),
+                },
+            );
+        }
+    }
+    diff
+}
+
 const SENSITIVE_KEY_FRAGMENTS: &[&str] = &[
     "password",
     "secret",
     "token",
     "authorization",
     "api_key",
+    "api-key",
     "cookie",
 ];
 
@@ -102,20 +164,7 @@ impl VuContext {
     /// Returns a copy of `variables` with sensitive values masked for safe persistence.
     #[must_use]
     pub fn redacted_variables(&self) -> HashMap<String, String> {
-        self.variables
-            .iter()
-            .map(|(k, v)| {
-                let lower = k.to_ascii_lowercase();
-                if SENSITIVE_KEY_FRAGMENTS
-                    .iter()
-                    .any(|frag| lower.contains(frag))
-                {
-                    (k.clone(), "[REDACTED]".to_string())
-                } else {
-                    (k.clone(), v.clone())
-                }
-            })
-            .collect()
+        redact_map(&self.variables)
     }
 
     pub fn evaluate_boolean_rule(
@@ -439,5 +488,49 @@ mod tests {
         assert!(ctx.evaluate_boolean_rule("json.amount >= 150", &resp));
         assert!(ctx.evaluate_boolean_rule("header['X-Idempotency-Key'] exists", &resp));
         assert!(!ctx.evaluate_boolean_rule("header['X-Missing'] exists", &resp));
+    }
+
+    #[test]
+    fn test_redact_headers_and_compute_context_diff() {
+        let mut hdrs = HashMap::new();
+        hdrs.insert("Authorization".to_string(), "Bearer secret-abc".to_string());
+        hdrs.insert("X-Api-Key".to_string(), "key-123".to_string());
+        hdrs.insert("Content-Type".to_string(), "application/json".to_string());
+        let redacted = redact_map(&hdrs);
+        assert_eq!(redacted.get("Authorization").unwrap(), "[REDACTED]");
+        assert_eq!(redacted.get("X-Api-Key").unwrap(), "[REDACTED]");
+        assert_eq!(redacted.get("Content-Type").unwrap(), "application/json");
+
+        let mut before = HashMap::new();
+        before.insert("unchanged".to_string(), "same".to_string());
+        before.insert("total".to_string(), "200".to_string());
+        before.insert("temp".to_string(), "gone".to_string());
+
+        let mut after = HashMap::new();
+        after.insert("unchanged".to_string(), "same".to_string());
+        after.insert("total".to_string(), "175".to_string());
+        after.insert("orderId".to_string(), "ord-99".to_string());
+
+        let diff = compute_context_diff(&before, &after);
+        assert!(!diff.contains_key("unchanged"));
+        assert_eq!(
+            diff.get("orderId"),
+            Some(&ContextChange::Added {
+                value: "ord-99".to_string()
+            })
+        );
+        assert_eq!(
+            diff.get("total"),
+            Some(&ContextChange::Modified {
+                before: "200".to_string(),
+                after: "175".to_string()
+            })
+        );
+        assert_eq!(
+            diff.get("temp"),
+            Some(&ContextChange::Removed {
+                before: "gone".to_string()
+            })
+        );
     }
 }

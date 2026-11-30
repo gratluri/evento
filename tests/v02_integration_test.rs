@@ -3,7 +3,7 @@ use evento::dsl::dsl_parser::TestPlan;
 use evento::engine::compiler::Compiler;
 use evento::engine::config::StorageConfig;
 use evento::engine::manager::RunManager;
-use evento::engine::state::{RunState, StepResult, StepStatus};
+use evento::engine::state::{ContextChange, RunState, StepResult, StepStatus};
 use evento::engine::storage::postgres_store::PostgresStore;
 use evento::engine::storage::sled_store::SledStore;
 use evento::mcp::server::McpBackend;
@@ -391,4 +391,234 @@ scenario:
     manager.execute().await.unwrap();
     let state = sled.get_run_state(&run_id).unwrap().unwrap();
     assert!(state.contains("Completed"));
+}
+
+#[tokio::test]
+async fn test_step_trace_request_response_headers_and_context_diff() {
+    let (store, _tmp) = make_temp_store();
+    let yaml = r#"
+test: trace.smoke_checkout
+config:
+  mock_strategy: required
+  virtual_users: 1
+scenario:
+  - name: create_order
+    protocol: https
+    endpoint: /api/orders
+    method: POST
+    headers:
+      Authorization: "Bearer super-secret-jwt"
+      X-Trace-Id: "trace-100"
+    body:
+      amount: 49.99
+    mock:
+      response:
+        status: 201
+        headers:
+          X-Request-Id: "req-abc"
+          Set-Cookie: "sid=secret-cookie"
+        body:
+          orderId: "${$faker.uuid()}"
+          amount: "${$request.body.amount}"
+    extract:
+      orderId: json.orderId
+    validate:
+      - response.status == 201
+      - json.amount == 49.99
+
+  - name: confirm_order
+    protocol: https
+    endpoint: "/api/orders/${orderId}/confirm"
+    method: POST
+    headers:
+      X-Order-Ref: "${orderId}"
+    body:
+      action: "confirm"
+    mock:
+      response:
+        status: 200
+        headers:
+          X-Request-Id: "req-def"
+        body:
+          orderId: "${orderId}"
+          status: "confirmed"
+    extract:
+      orderId: json.orderId
+      orderStatus: json.status
+    validate:
+      - response.status == 200
+      - json.status == "confirmed"
+"#;
+
+    let (_run_id, state, results) = execute_yaml(yaml, store).await;
+    assert_eq!(state, RunState::Completed);
+    assert_eq!(results.len(), 2);
+
+    let step1 = results
+        .iter()
+        .find(|r| r.step_name == "create_order")
+        .unwrap();
+    let req1 = step1.request.as_ref().unwrap();
+    assert_eq!(req1.protocol, "https");
+    assert!(req1.mocked);
+    assert_eq!(req1.method.as_deref(), Some("POST"));
+    assert_eq!(req1.target.as_deref(), Some("/api/orders"));
+    assert_eq!(
+        req1.headers.get("Authorization").map(String::as_str),
+        Some("[REDACTED]")
+    );
+    assert_eq!(
+        req1.headers.get("X-Trace-Id").map(String::as_str),
+        Some("trace-100")
+    );
+    assert_eq!(req1.body.as_ref().unwrap()["amount"], 49.99);
+
+    let resp1 = step1.response.as_ref().unwrap();
+    assert_eq!(resp1.status_code, 201);
+    assert_eq!(
+        resp1.headers.get("X-Request-Id").map(String::as_str),
+        Some("req-abc")
+    );
+    assert_eq!(
+        resp1.headers.get("Set-Cookie").map(String::as_str),
+        Some("[REDACTED]")
+    );
+    let generated_order_id = resp1.body.as_ref().unwrap()["orderId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    assert_eq!(
+        step1.context_diff.get("orderId"),
+        Some(&ContextChange::Added {
+            value: generated_order_id.clone()
+        })
+    );
+    assert_eq!(step1.validations.len(), 2);
+    assert!(step1.validations.iter().all(|v| v.passed));
+
+    let step2 = results
+        .iter()
+        .find(|r| r.step_name == "confirm_order")
+        .unwrap();
+    let req2 = step2.request.as_ref().unwrap();
+    assert_eq!(
+        req2.target.as_deref(),
+        Some(format!("/api/orders/{}/confirm", generated_order_id).as_str())
+    );
+    assert_eq!(
+        req2.headers.get("X-Order-Ref").map(String::as_str),
+        Some(generated_order_id.as_str())
+    );
+    // orderId stayed identical -> omitted from context_diff; only orderStatus was added
+    assert!(!step2.context_diff.contains_key("orderId"));
+    assert_eq!(
+        step2.context_diff.get("orderStatus"),
+        Some(&ContextChange::Added {
+            value: "confirmed".to_string()
+        })
+    );
+}
+
+#[tokio::test]
+async fn test_step_trace_no_payload_size_cap() {
+    let (store, _tmp) = make_temp_store();
+    let large_payload = "x".repeat(256 * 1024);
+    let yaml = format!(
+        r#"
+test: trace.large_payload
+config:
+  mock_strategy: required
+  virtual_users: 1
+scenario:
+  - name: big_step
+    protocol: https
+    endpoint: /api/large
+    method: POST
+    body:
+      blob: "{}"
+    mock:
+      response:
+        status: 200
+        body:
+          blob: "{}"
+"#,
+        large_payload, large_payload
+    );
+
+    let (_run_id, state, results) = execute_yaml(&yaml, store).await;
+    assert_eq!(state, RunState::Completed);
+    assert_eq!(results.len(), 1);
+    let req_blob = results[0].request.as_ref().unwrap().body.as_ref().unwrap()["blob"]
+        .as_str()
+        .unwrap();
+    let resp_blob = results[0].response.as_ref().unwrap().body.as_ref().unwrap()["blob"]
+        .as_str()
+        .unwrap();
+    assert_eq!(req_blob.len(), 256 * 1024);
+    assert_eq!(resp_blob.len(), 256 * 1024);
+}
+
+#[tokio::test]
+async fn test_trace_mode_failures_only_and_off() {
+    let (store, _tmp) = make_temp_store();
+    // Automatic default for virtual_users: 6 -> failures_only
+    let yaml_auto_high_vu = r#"
+test: trace.auto_failures_only
+config:
+  mock_strategy: required
+  virtual_users: 6
+scenario:
+  - name: pass_step
+    protocol: https
+    endpoint: /ok
+    mock:
+      response:
+        status: 200
+        body:
+          ok: true
+  - name: fail_step
+    protocol: https
+    endpoint: /fail
+    mock:
+      response:
+        status: 500
+        body:
+          err: "boom"
+"#;
+    let (_run_id, _state, results) = execute_yaml(yaml_auto_high_vu, store.clone()).await;
+    let passed = results.iter().find(|r| r.step_name == "pass_step").unwrap();
+    let failed = results.iter().find(|r| r.step_name == "fail_step").unwrap();
+    assert!(passed.request.is_none());
+    assert!(passed.response.is_none());
+    assert!(failed.request.is_some());
+    assert!(failed.response.is_some());
+
+    // Explicit trace_mode: off omits request and response on both passing and failing steps
+    let yaml_off = r#"
+test: trace.off
+config:
+  mock_strategy: required
+  virtual_users: 1
+  trace_mode: off
+scenario:
+  - name: pass_step
+    protocol: https
+    endpoint: /ok
+    mock:
+      response:
+        status: 200
+  - name: fail_step
+    protocol: https
+    endpoint: /fail
+    mock:
+      response:
+        status: 500
+"#;
+    let (_run_id2, _state2, results_off) = execute_yaml(yaml_off, store).await;
+    assert!(
+        results_off
+            .iter()
+            .all(|r| r.request.is_none() && r.response.is_none())
+    );
 }

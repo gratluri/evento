@@ -59,6 +59,7 @@ async fn test_admin_ui_html_components() {
         "#card-postgres",
         "#runs",
         "#run-inspector",
+        "#initial-inputs-panel",
     ] {
         let sel = Selector::parse(selector_str).unwrap();
         assert!(
@@ -67,6 +68,10 @@ async fn test_admin_ui_html_components() {
             selector_str
         );
     }
+    assert!(
+        html_str.contains("Context Changes"),
+        "Missing Context Changes view in Admin UI"
+    );
 }
 
 #[actix_web::test]
@@ -103,12 +108,20 @@ scenario:
   - name: step_ok
     protocol: https
     endpoint: /api/ping
-    method: GET
+    method: POST
+    headers:
+      X-Trace-Id: "trace-ui-1"
+    body:
+      hello: "world"
     mock:
       response:
         status: 200
+        headers:
+          X-Response-Id: "resp-ui-1"
         body:
           ok: true
+    extract:
+      pingOk: json.ok
     validate:
       - response.status == 200
       - json.ok == true
@@ -153,7 +166,21 @@ scenario:
     let results_resp = test::call_service(&app, results_req).await;
     assert!(results_resp.status().is_success());
     let results: Value = test::read_body_json(results_resp).await;
-    assert_eq!(results.as_array().unwrap().len(), 1);
+    let results_arr = results.as_array().unwrap();
+    assert_eq!(results_arr.len(), 1);
+    let step_res = &results_arr[0];
+    assert_eq!(step_res["request"]["method"], "POST");
+    assert_eq!(step_res["request"]["headers"]["X-Trace-Id"], "trace-ui-1");
+    assert_eq!(step_res["request"]["body"]["hello"], "world");
+    assert_eq!(step_res["response"]["status_code"], 200);
+    assert_eq!(
+        step_res["response"]["headers"]["X-Response-Id"],
+        "resp-ui-1"
+    );
+    assert_eq!(step_res["response"]["body"]["ok"], true);
+    assert_eq!(step_res["context_diff"]["pingOk"]["change"], "added");
+    assert_eq!(step_res["context_diff"]["pingOk"]["value"], "true");
+    assert_eq!(step_res["validations"].as_array().unwrap().len(), 2);
 
     let cancel_req = test::TestRequest::delete()
         .uri(&format!("/api/v1/tests/runs/{}", run_id))

@@ -1,11 +1,14 @@
 use crate::dsl::dsl_parser::{DoBlock, MockLatency, MockResponse, Step};
 use crate::engine::config::parse_duration;
-use crate::engine::context::VuContext;
+use crate::engine::context::{VuContext, compute_context_diff, redact_map};
 use crate::engine::protocol::{
     CassandraExecutor, HttpExecutor, KafkaExecutor, PostgresExecutor, ProtocolExecutor,
     ProtocolResponse, ScriptExecutor,
 };
-use crate::engine::state::{ExecutionPlan, ExecutionTask, StepResult, StepStatus};
+use crate::engine::state::{
+    ExecutionPlan, ExecutionTask, StepRequestTrace, StepResponseTrace, StepResult, StepStatus,
+    ValidationResult,
+};
 use crate::engine::storage::sled_store::SledStore;
 use anyhow::{Result, anyhow};
 use chrono::Utc;
@@ -211,13 +214,21 @@ impl VuWorker {
 
             let start = Utc::now();
             let context_before = ctx.redacted_variables();
-            let status = self
+            let outcome = self
                 .execute_single_attempt(step_def, step_timeout, ctx)
                 .await;
 
             let latency_ms = (Utc::now() - start).num_milliseconds().max(0) as u64;
             let context_after = ctx.redacted_variables();
+            let context_diff = compute_context_diff(&context_before, &context_after);
 
+            let include_payloads = match self.plan.config.trace_mode.as_str() {
+                "full" => true,
+                "failures_only" => matches!(outcome.status, StepStatus::Failed(_)),
+                _ => false,
+            };
+
+            let status = outcome.status;
             let result = StepResult {
                 run_id: self.plan.run_id.clone(),
                 vu_id: self.vu_id,
@@ -227,6 +238,18 @@ impl VuWorker {
                 status: status.clone(),
                 latency_ms,
                 executed_at: Utc::now(),
+                request: if include_payloads {
+                    outcome.request
+                } else {
+                    None
+                },
+                response: if include_payloads {
+                    outcome.response
+                } else {
+                    None
+                },
+                context_diff,
+                validations: outcome.validations,
                 context_before,
                 context_after,
             };
@@ -271,26 +294,44 @@ impl VuWorker {
         step_def: &Step,
         step_timeout: Duration,
         ctx: &mut VuContext,
-    ) -> StepStatus {
+    ) -> AttemptOutcome {
         let mock_strategy = self.plan.config.mock_strategy.as_str();
         let has_protocol = step_def.protocol.is_some();
         let has_script = step_def.script.is_some();
         let is_script_protocol = step_def.protocol.as_deref() == Some("script");
         let is_script_only = (!has_protocol && has_script) || is_script_protocol;
 
-        let exec_outcome: Result<ProtocolResponse> = if is_script_only {
-            match tokio::time::timeout(step_timeout, ScriptExecutor.execute(step_def, ctx)).await {
-                Ok(res) => res,
-                Err(_) => Err(anyhow!("Step timeout of {:?} exceeded", step_timeout)),
-            }
+        let (resolved_protocol_label, use_mock, exec_outcome): (
+            &str,
+            bool,
+            Result<ProtocolResponse>,
+        ) = if is_script_only {
+            let res =
+                match tokio::time::timeout(step_timeout, ScriptExecutor.execute(step_def, ctx))
+                    .await
+                {
+                    Ok(res) => res,
+                    Err(_) => Err(anyhow!("Step timeout of {:?} exceeded", step_timeout)),
+                };
+            ("script", false, res)
         } else {
             let use_mock = match mock_strategy {
                 "required" => {
                     if step_def.mock.is_none() {
-                        return StepStatus::Failed(
-                            "Mock strategy is 'required', but no mock configuration found for step"
-                                .to_string(),
-                        );
+                        return AttemptOutcome {
+                                status: StepStatus::Failed(
+                                    "Mock strategy is 'required', but no mock configuration found for step"
+                                        .to_string(),
+                                ),
+                                request: Some(build_request_trace(
+                                    step_def,
+                                    step_def.protocol.as_deref().unwrap_or("unknown"),
+                                    false,
+                                    ctx,
+                                )),
+                                response: None,
+                                validations: Vec::new(),
+                            };
                     }
                     true
                 }
@@ -299,21 +340,27 @@ impl VuWorker {
                 _ => false,
             };
 
+            let raw_protocol = step_def.protocol.as_deref().unwrap_or("unknown");
+            let resolved_protocol = resolve_protocol_name(raw_protocol, step_def);
+
             if use_mock {
-                match tokio::time::timeout(step_timeout, self.execute_mock(step_def, ctx)).await {
+                let res = match tokio::time::timeout(step_timeout, self.execute_mock(step_def, ctx))
+                    .await
+                {
                     Ok(res) => res,
                     Err(_) => Err(anyhow!("Step timeout of {:?} exceeded", step_timeout)),
-                }
-            } else {
-                let raw_protocol = match step_def.protocol.as_deref() {
-                    Some(p) => p,
-                    None => {
-                        return StepStatus::Failed(
-                            "No mock or protocol configuration found".to_string(),
-                        );
-                    }
                 };
-                let resolved_protocol = resolve_protocol_name(raw_protocol, step_def);
+                (resolved_protocol, true, res)
+            } else if step_def.protocol.is_none() {
+                return AttemptOutcome {
+                    status: StepStatus::Failed(
+                        "No mock or protocol configuration found".to_string(),
+                    ),
+                    request: None,
+                    response: None,
+                    validations: Vec::new(),
+                };
+            } else {
                 let fut = async {
                     match resolved_protocol {
                         "http" | "https" => HttpExecutor.execute(step_def, ctx).await,
@@ -324,17 +371,37 @@ impl VuWorker {
                         other => Err(anyhow!("Unsupported protocol: {}", other)),
                     }
                 };
-                match tokio::time::timeout(step_timeout, fut).await {
+                let res = match tokio::time::timeout(step_timeout, fut).await {
                     Ok(res) => res,
                     Err(_) => Err(anyhow!("Step timeout of {:?} exceeded", step_timeout)),
-                }
+                };
+                (resolved_protocol, false, res)
             }
         };
 
+        let request_trace = build_request_trace(step_def, resolved_protocol_label, use_mock, ctx);
+
         match exec_outcome {
             Ok(response) => {
+                let response_trace = StepResponseTrace {
+                    status_code: response.status_code,
+                    headers: redact_map(&response.headers),
+                    body: response
+                        .body_json
+                        .clone()
+                        .or_else(|| response.body_text.clone().map(serde_json::Value::String)),
+                };
+
                 if response.status_code >= 400 {
-                    StepStatus::Failed(format!("Protocol Error {}", response.status_code))
+                    AttemptOutcome {
+                        status: StepStatus::Failed(format!(
+                            "Protocol Error {}",
+                            response.status_code
+                        )),
+                        request: Some(request_trace),
+                        response: Some(response_trace),
+                        validations: Vec::new(),
+                    }
                 } else {
                     if let Some(extract_map) = &step_def.extract {
                         for (var_name, extract_path) in extract_map {
@@ -344,18 +411,40 @@ impl VuWorker {
                         }
                     }
 
-                    if let Some(validations) = &step_def.validate {
-                        for rule in validations {
-                            if !ctx.evaluate_boolean_rule(rule, &response) {
-                                return StepStatus::Failed(format!("Validation failed: {}", rule));
+                    let mut validations = Vec::new();
+                    let mut first_failed_rule: Option<String> = None;
+                    if let Some(rules) = &step_def.validate {
+                        for rule in rules {
+                            let passed = ctx.evaluate_boolean_rule(rule, &response);
+                            if !passed && first_failed_rule.is_none() {
+                                first_failed_rule = Some(rule.clone());
                             }
+                            validations.push(ValidationResult {
+                                rule: rule.clone(),
+                                passed,
+                            });
                         }
                     }
 
-                    StepStatus::Success
+                    let status = match first_failed_rule {
+                        Some(rule) => StepStatus::Failed(format!("Validation failed: {}", rule)),
+                        None => StepStatus::Success,
+                    };
+
+                    AttemptOutcome {
+                        status,
+                        request: Some(request_trace),
+                        response: Some(response_trace),
+                        validations,
+                    }
                 }
             }
-            Err(e) => StepStatus::Failed(e.to_string()),
+            Err(e) => AttemptOutcome {
+                status: StepStatus::Failed(e.to_string()),
+                request: Some(request_trace),
+                response: None,
+                validations: Vec::new(),
+            },
         }
     }
 
@@ -531,6 +620,8 @@ impl VuWorker {
         }
 
         let latency_ms = (Utc::now() - start).num_milliseconds().max(0) as u64;
+        let context_after = ctx.redacted_variables();
+        let context_diff = compute_context_diff(&context_before, &context_after);
         let result = StepResult {
             run_id: self.plan.run_id.clone(),
             vu_id: self.vu_id,
@@ -540,8 +631,12 @@ impl VuWorker {
             status: overall_status.clone(),
             latency_ms,
             executed_at: Utc::now(),
+            request: None,
+            response: None,
+            context_diff,
+            validations: Vec::new(),
             context_before,
-            context_after: ctx.redacted_variables(),
+            context_after,
         };
         let key = format!(
             "run:{}:vu:{}:task:{}:attempt:1",
@@ -636,6 +731,76 @@ impl VuWorker {
                 self.execute_task_boxed(&task, ctx).await
             }
         }
+    }
+}
+
+struct AttemptOutcome {
+    status: StepStatus,
+    request: Option<StepRequestTrace>,
+    response: Option<StepResponseTrace>,
+    validations: Vec<ValidationResult>,
+}
+
+fn build_request_trace(
+    step_def: &Step,
+    protocol: &str,
+    mocked: bool,
+    ctx: &VuContext,
+) -> StepRequestTrace {
+    let target = if matches!(protocol, "kafka" | "eventhub")
+        && let (Some(conn), Some(topic)) = (
+            step_def
+                .connection
+                .as_deref()
+                .or(step_def.endpoint.as_deref()),
+            step_def.topic.as_deref(),
+        ) {
+        Some(format!(
+            "{} (topic: {})",
+            ctx.interpolate(conn),
+            ctx.interpolate(topic)
+        ))
+    } else {
+        step_def
+            .endpoint
+            .as_deref()
+            .or(step_def.connection.as_deref())
+            .or(step_def.topic.as_deref())
+            .map(|s| ctx.interpolate(s))
+    };
+
+    let mut interpolated_headers = HashMap::new();
+    if let Some(hdrs) = &step_def.headers {
+        for (k, v) in hdrs {
+            interpolated_headers.insert(k.clone(), ctx.interpolate(v));
+        }
+    }
+    let headers = redact_map(&interpolated_headers);
+
+    let empty = HashMap::new();
+    let body = if let Some(body_yaml) = &step_def.body {
+        serde_json::to_value(body_yaml)
+            .ok()
+            .map(|v| interpolate_json_value(&v, ctx, &empty))
+    } else if let Some(query) = &step_def.query {
+        Some(serde_json::Value::String(ctx.interpolate(query)))
+    } else if let Some(script) = &step_def.script {
+        Some(serde_json::Value::String(script.clone()))
+    } else if let Some(msg_yaml) = &step_def.message {
+        serde_json::to_value(msg_yaml)
+            .ok()
+            .map(|v| interpolate_json_value(&v, ctx, &empty))
+    } else {
+        None
+    };
+
+    StepRequestTrace {
+        protocol: protocol.to_string(),
+        mocked,
+        method: step_def.method.clone(),
+        target,
+        headers,
+        body,
     }
 }
 

@@ -151,6 +151,10 @@ mod tests {
             status,
             latency_ms,
             executed_at: Utc::now(),
+            request: None,
+            response: None,
+            context_diff: HashMap::new(),
+            validations: Vec::new(),
             context_before: HashMap::new(),
             context_after: HashMap::new(),
         }

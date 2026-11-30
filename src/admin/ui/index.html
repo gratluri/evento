@@ -295,6 +295,51 @@
             font-size: 0.8rem;
             border: 1px solid var(--glass-border);
         }
+
+        .initial-inputs {
+            background: rgba(15, 23, 42, 0.55);
+            border: 1px solid var(--glass-border);
+            border-radius: 8px;
+            padding: 0.75rem 1rem;
+            margin-bottom: 1rem;
+            font-size: 0.8rem;
+        }
+        .badge-pill {
+            display: inline-block;
+            padding: 0.15rem 0.5rem;
+            border-radius: 999px;
+            font-size: 0.7rem;
+            font-weight: 600;
+            margin-left: 0.4rem;
+            background: rgba(59, 130, 246, 0.15);
+            color: #93c5fd;
+        }
+        .badge-mock {
+            background: rgba(245, 158, 11, 0.15);
+            color: #fbbf24;
+        }
+        .trace-block {
+            margin-top: 0.6rem;
+            padding: 0.65rem 0.75rem;
+            background: rgba(15, 23, 42, 0.45);
+            border: 1px solid var(--glass-border);
+            border-radius: 8px;
+            font-size: 0.78rem;
+        }
+        .trace-block pre {
+            margin: 0.35rem 0 0.5rem 0;
+            padding: 0.6rem;
+            max-height: 260px;
+            overflow-y: auto;
+            white-space: pre-wrap;
+            word-break: break-word;
+        }
+        .diff-line { font-family: monospace; font-size: 0.75rem; margin: 0.15rem 0; }
+        .diff-added { color: var(--accent-green); }
+        .diff-modified { color: #fbbf24; }
+        .diff-removed { color: var(--accent-red); }
+        .assert-pass { color: var(--accent-green); font-size: 0.75rem; margin: 0.15rem 0; }
+        .assert-fail { color: var(--accent-red); font-size: 0.75rem; margin: 0.15rem 0; }
     </style>
 </head>
 <body>
@@ -412,9 +457,10 @@
                         <div style="display: flex; justify-content: space-between; align-items: center;">
                             <h4>VU <span id="timeline-vuid"></span> Timeline</h4>
                             <label style="font-size: 0.85rem; cursor: pointer;">
-                                <input type="checkbox" id="show-context-flag"> Show Context
+                                <input type="checkbox" id="show-context-flag" onchange="toggleAllContexts()"> Show Full Context Snapshot
                             </label>
                         </div>
+                        <div id="initial-inputs-panel" class="initial-inputs"></div>
                         <ul class="timeline" id="timeline-list">
                         </ul>
                     </div>
@@ -613,6 +659,28 @@
             }
         }
 
+        function escapeHtml(str) {
+            return String(str)
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;')
+                .replace(/'/g, '&#39;');
+        }
+
+        function toggleAllContexts() {
+            const checked = document.getElementById('show-context-flag').checked;
+            document.querySelectorAll('.step-context').forEach(el => {
+                el.style.display = checked ? 'block' : 'none';
+            });
+        }
+
+        function formatJsonOrText(val) {
+            if (val === null || val === undefined) return '';
+            if (typeof val === 'string') return val;
+            return JSON.stringify(val, null, 2);
+        }
+
         function loadRunDetailsData(runData) {
             document.getElementById('run-inspector').style.display = 'block';
             document.getElementById('timeline-container').style.display = 'none';
@@ -622,7 +690,7 @@
             document.getElementById('inspector-subtitle').innerText = 'Namespace: ' + (runData.plan?.namespace || 'unknown');
             
             let resultText = runData.state === 'Completed' ? 'Success' : runData.state;
-            document.getElementById('inspector-time').innerHTML = `Time: ${submittedAt} | Result: <strong style="color:var(--accent-green)">${resultText}</strong>`;
+            document.getElementById('inspector-time').innerHTML = `Time: ${submittedAt} | Result: <strong style="color:var(--accent-green)">${escapeHtml(typeof resultText === 'string' ? resultText : JSON.stringify(resultText))}</strong>`;
             
             // Render YAML
             if (runData.plan) {
@@ -645,7 +713,7 @@
                 tr.onclick = () => loadTimeline(runData.run_id, i, runData.plan, submittedAt);
                 tr.innerHTML = `
                     <td>VU ${i}</td>
-                    <td>${runData.state}</td>
+                    <td>${escapeHtml(typeof runData.state === 'string' ? runData.state : JSON.stringify(runData.state))}</td>
                     <td>
                         <div class="progress-bar-container">
                             <div class="progress-segment progress-success" style="width: 100%"></div>
@@ -654,13 +722,19 @@
                 `;
                 vutbody.appendChild(tr);
             }
+
+            if (vus > 0) {
+                loadTimeline(runData.run_id, 0, runData.plan, submittedAt);
+            }
         }
 
         async function loadTimeline(runId, vuId, plan, submittedAt) {
             document.getElementById('timeline-container').style.display = 'block';
             document.getElementById('timeline-vuid').innerText = vuId;
             
+            const initialPanel = document.getElementById('initial-inputs-panel');
             const list = document.getElementById('timeline-list');
+            initialPanel.innerHTML = '';
             list.innerHTML = '<li class="timeline-step">Loading telemetry...</li>';
             
             try {
@@ -671,12 +745,34 @@
                 list.innerHTML = '';
                 
                 const vuResults = results.filter(r => r.vu_id === vuId);
-                vuResults.sort((a, b) => new Date(a.executed_at) - new Date(b.executed_at));
+                vuResults.sort((a, b) => {
+                    const tDiff = new Date(a.executed_at) - new Date(b.executed_at);
+                    return tDiff !== 0 ? tDiff : (a.retry_attempt - b.retry_attempt);
+                });
+
+                const cfg = plan?.config || {};
+                const dataSources = plan?.data_sources || [];
+                const initialVars = vuResults.length > 0 ? (vuResults[0].context_before || {}) : {};
+                let initHtml = `<strong>Initial Inputs &amp; Config:</strong> `;
+                initHtml += `<span class="badge-pill">mock_strategy: ${escapeHtml(cfg.mock_strategy || 'auto')}</span>`;
+                initHtml += `<span class="badge-pill">trace_mode: ${escapeHtml(cfg.trace_mode || 'full')}</span>`;
+                initHtml += `<span class="badge-pill">vus: ${escapeHtml(cfg.virtual_users || 1)}</span>`;
+                if (dataSources.length > 0) {
+                    initHtml += `<div style="margin-top:0.5rem;"><strong>Data Sources:</strong><pre style="margin:0.35rem 0 0 0; padding:0.5rem;">${escapeHtml(JSON.stringify(dataSources, null, 2))}</pre></div>`;
+                }
+                if (Object.keys(initialVars).length > 0) {
+                    initHtml += `<div style="margin-top:0.5rem;"><strong>Initial VU Variables:</strong><pre style="margin:0.35rem 0 0 0; padding:0.5rem;">${escapeHtml(JSON.stringify(initialVars, null, 2))}</pre></div>`;
+                } else if (dataSources.length === 0) {
+                    initHtml += `<div style="margin-top:0.35rem; color: var(--text-secondary);">Initial VU context: empty (no data sources or seed variables)</div>`;
+                }
+                initialPanel.innerHTML = initHtml;
                 
                 if (vuResults.length === 0) {
                     list.innerHTML = '<li class="timeline-step">No steps executed yet.</li>';
                     return;
                 }
+
+                const showFullSnapshot = document.getElementById('show-context-flag').checked;
                 
                 for (let i = 0; i < vuResults.length; i++) {
                     const r = vuResults[i];
@@ -684,34 +780,91 @@
                     const isFailed = typeof r.status === 'object' && r.status.Failed;
                     const stateClass = isFailed ? 'failed' : 'success';
                     const stateText = isFailed ? 'Failed' : 'Success';
-                    const metaText = isFailed ? `Error: ${r.status.Failed}` : `Latency: ${r.latency_ms}ms`;
+                    const attemptText = r.retry_attempt > 1 ? ` | Attempt #${r.retry_attempt}` : '';
+                    const statusText = r.response ? ` | Status: ${r.response.status_code}` : '';
+                    const metaText = isFailed ? `Error: ${r.status.Failed}${attemptText}` : `Latency: ${r.latency_ms}ms${statusText}${attemptText}`;
                     
                     const li = document.createElement('li');
-                    li.className = `timeline-step ${stateClass} clickable`;
+                    li.className = `timeline-step ${stateClass}`;
                     
-                    const ctxBefore = JSON.stringify(r.context_before, null, 2);
-                    const ctxAfter = JSON.stringify(r.context_after, null, 2);
+                    const ctxBefore = JSON.stringify(r.context_before || {}, null, 2);
+                    const ctxAfter = JSON.stringify(r.context_after || {}, null, 2);
                     
-                    const stepName = (plan && plan.tasks) 
+                    const stepName = r.step_name || ((plan && plan.tasks) 
                         ? (plan.tasks.find(t => t.task_id === r.task_id)?.step_name || r.task_id)
-                        : r.task_id;
+                        : r.task_id);
+
+                    const protoBadge = r.request ? `<span class="badge-pill">${escapeHtml(r.request.protocol)}</span>` : '';
+                    const mockBadge = r.request ? `<span class="badge-pill ${r.request.mocked ? 'badge-mock' : ''}">${r.request.mocked ? 'MOCK' : 'REAL'}</span>` : '';
+
+                    // Assertions HTML
+                    let validationsHtml = '';
+                    if (Array.isArray(r.validations) && r.validations.length > 0) {
+                        validationsHtml = `<div class="trace-block"><strong>Assertions:</strong>`;
+                        for (const v of r.validations) {
+                            validationsHtml += `<div class="${v.passed ? 'assert-pass' : 'assert-fail'}">${v.passed ? '✓' : '✗'} ${escapeHtml(v.rule)}</div>`;
+                        }
+                        validationsHtml += `</div>`;
+                    }
+
+                    // Context Diff HTML
+                    const diffEntries = Object.entries(r.context_diff || {});
+                    let diffHtml = `<div class="trace-block"><strong>Context Changes:</strong>`;
+                    if (diffEntries.length === 0) {
+                        diffHtml += `<div style="color: var(--text-secondary); margin-top: 0.25rem;">No context changes</div>`;
+                    } else {
+                        for (const [k, delta] of diffEntries) {
+                            if (delta.change === 'added') {
+                                diffHtml += `<div class="diff-line diff-added">+ ${escapeHtml(k)} = ${escapeHtml(delta.value)}</div>`;
+                            } else if (delta.change === 'modified') {
+                                diffHtml += `<div class="diff-line diff-modified">~ ${escapeHtml(k)}: ${escapeHtml(delta.before)} -&gt; ${escapeHtml(delta.after)}</div>`;
+                            } else if (delta.change === 'removed') {
+                                diffHtml += `<div class="diff-line diff-removed">- ${escapeHtml(k)} (was ${escapeHtml(delta.before)})</div>`;
+                            }
+                        }
+                    }
+                    diffHtml += `</div>`;
+
+                    // Request & Response HTML
+                    let ioHtml = '';
+                    if (r.request || r.response) {
+                        if (r.request) {
+                            const reqLine = [r.request.method, r.request.target].filter(Boolean).join(' ');
+                            const reqHeaders = r.request.headers && Object.keys(r.request.headers).length > 0
+                                ? `<div><strong>Request Headers:</strong><pre>${escapeHtml(JSON.stringify(r.request.headers, null, 2))}</pre></div>`
+                                : '';
+                            const reqBody = r.request.body !== undefined && r.request.body !== null
+                                ? `<div><strong>Request Body:</strong><pre>${escapeHtml(formatJsonOrText(r.request.body))}</pre></div>`
+                                : '';
+                            ioHtml += `<div class="trace-block"><strong>Request:</strong> <code>${escapeHtml(reqLine || r.request.protocol)}</code>${reqHeaders}${reqBody}</div>`;
+                        }
+                        if (r.response) {
+                            const respHeaders = r.response.headers && Object.keys(r.response.headers).length > 0
+                                ? `<div><strong>Response Headers:</strong><pre>${escapeHtml(JSON.stringify(r.response.headers, null, 2))}</pre></div>`
+                                : '';
+                            const respBody = r.response.body !== undefined && r.response.body !== null
+                                ? `<div><strong>Response Body:</strong><pre>${escapeHtml(formatJsonOrText(r.response.body))}</pre></div>`
+                                : '';
+                            ioHtml += `<div class="trace-block"><strong>Response (${r.response.status_code}):</strong>${respHeaders}${respBody}</div>`;
+                        }
+                    } else {
+                        ioHtml = `<div class="trace-block" style="color: var(--text-secondary);">Payload trace omitted by trace_mode (${escapeHtml(cfg.trace_mode || 'off')})</div>`;
+                    }
                         
                     li.innerHTML = `
-                        <div class="step-name">${stepName} <span class="status-badge" style="display:inline-block; margin-left: 10px; background: ${isFailed ? 'rgba(239, 68, 68, 0.1)' : 'rgba(16, 185, 129, 0.1)'}; color: ${isFailed ? 'var(--accent-red)' : 'var(--accent-green)'};">${stateText}</span></div>
-                        <div class="step-meta">Time: ${new Date(r.executed_at).toLocaleTimeString()} | ${metaText}</div>
-                        <div class="step-context" style="display: none; margin-top: 10px; font-size: 0.75rem;">
-                            <strong>Context Before:</strong><pre style="margin-top: 5px; margin-bottom: 10px;">${ctxBefore}</pre>
-                            <strong>Context After:</strong><pre style="margin-top: 5px;">${ctxAfter}</pre>
+                        <div class="step-name clickable" onclick="const c=this.parentElement.querySelector('.step-context'); c.style.display = c.style.display === 'none' ? 'block' : 'none';">
+                            ${escapeHtml(stepName)}${protoBadge}${mockBadge}
+                            <span class="status-badge" style="display:inline-block; margin-left: 8px; background: ${isFailed ? 'rgba(239, 68, 68, 0.1)' : 'rgba(16, 185, 129, 0.1)'}; color: ${isFailed ? 'var(--accent-red)' : 'var(--accent-green)'};">${stateText}</span>
+                        </div>
+                        <div class="step-meta">Time: ${new Date(r.executed_at).toLocaleTimeString()} | ${escapeHtml(metaText)}</div>
+                        ${validationsHtml}
+                        ${diffHtml}
+                        ${ioHtml}
+                        <div class="step-context trace-block" style="display: ${showFullSnapshot ? 'block' : 'none'};">
+                            <strong>Full Context Before:</strong><pre>${escapeHtml(ctxBefore)}</pre>
+                            <strong>Full Context After:</strong><pre>${escapeHtml(ctxAfter)}</pre>
                         </div>
                     `;
-                    
-                    li.onclick = function(e) {
-                        const showCtx = document.getElementById('show-context-flag').checked;
-                        if (showCtx) {
-                            const ctxDiv = this.querySelector('.step-context');
-                            ctxDiv.style.display = ctxDiv.style.display === 'none' ? 'block' : 'none';
-                        }
-                    };
                     
                     list.appendChild(li);
                 }

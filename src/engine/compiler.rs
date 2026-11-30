@@ -60,11 +60,31 @@ impl Compiler {
             .unwrap_or(1)
             .max(1);
 
+        let trace_mode = match plan.config.as_ref().and_then(|c| c.trace_mode.clone()) {
+            Some(mode) => {
+                if !matches!(mode.as_str(), "full" | "failures_only" | "off") {
+                    bail!(
+                        "Invalid trace_mode '{}': expected one of 'full', 'failures_only', or 'off'",
+                        mode
+                    );
+                }
+                mode
+            }
+            None => {
+                if virtual_users <= 5 {
+                    "full".to_string()
+                } else {
+                    "failures_only".to_string()
+                }
+            }
+        };
+
         let config = ExecutionConfig {
             virtual_users,
             duration_ms,
             step_timeout_ms,
             mock_strategy,
+            trace_mode,
         };
 
         // Check for duplicate step names first
@@ -137,6 +157,7 @@ impl Compiler {
             run_id,
             namespace,
             config,
+            data_sources: plan.data_sources.clone().unwrap_or_default(),
             tasks,
             metadata: PlanMetadata {
                 submitted_at: Utc::now(),
@@ -266,5 +287,75 @@ scenario:
         let bad_plan = TestPlan::from_yaml_str(bad_yaml).unwrap();
         let err = Compiler::compile(&bad_plan).unwrap_err();
         assert!(err.to_string().contains("non_existent_step"));
+    }
+
+    #[test]
+    fn test_compiler_trace_mode_defaults_override_and_validation() {
+        let low_vu = TestPlan::from_yaml_str(
+            r#"
+test: trace.low_vu
+config:
+  virtual_users: 5
+scenario:
+  - name: s1
+    protocol: https
+    endpoint: /
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            Compiler::compile(&low_vu).unwrap().config.trace_mode,
+            "full"
+        );
+
+        let high_vu = TestPlan::from_yaml_str(
+            r#"
+test: trace.high_vu
+config:
+  virtual_users: 6
+scenario:
+  - name: s1
+    protocol: https
+    endpoint: /
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            Compiler::compile(&high_vu).unwrap().config.trace_mode,
+            "failures_only"
+        );
+
+        let explicit_full = TestPlan::from_yaml_str(
+            r#"
+test: trace.explicit
+config:
+  virtual_users: 20
+  trace_mode: full
+scenario:
+  - name: s1
+    protocol: https
+    endpoint: /
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            Compiler::compile(&explicit_full).unwrap().config.trace_mode,
+            "full"
+        );
+
+        let invalid = TestPlan::from_yaml_str(
+            r#"
+test: trace.invalid
+config:
+  trace_mode: verbose
+scenario:
+  - name: s1
+    protocol: https
+    endpoint: /
+"#,
+        )
+        .unwrap();
+        let err = Compiler::compile(&invalid).unwrap_err();
+        assert!(err.to_string().contains("Invalid trace_mode"));
     }
 }

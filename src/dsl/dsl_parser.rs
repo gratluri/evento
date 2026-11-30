@@ -144,6 +144,10 @@ pub struct Config {
     /// Mock resolution strategy (§3.4): auto, disabled, required.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mock_strategy: Option<String>,
+
+    /// Step payload trace mode: "full", "failures_only", or "off".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trace_mode: Option<String>,
 }
 
 /// Ramp-up strategy (§3.2).

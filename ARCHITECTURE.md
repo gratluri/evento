@@ -652,41 +652,33 @@ spec:
 ## Technology Stack
 
 ### Core Platform
-- **Language:** Rust (performance, safety, concurrency)
+- **Language:** Rust (Edition 2024 — performance, safety, concurrency)
 - **Async Runtime:** Tokio
 - **Serialization:** Serde (YAML, JSON)
-- **Graph Processing:** petgraph
 
 ### Databases
-- **Analytical:** DuckDB (embedded, SQL, analytics)
-- **Operational:** Sled (embedded, key-value, Rust-native)
+- **Operational Hot Path:** Sled (embedded, key-value, Rust-native)
+- **Optional Analytical Sink:** PostgreSQL (`sqlx`, graceful fallback to Sled-only when omitted or offline)
 
 ### Networking & Protocols
-- **Manager-Worker:** Tonic (gRPC)
-- **HTTP Client:** reqwest
-- **Kafka:** rdkafka
-- **gRPC:** tonic
-- **PostgreSQL:** tokio-postgres
-- **WebSocket:** tokio-tungstenite
+- **HTTP/HTTPS Client:** `reqwest`
+- **Kafka / EventHub:** `rskafka`
+- **PostgreSQL:** `sqlx`
+- **Cassandra:** `scylla`
+- **gRPC / Distributed Workers:** Planned (`tonic`)
 
 ### APIs & Interfaces
-- **REST API:** Axum (web framework)
-- **CLI:** clap (argument parsing)
-- **SDK:** Native Rust, Python bindings (PyO3)
+- **REST API & Admin UI:** Actix-web (`:8080`) + Simulator HTTP server (`:8081`)
+- **AI Agent Interface:** MCP Server (`mcp-core` SSE `:8090` and `stdio`)
+- **CLI:** `clap` (`evento` and `evento-client`)
 
 ### Observability
-- **Metrics:** Custom + Prometheus exposition format
-- **Logging:** tracing crate
-- **Tracing:** OpenTelemetry integration (future)
+- **Metrics:** Step-level latency percentiles (`p50`/`p95`/`p99`), error rate, `sysinfo` host telemetry
+- **Logging:** `tracing` / `tracing-subscriber`
 
-### Data Generation
-- **Faker:** fake crate (Rust faker library)
-- **Custom generators:** Plugin-based
-
-### External Script Execution
-- **Rust Functions:** Native compilation
-- **Python:** PyO3 embedded interpreter
-- **WebAssembly:** wasmer runtime
+### Data Generation & Scripting
+- **Template Generators:** Built-in `$faker.*`, `$random.*`, `$context.*`, `$request.body.*`, `$mock.call_count`, `${ENV_VAR}`
+- **Embedded Scripting:** Sandboxed `rhai` engine (`max_operations`, `max_call_levels`, size caps)
 
 ---
 

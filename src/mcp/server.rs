@@ -1,46 +1,711 @@
+use crate::admin::server::RunLimiter;
+use crate::dsl::dsl_parser::TestPlan;
+use crate::engine::compiler::Compiler;
+use crate::engine::manager::RunManager;
+use crate::engine::state::{RunState, StepResult};
+use crate::engine::storage::postgres_store::PostgresStore;
+use crate::engine::storage::sled_store::SledStore;
+use crate::metrics::summarize_results;
 use anyhow::Result;
 use mcp_core::{
     server::Server,
-    transport::ServerSseTransport,
-    types::{CallToolRequest, ServerCapabilities, Tool},
+    transport::{ServerSseTransport, ServerStdioTransport},
+    types::{CallToolRequest, CallToolResponse, ServerCapabilities, Tool},
 };
-use serde_json::json;
-use std::fs;
-use std::path::Path;
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, OnceLock};
+use tokio::sync::RwLock;
+use tokio::time::{Duration, sleep};
+use tracing::{error, info};
 
-use crate::dsl::dsl_parser::TestPlan;
+static ACTIVE_MCP_BACKEND: OnceLock<RwLock<Option<Arc<McpBackend>>>> = OnceLock::new();
+
+fn backend_slot() -> &'static RwLock<Option<Arc<McpBackend>>> {
+    ACTIVE_MCP_BACKEND.get_or_init(|| RwLock::new(None))
+}
+
+fn dispatch_tool(
+    tool_name: &'static str,
+    request: CallToolRequest,
+) -> Pin<Box<dyn Future<Output = CallToolResponse> + Send>> {
+    Box::pin(async move {
+        let backend_opt = backend_slot().read().await.clone();
+        let Some(backend) = backend_opt else {
+            return mcp_core::tool_text_response!(
+                json!({ "error": "MCP backend not initialized" }).to_string()
+            );
+        };
+        let args = request.arguments.unwrap_or_default();
+        let out = backend.handle_tool(tool_name, &args).await;
+        mcp_core::tool_text_response!(out)
+    })
+}
+
+fn tool_get_dsl_specification(
+    req: CallToolRequest,
+) -> Pin<Box<dyn Future<Output = CallToolResponse> + Send>> {
+    dispatch_tool("get_dsl_specification", req)
+}
+fn tool_get_test_templates(
+    req: CallToolRequest,
+) -> Pin<Box<dyn Future<Output = CallToolResponse> + Send>> {
+    dispatch_tool("get_test_templates", req)
+}
+fn tool_validate_dsl(
+    req: CallToolRequest,
+) -> Pin<Box<dyn Future<Output = CallToolResponse> + Send>> {
+    dispatch_tool("validate_dsl", req)
+}
+fn tool_run_test(req: CallToolRequest) -> Pin<Box<dyn Future<Output = CallToolResponse> + Send>> {
+    dispatch_tool("run_test", req)
+}
+fn tool_get_run_results(
+    req: CallToolRequest,
+) -> Pin<Box<dyn Future<Output = CallToolResponse> + Send>> {
+    dispatch_tool("get_run_results", req)
+}
+fn tool_list_runs(req: CallToolRequest) -> Pin<Box<dyn Future<Output = CallToolResponse> + Send>> {
+    dispatch_tool("list_runs", req)
+}
+fn tool_cancel_run(req: CallToolRequest) -> Pin<Box<dyn Future<Output = CallToolResponse> + Send>> {
+    dispatch_tool("cancel_run", req)
+}
+
+pub const DSL_SPEC: &str = include_str!("../../DSL_SPECIFICATION.md");
+
+#[derive(Clone)]
+pub enum McpTransport {
+    Sse { host: String, port: u16 },
+    Stdio,
+}
+
+#[derive(Clone)]
+pub enum McpBackend {
+    Embedded {
+        sled: Arc<SledStore>,
+        postgres: Arc<RwLock<Option<Arc<PostgresStore>>>>,
+        limiter: Arc<RunLimiter>,
+    },
+    Remote {
+        server_url: String,
+        client: reqwest::Client,
+    },
+}
+
+impl McpBackend {
+    pub async fn handle_tool(&self, tool_name: &str, args: &HashMap<String, Value>) -> String {
+        match tool_name {
+            "get_dsl_specification" => DSL_SPEC.to_string(),
+            "get_test_templates" => {
+                let category = args
+                    .get("category")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("all");
+                build_templates_payload(category)
+            }
+            "validate_dsl" => match args.get("yaml_content").and_then(|v| v.as_str()) {
+                Some(yaml_str) => validate_dsl_payload(yaml_str).to_string(),
+                None => json!({
+                    "valid": false,
+                    "errors": ["Missing required 'yaml_content' string argument."]
+                })
+                .to_string(),
+            },
+            "run_test" => {
+                let Some(yaml_str) = args.get("yaml_content").and_then(|v| v.as_str()) else {
+                    return json!({
+                        "error": "Missing required 'yaml_content' string argument."
+                    })
+                    .to_string();
+                };
+                let wait = args.get("wait").and_then(|v| v.as_bool()).unwrap_or(true);
+                match self.run_test(yaml_str, wait).await {
+                    Ok(val) => val.to_string(),
+                    Err(e) => json!({ "error": e.to_string() }).to_string(),
+                }
+            }
+            "get_run_results" => {
+                let Some(run_id) = args.get("run_id").and_then(|v| v.as_str()) else {
+                    return json!({ "error": "Missing required 'run_id' string argument." })
+                        .to_string();
+                };
+                match self.get_run_results(run_id).await {
+                    Ok(val) => val.to_string(),
+                    Err(e) => json!({ "error": e.to_string() }).to_string(),
+                }
+            }
+            "list_runs" => match self.list_runs().await {
+                Ok(val) => val.to_string(),
+                Err(e) => json!({ "error": e.to_string() }).to_string(),
+            },
+            "cancel_run" => {
+                let Some(run_id) = args.get("run_id").and_then(|v| v.as_str()) else {
+                    return json!({ "error": "Missing required 'run_id' string argument." })
+                        .to_string();
+                };
+                match self.cancel_run(run_id).await {
+                    Ok(val) => val.to_string(),
+                    Err(e) => json!({ "error": e.to_string() }).to_string(),
+                }
+            }
+            other => json!({ "error": format!("Unknown tool: {}", other) }).to_string(),
+        }
+    }
+
+    async fn run_test(&self, yaml_content: &str, wait: bool) -> Result<Value> {
+        match self {
+            McpBackend::Embedded {
+                sled,
+                postgres,
+                limiter,
+            } => {
+                let test_plan = TestPlan::from_yaml_str(yaml_content)?;
+                let exec_plan = Compiler::compile(&test_plan)?;
+                let permit = limiter
+                    .try_acquire(exec_plan.config.virtual_users)
+                    .map_err(|e| anyhow::anyhow!("Concurrency limit exceeded: {}", e))?;
+
+                let run_id = exec_plan.run_id.clone();
+                let namespace = exec_plan.namespace.clone();
+                let plan_json = serde_json::to_string(&exec_plan)?;
+                sled.store_run(&run_id, &plan_json)?;
+                sled.set_run_state(&run_id, &serde_json::to_string(&RunState::Submitted)?)?;
+
+                let pg_opt = postgres.read().await.clone();
+                let sled_clone = sled.clone();
+
+                if wait {
+                    let _permit = permit;
+                    let manager = RunManager::with_postgres(exec_plan, sled_clone, pg_opt);
+                    manager.execute().await?;
+                    self.get_run_results(&run_id).await
+                } else {
+                    let run_id_bg = run_id.clone();
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        let manager = RunManager::with_postgres(exec_plan, sled_clone, pg_opt);
+                        if let Err(e) = manager.execute().await {
+                            error!("MCP background run {} failed: {}", run_id_bg, e);
+                        }
+                    });
+                    Ok(json!({
+                        "run_id": run_id,
+                        "namespace": namespace,
+                        "state": "Submitted"
+                    }))
+                }
+            }
+            McpBackend::Remote { server_url, client } => {
+                let base = server_url.trim_end_matches('/');
+                let submit_url = format!("{}/api/v1/tests/run", base);
+                let resp = client
+                    .post(&submit_url)
+                    .json(&json!({ "yaml_content": yaml_content }))
+                    .send()
+                    .await?;
+                if !resp.status().is_success() {
+                    let status = resp.status();
+                    let body = resp.text().await.unwrap_or_default();
+                    anyhow::bail!("Server returned {}: {}", status, body);
+                }
+                let submitted: Value = resp.json().await?;
+                let run_id = submitted
+                    .get("run_id")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow::anyhow!("Missing run_id in server response"))?
+                    .to_string();
+
+                if !wait {
+                    return Ok(submitted);
+                }
+
+                let status_url = format!("{}/api/v1/tests/runs/{}", base, run_id);
+                let deadline = std::time::Instant::now() + Duration::from_secs(120);
+                loop {
+                    if std::time::Instant::now() > deadline {
+                        anyhow::bail!("Timed out waiting for remote run {}", run_id);
+                    }
+                    let run_resp = client.get(&status_url).send().await?;
+                    if run_resp.status().is_success() {
+                        let run_json: Value = run_resp.json().await?;
+                        let state_str = run_json
+                            .get("state")
+                            .map(|s| s.to_string())
+                            .unwrap_or_default();
+                        if state_str.contains("Completed")
+                            || state_str.contains("Failed")
+                            || state_str.contains("Cancelled")
+                        {
+                            break;
+                        }
+                    }
+                    sleep(Duration::from_millis(250)).await;
+                }
+
+                self.get_run_results(&run_id).await
+            }
+        }
+    }
+
+    async fn get_run_results(&self, run_id: &str) -> Result<Value> {
+        match self {
+            McpBackend::Embedded { sled, .. } => {
+                let plan_str = sled
+                    .get_run(run_id)?
+                    .ok_or_else(|| anyhow::anyhow!("Run '{}' not found", run_id))?;
+                let plan_val: Value = serde_json::from_str(&plan_str).unwrap_or(Value::Null);
+                let namespace = plan_val
+                    .get("namespace")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+
+                let state_str = sled
+                    .get_run_state(run_id)?
+                    .unwrap_or_else(|| "\"Unknown\"".to_string());
+                let state_val: Value =
+                    serde_json::from_str(&state_str).unwrap_or(Value::String(state_str));
+
+                let raw_results = sled.get_run_results(run_id)?;
+                let parsed: Vec<StepResult> = raw_results
+                    .iter()
+                    .filter_map(|r| serde_json::from_str(r).ok())
+                    .collect();
+                let summary = summarize_results(&parsed);
+
+                Ok(json!({
+                    "run_id": run_id,
+                    "namespace": namespace,
+                    "state": state_val,
+                    "summary": summary,
+                    "results": parsed
+                }))
+            }
+            McpBackend::Remote { server_url, client } => {
+                let base = server_url.trim_end_matches('/');
+                let run_resp = client
+                    .get(format!("{}/api/v1/tests/runs/{}", base, run_id))
+                    .send()
+                    .await?;
+                if !run_resp.status().is_success() {
+                    anyhow::bail!("Run '{}' not found (HTTP {})", run_id, run_resp.status());
+                }
+                let run_val: Value = run_resp.json().await?;
+                let summary_val: Value = client
+                    .get(format!("{}/api/v1/tests/runs/{}/summary", base, run_id))
+                    .send()
+                    .await?
+                    .json()
+                    .await?;
+                let results_val: Value = client
+                    .get(format!("{}/api/v1/tests/runs/{}/results", base, run_id))
+                    .send()
+                    .await?
+                    .json()
+                    .await?;
+
+                Ok(json!({
+                    "run_id": run_id,
+                    "namespace": run_val.get("plan").and_then(|p| p.get("namespace")).cloned().unwrap_or(Value::Null),
+                    "state": run_val.get("state").cloned().unwrap_or(Value::Null),
+                    "summary": summary_val,
+                    "results": results_val
+                }))
+            }
+        }
+    }
+
+    async fn list_runs(&self) -> Result<Value> {
+        match self {
+            McpBackend::Embedded { sled, .. } => {
+                let run_ids = sled.list_runs()?;
+                let mut entries = Vec::with_capacity(run_ids.len());
+                for id in run_ids {
+                    let namespace = sled
+                        .get_run(&id)?
+                        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                        .and_then(|v| {
+                            v.get("namespace")
+                                .and_then(|n| n.as_str())
+                                .map(str::to_string)
+                        })
+                        .unwrap_or_default();
+                    let state = sled
+                        .get_run_state(&id)?
+                        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                        .unwrap_or(Value::String("Unknown".to_string()));
+                    entries.push(json!({
+                        "run_id": id,
+                        "namespace": namespace,
+                        "state": state
+                    }));
+                }
+                Ok(json!({ "runs": entries }))
+            }
+            McpBackend::Remote { server_url, client } => {
+                let base = server_url.trim_end_matches('/');
+                let ids: Vec<String> = client
+                    .get(format!("{}/api/v1/tests/runs", base))
+                    .send()
+                    .await?
+                    .json()
+                    .await?;
+                let mut entries = Vec::with_capacity(ids.len());
+                for id in ids {
+                    if let Ok(resp) = client
+                        .get(format!("{}/api/v1/tests/runs/{}", base, id))
+                        .send()
+                        .await
+                        && let Ok(val) = resp.json::<Value>().await
+                    {
+                        entries.push(json!({
+                            "run_id": id,
+                            "namespace": val.get("plan").and_then(|p| p.get("namespace")).cloned().unwrap_or(Value::Null),
+                            "state": val.get("state").cloned().unwrap_or(Value::Null)
+                        }));
+                        continue;
+                    }
+                    entries.push(json!({ "run_id": id }));
+                }
+                Ok(json!({ "runs": entries }))
+            }
+        }
+    }
+
+    async fn cancel_run(&self, run_id: &str) -> Result<Value> {
+        match self {
+            McpBackend::Embedded { sled, .. } => {
+                if sled.get_run(run_id)?.is_none() {
+                    anyhow::bail!("Run '{}' not found", run_id);
+                }
+                sled.set_run_state(run_id, &serde_json::to_string(&RunState::Cancelled)?)?;
+                Ok(json!({
+                    "run_id": run_id,
+                    "status": "Cancelled"
+                }))
+            }
+            McpBackend::Remote { server_url, client } => {
+                let base = server_url.trim_end_matches('/');
+                let resp = client
+                    .delete(format!("{}/api/v1/tests/runs/{}", base, run_id))
+                    .send()
+                    .await?;
+                if !resp.status().is_success() {
+                    let status = resp.status();
+                    let body = resp.text().await.unwrap_or_default();
+                    anyhow::bail!("Failed to cancel run ({}): {}", status, body);
+                }
+                Ok(resp.json().await?)
+            }
+        }
+    }
+}
+
+pub fn validate_dsl_payload(yaml_str: &str) -> Value {
+    match TestPlan::from_yaml_str(yaml_str) {
+        Ok(plan) => match Compiler::compile(&plan) {
+            Ok(exec) => {
+                let mocked_steps = exec
+                    .tasks
+                    .iter()
+                    .filter(|t| t.step_definition.mock.is_some())
+                    .count();
+                let real_steps = exec.tasks.len().saturating_sub(mocked_steps);
+                json!({
+                    "valid": true,
+                    "test": plan.test,
+                    "namespace": exec.namespace,
+                    "virtual_users": exec.config.virtual_users,
+                    "mock_strategy": exec.config.mock_strategy,
+                    "step_count": exec.tasks.len(),
+                    "mocked_steps": mocked_steps,
+                    "real_steps": real_steps,
+                    "errors": []
+                })
+            }
+            Err(e) => json!({
+                "valid": false,
+                "test": plan.test,
+                "errors": [format!("Compilation error: {}", e)]
+            }),
+        },
+        Err(e) => json!({
+            "valid": false,
+            "errors": [format!("YAML parse error: {}", e)]
+        }),
+    }
+}
+
+pub fn build_templates_payload(category: &str) -> String {
+    let guidance = "Sequence Diagram / Business Case Mapping Guide:\n\
+        1. Map each actor-to-service arrow to a step in `scenario:`.\n\
+        2. For unimplemented/pre-implementation services, set `config.mock_strategy: required` (or `auto`) and define `mock.response` or stateful `mock.responses`.\n\
+        3. Use `extract:` to pass IDs/tokens across arrows (`${var}`) and `validate:` for business assertions.\n\
+        4. Use `on_success`/`on_failure` for alternative flows and `mock.behavior.error_rate` + `retry` for resilience/load tests.\n\
+        5. Always call `validate_dsl` before `run_test`.";
+
+    let pre_impl_yaml = r#"test: orders.pre_implementation_checkout
+description: Pre-implementation checkout sequence with mocked Inventory and Payment services
+config:
+  mode: realtime
+  mock_strategy: required
+  virtual_users: 1
+  timeout: 30s
+scenario:
+  - name: reserve_inventory
+    protocol: https
+    endpoint: /api/inventory/reserve
+    method: POST
+    body:
+      sku: "SKU-100"
+      quantity: 2
+    mock:
+      response:
+        status: 200
+        body:
+          reservationId: "${$faker.uuid()}"
+          reservedQuantity: "${$request.body.quantity}"
+          available: true
+    extract:
+      reservationId: response.body.reservationId
+    validate:
+      - response.status == 200
+      - json.available == true
+    on_failure: release_inventory
+
+  - name: charge_payment
+    protocol: https
+    endpoint: /api/payments/charge
+    method: POST
+    body:
+      reservationId: "${reservationId}"
+      amount: 149.99
+    mock:
+      responses:
+        - status: 200
+          body:
+            transactionId: "${$faker.uuid()}"
+            status: "approved"
+            amount: "${$request.body.amount}"
+      on_exhausted: repeat_last
+    extract:
+      transactionId: response.body.transactionId
+    validate:
+      - response.status == 200
+      - json.status == "approved"
+    on_failure: release_inventory
+
+  - name: release_inventory
+    protocol: script
+    script: |
+      context.compensated = "true";
+"#;
+
+    let functional_yaml = r#"test: orders.functional_flow
+description: Functional API verification with Rhai transformation and branching
+config:
+  mock_strategy: auto
+  virtual_users: 1
+  timeout: 30s
+scenario:
+  - name: create_quote
+    protocol: http
+    endpoint: http://localhost:8081/api/quotes
+    method: POST
+    body:
+      amount: 200
+    mock:
+      response:
+        status: 201
+        body:
+          quoteId: "${$faker.uuid()}"
+          subtotal: "${$request.body.amount}"
+    extract:
+      quoteId: json.quoteId
+      subtotal: json.subtotal
+    validate:
+      - response.status == 201
+
+  - name: apply_discount
+    protocol: script
+    script: |
+      let sub = parse_int(context.subtotal);
+      let final_total = sub - 25;
+      context.final_total = final_total.to_string();
+    on_success: confirm_order
+
+  - name: confirm_order
+    protocol: http
+    endpoint: http://localhost:8081/api/orders
+    method: POST
+    body:
+      quoteId: "${quoteId}"
+      total: "${final_total}"
+    mock:
+      response:
+        status: 200
+        body:
+          confirmed: true
+          orderId: "${$faker.uuid()}"
+    validate:
+      - response.status == 200
+      - json.confirmed == true
+"#;
+
+    let load_chaos_yaml = r#"test: payments.load_chaos_resilience
+description: Multi-VU load and chaos test validating retry recovery
+config:
+  mode: realtime
+  mock_strategy: required
+  virtual_users: 10
+  duration: 30s
+  step_timeout: 5s
+scenario:
+  - name: flaky_gateway
+    protocol: https
+    endpoint: /api/gateway/authorize
+    method: POST
+    retry:
+      max_attempts: 4
+      backoff: exponential
+      delay: 20ms
+    mock:
+      behavior:
+        error_rate: 0.25
+        error_response:
+          status: 503
+          body:
+            error: "Service Unavailable"
+        latency:
+          distribution: uniform
+          min: 10ms
+          max: 40ms
+      response:
+        status: 200
+        body:
+          authorized: true
+          authCode: "${$faker.uuid()}"
+    validate:
+      - response.status == 200
+      - json.authorized == true
+"#;
+
+    let multi_protocol_yaml = r#"test: orders.multi_protocol_e2e
+description: End-to-end HTTP -> Postgres -> Kafka -> Cassandra validation
+config:
+  mock_strategy: auto
+  virtual_users: 1
+  timeout: 30s
+scenario:
+  - name: place_order_http
+    protocol: http
+    endpoint: http://localhost:8082/post
+    method: POST
+    body:
+      orderId: "${$faker.uuid()}"
+    extract:
+      orderId: json.json.orderId
+    validate:
+      - response.status == 200
+
+  - name: verify_postgres
+    protocol: postgres
+    connection: "postgres://user:pass@localhost:5432/evento_db"
+    query: "SELECT 1 AS ok"
+    validate:
+      - json.row_count > 0
+
+  - name: emit_kafka_event
+    protocol: kafka
+    connection: "localhost:9092"
+    topic: "orders.placed"
+    body:
+      orderId: "${orderId}"
+"#;
+
+    let payload = match category {
+        "pre_implementation_mock" => json!({
+            "guidance": guidance,
+            "templates": { "pre_implementation_mock": pre_impl_yaml }
+        }),
+        "functional" => json!({
+            "guidance": guidance,
+            "templates": { "functional": functional_yaml }
+        }),
+        "load" | "chaos" => json!({
+            "guidance": guidance,
+            "templates": { "load_chaos": load_chaos_yaml }
+        }),
+        "multi_protocol" => json!({
+            "guidance": guidance,
+            "templates": { "multi_protocol": multi_protocol_yaml }
+        }),
+        _ => json!({
+            "guidance": guidance,
+            "templates": {
+                "pre_implementation_mock": pre_impl_yaml,
+                "functional": functional_yaml,
+                "load_chaos": load_chaos_yaml,
+                "multi_protocol": multi_protocol_yaml
+            }
+        }),
+    };
+
+    payload.to_string()
+}
 
 pub struct McpServer {
-    port: u16,
+    transport: McpTransport,
+    backend: Arc<McpBackend>,
 }
 
 impl McpServer {
-    pub fn new(port: u16) -> Self {
-        Self { port }
+    pub fn new(transport: McpTransport, backend: McpBackend) -> Self {
+        Self {
+            transport,
+            backend: Arc::new(backend),
+        }
     }
 
     pub async fn start(&self) -> Result<()> {
-        println!("Initializing Evento MCP Server on port {}...", self.port);
-
         let get_spec_tool = Tool {
             name: "get_dsl_specification".to_string(),
-            description: Some("Retrieve the markdown specification for the Evento DSL to understand how to construct valid load testing scenarios.".to_string()),
+            description: Some("Retrieve the full Evento eDSL specification (RFC) to generate valid functional, load, and pre-implementation mocked tests.".to_string()),
             input_schema: json!({
                 "type": "object",
-                "properties": {},
+                "properties": {}
+            }),
+            annotations: None,
+        };
+
+        let get_templates_tool = Tool {
+            name: "get_test_templates".to_string(),
+            description: Some("Retrieve starter eDSL templates and sequence-diagram mapping guidance for functional, load, chaos, multi_protocol, or pre_implementation_mock scenarios.".to_string()),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "category": {
+                        "type": "string",
+                        "enum": ["all", "pre_implementation_mock", "functional", "load", "chaos", "multi_protocol"],
+                        "description": "Optional template category filter (defaults to 'all')."
+                    }
+                }
             }),
             annotations: None,
         };
 
         let validate_dsl_tool = Tool {
             name: "validate_dsl".to_string(),
-            description: Some("Validates a generated Evento YAML string to ensure it parses correctly into the TestPlan AST.".to_string()),
+            description: Some("Parse and compile an Evento YAML test plan to verify syntax, durations, branch targets, and mock strategy without executing requests.".to_string()),
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "yaml_content": { 
+                    "yaml_content": {
                         "type": "string",
-                        "description": "The raw YAML string representing the Evento test plan."
+                        "description": "Raw YAML string representing the Evento test plan."
                     }
                 },
                 "required": ["yaml_content"]
@@ -48,41 +713,108 @@ impl McpServer {
             annotations: None,
         };
 
-        let server = Server::builder("evento-mcp".to_string(), "0.1.0".to_string(), mcp_core::types::LATEST_PROTOCOL_VERSION)
-            .set_capabilities(ServerCapabilities {
-                tools: Some(mcp_core::types::ToolCapabilities { list_changed: Some(false) }),
-                ..Default::default()
-            })
-            .register_tool(get_spec_tool, |_: CallToolRequest| {
-                Box::pin(async move {
-                    // In a real scenario, this path might need to be resolved differently or embedded in the binary
-                    let spec_path = Path::new("DSL_SPECIFICATION.md");
-                    match fs::read_to_string(spec_path) {
-                        Ok(content) => mcp_core::tool_text_response!(content),
-                        Err(e) => mcp_core::tool_text_response!(format!("Failed to read specification: {}", e)),
+        let run_test_tool = Tool {
+            name: "run_test".to_string(),
+            description: Some("Submit and execute an Evento YAML test plan (functional, load, or pre-implementation mocked) and return run_id, summary metrics, and step-level context telemetry.".to_string()),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "yaml_content": {
+                        "type": "string",
+                        "description": "Raw YAML string representing the Evento test plan."
+                    },
+                    "wait": {
+                        "type": "boolean",
+                        "description": "Whether to wait for completion and return summary/results (default: true)."
                     }
-                })
-            })
-            .register_tool(validate_dsl_tool, |request: CallToolRequest| {
-                Box::pin(async move {
-                    let args = request.arguments.unwrap_or_default();
-                    if let Some(yaml_value) = args.get("yaml_content") {
-                        if let Some(yaml_str) = yaml_value.as_str() {
-                            match TestPlan::from_yaml_str(yaml_str) {
-                                Ok(_) => return mcp_core::tool_text_response!("Validation successful. The YAML is a valid Evento TestPlan."),
-                                Err(e) => return mcp_core::tool_text_response!(format!("Validation failed: {:?}", e)),
-                            }
-                        }
+                },
+                "required": ["yaml_content"]
+            }),
+            annotations: None,
+        };
+
+        let get_run_results_tool = Tool {
+            name: "get_run_results".to_string(),
+            description: Some("Fetch state, latency/error summary, and step-level context_before/context_after results for a test run.".to_string()),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "run_id": {
+                        "type": "string",
+                        "description": "The UUID of the test run."
                     }
-                    mcp_core::tool_text_response!("Invalid arguments: missing or invalid 'yaml_content' string.")
-                })
-            })
-            .build();
+                },
+                "required": ["run_id"]
+            }),
+            annotations: None,
+        };
 
-        let transport = ServerSseTransport::new("0.0.0.0".to_string(), self.port, server);
+        let list_runs_tool = Tool {
+            name: "list_runs".to_string(),
+            description: Some(
+                "List all recorded test runs with their run_id, namespace, and current state."
+                    .to_string(),
+            ),
+            input_schema: json!({
+                "type": "object",
+                "properties": {}
+            }),
+            annotations: None,
+        };
 
-        println!("Starting SSE MCP server on http://0.0.0.0:{}/sse", self.port);
-        Server::start(transport).await?;
+        let cancel_run_tool = Tool {
+            name: "cancel_run".to_string(),
+            description: Some("Cancel a running test by run_id.".to_string()),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "run_id": {
+                        "type": "string",
+                        "description": "The UUID of the test run to cancel."
+                    }
+                },
+                "required": ["run_id"]
+            }),
+            annotations: None,
+        };
+
+        *backend_slot().write().await = Some(self.backend.clone());
+
+        let protocol = Server::builder(
+            "evento-mcp".to_string(),
+            env!("CARGO_PKG_VERSION").to_string(),
+            mcp_core::types::LATEST_PROTOCOL_VERSION,
+        )
+        .set_capabilities(ServerCapabilities {
+            tools: Some(mcp_core::types::ToolCapabilities {
+                list_changed: Some(false),
+            }),
+            ..Default::default()
+        })
+        .register_tool(get_spec_tool, tool_get_dsl_specification)
+        .register_tool(get_templates_tool, tool_get_test_templates)
+        .register_tool(validate_dsl_tool, tool_validate_dsl)
+        .register_tool(run_test_tool, tool_run_test)
+        .register_tool(get_run_results_tool, tool_get_run_results)
+        .register_tool(list_runs_tool, tool_list_runs)
+        .register_tool(cancel_run_tool, tool_cancel_run)
+        .build();
+
+        match &self.transport {
+            McpTransport::Sse { host, port } => {
+                info!(
+                    "Starting Evento MCP SSE server on http://{}:{}/sse",
+                    host, port
+                );
+                let transport = ServerSseTransport::new(host.clone(), *port, protocol);
+                Server::start(transport).await?;
+            }
+            McpTransport::Stdio => {
+                info!("Starting Evento MCP Stdio server");
+                let transport = ServerStdioTransport::new(protocol);
+                Server::start(transport).await?;
+            }
+        }
 
         Ok(())
     }

@@ -1,7 +1,10 @@
-use serde::{Deserialize, Serialize};
-use uuid::Uuid;
 use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+
+fn default_step_timeout_ms() -> u64 {
+    10_000
+}
 
 /// The overall execution plan for a given TestPlan
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -17,6 +20,8 @@ pub struct ExecutionPlan {
 pub struct ExecutionConfig {
     pub virtual_users: u32,
     pub duration_ms: u64,
+    #[serde(default = "default_step_timeout_ms")]
+    pub step_timeout_ms: u64,
     pub mock_strategy: String,
 }
 
@@ -64,6 +69,8 @@ pub struct StepResult {
     pub run_id: String,
     pub vu_id: u32,
     pub task_id: String,
+    #[serde(default)]
+    pub step_name: String,
     pub retry_attempt: u32,
     pub status: StepStatus,
     pub latency_ms: u64,

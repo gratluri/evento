@@ -1,0 +1,49 @@
+test: billing.functional_rhai_branching
+description: Functional API verification with Rhai discount logic and conditional branching
+config:
+  mock_strategy: auto
+  virtual_users: 1
+  timeout: 30s
+scenario:
+  - name: create_quote
+    protocol: http
+    endpoint: http://localhost:8081/api/quotes
+    method: POST
+    body:
+      amount: 200
+    mock:
+      response:
+        status: 201
+        body:
+          quoteId: "${$faker.uuid()}"
+          subtotal: "${$request.body.amount}"
+    extract:
+      quoteId: json.quoteId
+      subtotal: json.subtotal
+    validate:
+      - response.status == 201
+
+  - name: apply_discount
+    protocol: script
+    script: |
+      let sub = parse_int(context.subtotal);
+      let final_total = sub - 25;
+      context.final_total = final_total.to_string();
+    on_success: confirm_order
+
+  - name: confirm_order
+    protocol: http
+    endpoint: http://localhost:8081/api/orders
+    method: POST
+    body:
+      quoteId: "${quoteId}"
+      total: "${final_total}"
+    mock:
+      response:
+        status: 200
+        body:
+          confirmed: true
+          orderId: "${$faker.uuid()}"
+    validate:
+      - response.status == 200
+      - json.confirmed == true

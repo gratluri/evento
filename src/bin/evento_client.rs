@@ -1,12 +1,16 @@
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use reqwest::Client;
 use serde_json::Value;
 use std::fs;
 use std::path::PathBuf;
-use anyhow::{Context, Result};
 
 #[derive(Parser, Debug)]
-#[command(name = "evento-client", version, about = "CLI for interacting with Evento Server")]
+#[command(
+    name = "evento-client",
+    version,
+    about = "CLI for interacting with Evento Server"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
@@ -19,7 +23,7 @@ enum Commands {
         /// The URL of the Evento server
         #[arg(short, long, default_value = "http://localhost:8080")]
         server: String,
-        
+
         /// The path to the YAML test plan
         #[arg(short, long, value_name = "FILE")]
         plan: PathBuf,
@@ -33,7 +37,7 @@ enum Commands {
     Status {
         #[arg(short, long, default_value = "http://localhost:8080")]
         server: String,
-        
+
         #[arg(short, long)]
         run_id: String,
     },
@@ -48,18 +52,19 @@ async fn main() -> Result<()> {
         Commands::Run { server, plan } => {
             let yaml_content = fs::read_to_string(&plan)
                 .with_context(|| format!("Failed to read plan file {:?}", plan))?;
-            
+
             let url = format!("{}/api/v1/tests/run", server);
             let payload = serde_json::json!({
                 "yaml_content": yaml_content
             });
-            
-            let res = client.post(&url)
+
+            let res = client
+                .post(&url)
                 .json(&payload)
                 .send()
                 .await
                 .with_context(|| format!("Failed to connect to server at {}", server))?;
-            
+
             if res.status().is_success() {
                 let response_json: Value = res.json().await?;
                 println!("Run submitted successfully!");
@@ -71,10 +76,8 @@ async fn main() -> Result<()> {
         }
         Commands::List { server } => {
             let url = format!("{}/api/v1/tests/runs", server);
-            let res = client.get(&url)
-                .send()
-                .await?;
-                
+            let res = client.get(&url).send().await?;
+
             if res.status().is_success() {
                 let runs: Vec<String> = res.json().await?;
                 println!("Runs:");
@@ -87,10 +90,8 @@ async fn main() -> Result<()> {
         }
         Commands::Status { server, run_id } => {
             let url = format!("{}/api/v1/tests/runs/{}", server, run_id);
-            let res = client.get(&url)
-                .send()
-                .await?;
-                
+            let res = client.get(&url).send().await?;
+
             if res.status().is_success() {
                 let status: Value = res.json().await?;
                 println!("{}", serde_json::to_string_pretty(&status)?);

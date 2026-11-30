@@ -3,11 +3,11 @@
 // Covers all features specified in DSL_SPECIFICATION.md
 // =============================================================================
 
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::path::Path;
-use anyhow::{Context, Result};
 use std::fs;
+use std::path::Path;
 
 // =============================================================================
 // Top-Level: TestPlan
@@ -76,8 +76,8 @@ impl TestPlan {
     }
 
     pub fn from_yaml_str(yaml: &str) -> Result<Self> {
-        let plan: TestPlan = serde_yaml::from_str(yaml)
-            .with_context(|| "Failed to parse YAML test plan")?;
+        let plan: TestPlan =
+            serde_yaml::from_str(yaml).with_context(|| "Failed to parse YAML test plan")?;
         Ok(plan)
     }
 }
@@ -233,7 +233,6 @@ pub struct Step {
     pub description: Option<String>,
 
     // --- Protocol Execution Fields (§7) ---
-
     /// Protocol driver: https, kafka, grpc, database, etc. (§7).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub protocol: Option<String>,
@@ -255,7 +254,6 @@ pub struct Step {
     pub body: Option<serde_yaml::Value>,
 
     // --- Kafka Fields (§7.2) — deferred for detailed impl ---
-
     /// Kafka topic name (§7.2).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub topic: Option<String>,
@@ -277,13 +275,11 @@ pub struct Step {
     pub within: Option<WithinConfig>,
 
     // --- gRPC Fields (§7.3) ---
-
     /// Fully qualified gRPC service method (§7.3).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub service: Option<String>,
 
     // --- Database Fields (§7.4) ---
-
     /// Database connection URI (§7.4).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub connection: Option<String>,
@@ -293,7 +289,6 @@ pub struct Step {
     pub query: Option<String>,
 
     // --- Control Flow (§5) ---
-
     /// Fire-and-forget flag (§5.5). If true, execution continues immediately.
     #[serde(default)]
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -343,19 +338,16 @@ pub struct Step {
     pub retry: Option<RetryConfig>,
 
     // --- State Management (§6) ---
-
     /// Extract variables from protocol response into context (§6.2).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub extract: Option<HashMap<String, String>>,
 
     // --- Metrics (§10.2) ---
-
     /// Custom business metric tracking (§10.2).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub track_metric: Option<TrackMetric>,
 
     // --- Scripting (§9) ---
-
     /// Inline script content (§9.1).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub script: Option<String>,
@@ -369,7 +361,6 @@ pub struct Step {
     pub transform: Option<Vec<Transform>>,
 
     // --- Modularity (§11) ---
-
     /// Module to invoke (§11.1).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub use_module: Option<String>,
@@ -383,7 +374,6 @@ pub struct Step {
     pub outputs_to: Option<String>,
 
     // --- Mocking (§7.6) ---
-
     /// Step-level mock definition (§7.6). Provides synthetic responses
     /// when the target service is unavailable or when running in mock mode.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -734,8 +724,8 @@ pub struct ModuleDefinition {
 
 impl ModuleDefinition {
     pub fn from_yaml_str(yaml: &str) -> Result<Self> {
-        let module: ModuleDefinition = serde_yaml::from_str(yaml)
-            .with_context(|| "Failed to parse module YAML")?;
+        let module: ModuleDefinition =
+            serde_yaml::from_str(yaml).with_context(|| "Failed to parse module YAML")?;
         Ok(module)
     }
 }

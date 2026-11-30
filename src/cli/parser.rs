@@ -1,8 +1,20 @@
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
 
+#[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]
+pub enum OutputFormat {
+    Pretty,
+    Json,
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]
+pub enum McpTransportArg {
+    Sse,
+    Stdio,
+}
+
 #[derive(Parser, Debug)]
-#[command(author, version, about, long_about = None)]
+#[command(author, version, about = "evento — AI-first multi-protocol integration, chaos, and load testing platform", long_about = None)]
 pub struct Cli {
     #[command(subcommand)]
     pub command: Commands,
@@ -10,22 +22,80 @@ pub struct Cli {
 
 #[derive(Subcommand, Debug)]
 pub enum Commands {
-    /// Run a test plan
+    /// Execute a YAML test plan locally
     Run {
-        /// The path to the YAML test plan
+        /// Path to the YAML test plan
+        #[arg(short, long, value_name = "FILE")]
+        plan: PathBuf,
+
+        /// Output format: pretty or json
+        #[arg(short, long, value_enum, default_value_t = OutputFormat::Pretty)]
+        format: OutputFormat,
+
+        /// Persistent data directory (defaults to an ephemeral temp directory per local run)
+        #[arg(long, value_name = "DIR")]
+        data_dir: Option<PathBuf>,
+    },
+    /// Statically parse and compile a YAML test plan without executing it
+    Validate {
+        /// Path to the YAML test plan
         #[arg(short, long, value_name = "FILE")]
         plan: PathBuf,
     },
-    /// Start the MCP server
+    /// Start the Evento MCP Server for AI agent workflows
     Mcp {
-        /// Port to run the MCP server on
-        #[arg(short, long, default_value_t = 8080)]
+        /// Transport mode: sse or stdio
+        #[arg(short, long, value_enum, default_value_t = McpTransportArg::Sse)]
+        transport: McpTransportArg,
+
+        /// Host interface for SSE transport
+        #[arg(long, default_value = "0.0.0.0")]
+        host: String,
+
+        /// Port for SSE transport
+        #[arg(short, long, default_value_t = 8090)]
         port: u16,
+
+        /// Optional remote Evento server URL (e.g. http://localhost:8080)
+        #[arg(short, long, value_name = "URL")]
+        server: Option<String>,
+
+        /// Local Sled data directory when running standalone embedded MCP
+        #[arg(long, value_name = "DIR")]
+        data_dir: Option<PathBuf>,
     },
-    /// Start the Evento Server (Admin UI, REST API)
+    /// Start the Evento Server (Admin UI, REST API, Simulator, and optional MCP SSE)
     Server {
-        /// Port to run the server on
+        /// Host address to bind
+        #[arg(long, default_value = "0.0.0.0")]
+        host: String,
+
+        /// Port to run the REST API and Admin UI on (Simulator runs on port + 1)
         #[arg(short, long, default_value_t = 8080)]
         port: u16,
-    }
+
+        /// Port to run the embedded MCP SSE server on
+        #[arg(long, default_value_t = 8090)]
+        mcp_port: u16,
+
+        /// Disable the embedded MCP SSE server
+        #[arg(long, default_value_t = false)]
+        no_mcp: bool,
+
+        /// Optional Postgres analytics connection URL (falls back to Sled-only if omitted or offline)
+        #[arg(long, value_name = "URL")]
+        postgres_url: Option<String>,
+
+        /// Persistent Sled data directory
+        #[arg(long, value_name = "DIR")]
+        data_dir: Option<PathBuf>,
+
+        /// Maximum concurrent test runs
+        #[arg(long)]
+        max_concurrent_runs: Option<usize>,
+
+        /// Maximum concurrent active Virtual Users
+        #[arg(long)]
+        max_active_vus: Option<u32>,
+    },
 }

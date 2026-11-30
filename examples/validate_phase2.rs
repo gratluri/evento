@@ -1,12 +1,11 @@
 use anyhow::Result;
 use evento::dsl::dsl_parser::TestPlan;
 use evento::engine::compiler::Compiler;
-use evento::engine::manager::RunManager;
 use evento::engine::config::StorageConfig;
+use evento::engine::manager::RunManager;
 use evento::engine::storage::sled_store::SledStore;
 use std::sync::Arc;
 use tempfile::tempdir;
-use tokio;
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -14,8 +13,10 @@ async fn main() -> Result<()> {
 
     // 1. Setup temporary Sled store
     let temp = tempdir()?;
-    let mut config = StorageConfig::default();
-    config.data_dir = temp.path().to_path_buf();
+    let config = StorageConfig {
+        data_dir: temp.path().to_path_buf(),
+        ..Default::default()
+    };
     let store = Arc::new(SledStore::new(&config)?);
 
     // 2. Load the checkout mock plan (or a simple plan in memory)
@@ -43,7 +44,7 @@ scenario:
     // 3. Compile
     let exec_plan = Compiler::compile(&test_plan)?;
     println!("Compiled Plan: run_id={}", exec_plan.run_id);
-    
+
     // Store plan
     store.store_run(&exec_plan.run_id, &serde_json::to_string(&exec_plan)?)?;
 

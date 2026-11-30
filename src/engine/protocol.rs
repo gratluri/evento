@@ -1,9 +1,9 @@
-use crate::engine::context::VuContext;
 use crate::dsl::dsl_parser::Step;
+use crate::engine::context::VuContext;
 use anyhow::Result;
-use std::collections::HashMap;
 use async_trait::async_trait;
 use reqwest::Method;
+use std::collections::HashMap;
 
 /// Represents a standardized response from any protocol (HTTP, Kafka, DB, etc.)
 #[derive(Debug, Clone)]
@@ -18,36 +18,89 @@ pub struct ProtocolResponse {
 
 impl ProtocolResponse {
     pub fn extract(&self, path: &str) -> Option<String> {
-        if let Some(header_key) = path.strip_prefix("header.") {
-            return self.headers.get(header_key).cloned();
+        if path == "response.status" || path == "response.status_code" {
+            return Some(self.status_code.to_string());
         }
-        
-        if let Some(json_path) = path.strip_prefix("json.") {
-            if let Some(json) = &self.body_json {
-                let mut current = json;
-                for part in json_path.split('.') {
-                    if let Some(next) = current.get(part) {
-                        current = next;
-                    } else if let Ok(idx) = part.parse::<usize>() {
-                        if let Some(next) = current.get(idx) {
-                            current = next;
-                        } else {
-                            return None;
-                        }
-                    } else {
-                        return None;
-                    }
-                }
-                
-                if let Some(s) = current.as_str() {
-                    return Some(s.to_string());
+
+        if let Some(header_key) = path.strip_prefix("header.") {
+            return self.lookup_header(header_key);
+        }
+
+        if let Some(inner) = path
+            .strip_prefix("header[")
+            .and_then(|s| s.strip_suffix(']'))
+        {
+            let key = inner.trim_matches(|c| c == '\'' || c == '"');
+            return self.lookup_header(key);
+        }
+
+        let json_path = path
+            .strip_prefix("json.")
+            .or_else(|| path.strip_prefix("response.body."))
+            .or_else(|| path.strip_prefix("result."))
+            .or_else(|| path.strip_prefix("message."))
+            .or_else(|| path.strip_prefix("response."));
+
+        if let Some(json_path) = json_path
+            && let Some(json) = &self.body_json
+        {
+            let mut current = json;
+            for segment in split_json_path(json_path) {
+                if let Some(next) = current.get(&segment) {
+                    current = next;
+                } else if let Ok(idx) = segment.parse::<usize>() {
+                    current = current.get(idx)?;
                 } else {
-                    return Some(current.to_string());
+                    return None;
                 }
+            }
+
+            if let Some(s) = current.as_str() {
+                return Some(s.to_string());
+            } else {
+                return Some(current.to_string());
             }
         }
         None
     }
+
+    fn lookup_header(&self, key: &str) -> Option<String> {
+        if let Some(v) = self.headers.get(key) {
+            return Some(v.clone());
+        }
+        let target = key.to_ascii_lowercase();
+        self.headers
+            .iter()
+            .find(|(k, _)| k.to_ascii_lowercase() == target)
+            .map(|(_, v)| v.clone())
+    }
+}
+
+fn split_json_path(path: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    for dot_part in path.split('.') {
+        let mut rest = dot_part;
+        while let Some(bracket_start) = rest.find('[') {
+            let prefix = &rest[..bracket_start];
+            if !prefix.is_empty() {
+                parts.push(prefix.to_string());
+            }
+            let after = &rest[bracket_start + 1..];
+            if let Some(bracket_end) = after.find(']') {
+                let idx_str = after[..bracket_end].trim_matches(|c| c == '\'' || c == '"');
+                if !idx_str.is_empty() {
+                    parts.push(idx_str.to_string());
+                }
+                rest = &after[bracket_end + 1..];
+            } else {
+                break;
+            }
+        }
+        if !rest.is_empty() {
+            parts.push(rest.to_string());
+        }
+    }
+    parts
 }
 
 /// A trait that defines how a protocol should be executed.
@@ -57,7 +110,7 @@ pub trait ProtocolExecutor {
     async fn execute(&self, step: &Step, ctx: &mut VuContext) -> Result<ProtocolResponse>;
 }
 
-/// HTTP Protocol implementation
+/// HTTP/HTTPS Protocol implementation
 pub struct HttpExecutor;
 
 #[async_trait]
@@ -97,7 +150,7 @@ impl ProtocolExecutor for HttpExecutor {
         }
 
         let start = std::time::Instant::now();
-        
+
         let response = request.send().await?;
         let latency_ms = start.elapsed().as_millis() as u64;
         let status_code = response.status().as_u16();
@@ -110,7 +163,7 @@ impl ProtocolExecutor for HttpExecutor {
         }
 
         let bytes = response.bytes().await?.to_vec();
-        
+
         let mut body_json = None;
         let mut body_text = None;
 
@@ -137,39 +190,55 @@ pub struct PostgresExecutor;
 #[async_trait]
 impl ProtocolExecutor for PostgresExecutor {
     async fn execute(&self, step: &Step, ctx: &mut VuContext) -> Result<ProtocolResponse> {
-        let endpoint_str = step.connection.as_deref().or(step.endpoint.as_deref()).ok_or_else(|| anyhow::anyhow!("Postgres protocol requires an endpoint or connection"))?;
+        let endpoint_str = step
+            .connection
+            .as_deref()
+            .or(step.endpoint.as_deref())
+            .ok_or_else(|| {
+                anyhow::anyhow!("Postgres protocol requires an endpoint or connection")
+            })?;
         let url = ctx.interpolate(endpoint_str);
 
         // Extract query from body or query
-        let query_str = step.query.as_ref()
-            .map(|s| s.as_str())
+        let query_str = step
+            .query
+            .as_deref()
             .or_else(|| step.body.as_ref().and_then(|v| v.as_str()))
-            .ok_or_else(|| anyhow::anyhow!("Postgres protocol requires a SQL query string in the 'query' or 'body' field"))?;
-        
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Postgres protocol requires a SQL query string in the 'query' or 'body' field"
+                )
+            })?;
+
         let query_str = ctx.interpolate(query_str);
-        
+
         let pool = ctx.get_postgres_client(&url).await?.clone();
 
-        use sqlx::{Row, Column};
+        use sqlx::{Column, Row};
         let start = std::time::Instant::now();
         let rows = sqlx::query(&query_str).fetch_all(&pool).await?;
         let latency_ms = start.elapsed().as_millis() as u64;
 
         let mut result_obj = serde_json::Map::new();
-        result_obj.insert("row_count".to_string(), serde_json::Value::Number(rows.len().into()));
-        
+        result_obj.insert(
+            "row_count".to_string(),
+            serde_json::Value::Number(rows.len().into()),
+        );
+
         let mut rows_json = Vec::new();
         for row in rows {
             let mut row_map = serde_json::Map::new();
             for col in row.columns() {
                 let name = col.name();
                 // Attempt to extract as different types and convert to string
-                let val: Option<String> = row.try_get::<String, _>(name).ok()
+                let val: Option<String> = row
+                    .try_get::<String, _>(name)
+                    .ok()
                     .or_else(|| row.try_get::<i32, _>(name).ok().map(|i| i.to_string()))
                     .or_else(|| row.try_get::<i64, _>(name).ok().map(|i| i.to_string()))
                     .or_else(|| row.try_get::<f64, _>(name).ok().map(|f| f.to_string()))
                     .or_else(|| row.try_get::<bool, _>(name).ok().map(|b| b.to_string()));
-                
+
                 if let Some(s) = val {
                     row_map.insert(name.to_string(), serde_json::Value::String(s));
                 } else {
@@ -179,7 +248,7 @@ impl ProtocolExecutor for PostgresExecutor {
             rows_json.push(serde_json::Value::Object(row_map));
         }
         result_obj.insert("rows".to_string(), serde_json::Value::Array(rows_json));
-        
+
         Ok(ProtocolResponse {
             status_code: 200,
             latency_ms,
@@ -196,29 +265,51 @@ pub struct KafkaExecutor;
 #[async_trait]
 impl ProtocolExecutor for KafkaExecutor {
     async fn execute(&self, step: &Step, ctx: &mut VuContext) -> Result<ProtocolResponse> {
-        let endpoint_str = step.connection.as_deref().or(step.endpoint.as_deref()).ok_or_else(|| anyhow::anyhow!("Kafka protocol requires an endpoint (brokers)"))?;
+        let endpoint_str = step
+            .connection
+            .as_deref()
+            .or(step.endpoint.as_deref())
+            .ok_or_else(|| anyhow::anyhow!("Kafka protocol requires an endpoint (brokers)"))?;
         let url = ctx.interpolate(endpoint_str);
 
         let client = ctx.get_kafka_client(&url).await?;
 
-        let topic_name = step.headers.as_ref()
-            .and_then(|h| h.get("topic"))
-            .ok_or_else(|| anyhow::anyhow!("Kafka protocol requires a 'topic' header"))?;
+        let topic_name = step
+            .topic
+            .as_deref()
+            .or_else(|| {
+                step.headers
+                    .as_ref()
+                    .and_then(|h| h.get("topic").map(String::as_str))
+            })
+            .ok_or_else(|| {
+                anyhow::anyhow!("Kafka protocol requires a 'topic' field or 'headers.topic'")
+            })?;
         let topic_name = ctx.interpolate(topic_name);
 
-        let partition_client = client.partition_client(topic_name.clone(), 0, rskafka::client::partition::UnknownTopicHandling::Retry).await?;
+        let partition_client = client
+            .partition_client(
+                topic_name.clone(),
+                0,
+                rskafka::client::partition::UnknownTopicHandling::Retry,
+            )
+            .await?;
 
-        let body_str = step.body.as_ref()
+        let body_str = step
+            .body
+            .as_ref()
             .and_then(|v| v.as_str())
             .map(|s| s.to_string())
             .unwrap_or_else(|| {
                 if let Some(v) = &step.body {
                     serde_json::to_string(v).unwrap_or_default()
+                } else if let Some(msg) = &step.message {
+                    serde_json::to_string(msg).unwrap_or_default()
                 } else {
-                    "".to_string()
+                    String::new()
                 }
             });
-        
+
         let body_str = ctx.interpolate(&body_str);
 
         let start = std::time::Instant::now();
@@ -230,7 +321,12 @@ impl ProtocolExecutor for KafkaExecutor {
             timestamp: chrono::Utc::now(),
         };
 
-        partition_client.produce(vec![record], rskafka::client::partition::Compression::NoCompression).await?;
+        partition_client
+            .produce(
+                vec![record],
+                rskafka::client::partition::Compression::NoCompression,
+            )
+            .await?;
         let latency_ms = start.elapsed().as_millis() as u64;
 
         Ok(ProtocolResponse {
@@ -249,17 +345,28 @@ pub struct CassandraExecutor;
 #[async_trait]
 impl ProtocolExecutor for CassandraExecutor {
     async fn execute(&self, step: &Step, ctx: &mut VuContext) -> Result<ProtocolResponse> {
-        let endpoint_str = step.connection.as_deref().or(step.endpoint.as_deref()).ok_or_else(|| anyhow::anyhow!("Cassandra protocol requires an endpoint or connection"))?;
+        let endpoint_str = step
+            .connection
+            .as_deref()
+            .or(step.endpoint.as_deref())
+            .ok_or_else(|| {
+                anyhow::anyhow!("Cassandra protocol requires an endpoint or connection")
+            })?;
         let url = ctx.interpolate(endpoint_str);
 
         // Extract query from body or query
-        let query_str = step.query.as_ref()
-            .map(|s| s.as_str())
+        let query_str = step
+            .query
+            .as_deref()
             .or_else(|| step.body.as_ref().and_then(|v| v.as_str()))
-            .ok_or_else(|| anyhow::anyhow!("Cassandra protocol requires a CQL query string in the 'query' or 'body' field"))?;
-        
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Cassandra protocol requires a CQL query string in the 'query' or 'body' field"
+                )
+            })?;
+
         let query_str = ctx.interpolate(query_str);
-        
+
         let session = ctx.get_cassandra_client(&url).await?.clone();
 
         let start = std::time::Instant::now();
@@ -268,13 +375,15 @@ impl ProtocolExecutor for CassandraExecutor {
         let latency_ms = start.elapsed().as_millis() as u64;
 
         let mut result_obj = serde_json::Map::new();
-        // We just return tracing info for MVP. To return full rows, we'd iterate result.rows.
         if let Some(rows) = result.rows {
-            result_obj.insert("row_count".to_string(), serde_json::Value::Number(rows.len().into()));
+            result_obj.insert(
+                "row_count".to_string(),
+                serde_json::Value::Number(rows.len().into()),
+            );
         } else {
             result_obj.insert("row_count".to_string(), serde_json::Value::Number(0.into()));
         }
-        
+
         Ok(ProtocolResponse {
             status_code: 200,
             latency_ms,
@@ -291,10 +400,19 @@ pub struct ScriptExecutor;
 #[async_trait]
 impl ProtocolExecutor for ScriptExecutor {
     async fn execute(&self, step: &Step, ctx: &mut VuContext) -> Result<ProtocolResponse> {
-        let script_content = step.script.as_deref().ok_or_else(|| anyhow::anyhow!("Script protocol requires 'script' field"))?;
-        
-        let engine = rhai::Engine::new();
-        
+        let script_content = step
+            .script
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("Script protocol requires 'script' field"))?;
+
+        let mut engine = rhai::Engine::new();
+        // Enforce sandbox safety limits to prevent infinite loops or memory exhaustion
+        engine.set_max_operations(100_000);
+        engine.set_max_call_levels(32);
+        engine.set_max_string_size(1_048_576);
+        engine.set_max_array_size(10_000);
+        engine.set_max_map_size(10_000);
+
         // Convert ctx.variables to a rhai::Map
         let mut context_map = rhai::Map::new();
         for (k, v) in &ctx.variables {
@@ -305,7 +423,8 @@ impl ProtocolExecutor for ScriptExecutor {
         scope.push("context", context_map);
 
         let start = std::time::Instant::now();
-        engine.eval_with_scope::<()>(&mut scope, script_content)
+        engine
+            .eval_with_scope::<()>(&mut scope, script_content)
             .map_err(|e| anyhow::anyhow!("Script error: {}", e))?;
         let latency_ms = start.elapsed().as_millis() as u64;
 

@@ -1,37 +1,33 @@
-FROM rust:latest as builder
+FROM rust:1.86-bookworm AS builder
 
 WORKDIR /app
-ARG CACHE_BUST=4
-RUN apt-get update && apt-get install -y lld clang && rm -rf /var/lib/apt/lists/*
-COPY . /app
+COPY Cargo.toml Cargo.lock ./
+COPY src ./src
+COPY DSL_SPECIFICATION.md ./DSL_SPECIFICATION.md
 
-# Build debug binary and examples for validation with restricted parallelism and lld linker
-ENV RUSTFLAGS="-C link-arg=-fuse-ld=lld"
-RUN cargo build -j 1
-RUN cargo build --examples -j 1
+RUN cargo build --release --bin evento --bin evento-client
 
-# Create a lightweight runtime image
 FROM debian:bookworm-slim
 
 RUN apt-get update && apt-get install -y \
     ca-certificates \
-    && rm -rf /var/lib/apt/lists/*
+    curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --create-home --shell /bin/bash evento
 
-WORKDIR /app
+USER evento
+WORKDIR /home/evento
 
-# Copy validation example from builder
-COPY --from=builder /app/target/debug/examples/validate_phase1 /usr/local/bin/validate_phase1
-# Copy the main binary
-COPY --from=builder /app/target/debug/evento /usr/local/bin/evento
-# Copy the client binary
-COPY --from=builder /app/target/debug/evento-client /usr/local/bin/evento-client
+COPY --from=builder /app/target/release/evento /usr/local/bin/evento
+COPY --from=builder /app/target/release/evento-client /usr/local/bin/evento-client
 
-# Ensure storage directory exists and has correct permissions
-RUN mkdir -p /root/.evento/data
-VOLUME /root/.evento/data
+RUN mkdir -p /home/evento/.evento/data
+VOLUME /home/evento/.evento/data
 
-# Expose the Admin UI port and Simulator port
-EXPOSE 8080 8081
+EXPOSE 8080 8081 8090
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD curl -fsS http://127.0.0.1:8080/api/status || exit 1
 
 ENTRYPOINT ["evento"]
-CMD ["server", "--port", "8080"]
+CMD ["server", "--host", "0.0.0.0", "--port", "8080", "--mcp-port", "8090"]

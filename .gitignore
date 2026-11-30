@@ -1,4 +1,6 @@
 /target
+/.evento_data
 /.evento_test_data
+/.test_suite
 *.log
 scratch_*

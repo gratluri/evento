@@ -1,0 +1,36 @@
+test: payments.load_chaos_resilience
+description: Multi-VU load and chaos test validating exponential retry recovery
+config:
+  mode: realtime
+  mock_strategy: required
+  virtual_users: 5
+  duration: 15s
+  step_timeout: 5s
+scenario:
+  - name: flaky_gateway
+    protocol: https
+    endpoint: /api/gateway/authorize
+    method: POST
+    retry:
+      max_attempts: 6
+      backoff: exponential
+      delay: 5ms
+    mock:
+      behavior:
+        error_rate: 0.25
+        error_response:
+          status: 503
+          body:
+            error: "Service Unavailable"
+        latency:
+          distribution: uniform
+          min: 5ms
+          max: 15ms
+      response:
+        status: 200
+        body:
+          authorized: true
+          authCode: "${$faker.uuid()}"
+    validate:
+      - response.status == 200
+      - json.authorized == true

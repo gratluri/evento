@@ -1,79 +1,193 @@
-use actix_web::{test, web, App};
-use evento::admin::server::{configure_admin_routes, AppState, SystemStatus};
-use evento::engine::storage::sled_store::SledStore;
+use actix_web::{App, http::StatusCode, test, web};
+use evento::admin::server::{
+    AppState, RunLimiter, SystemMetricSnapshot, SystemStatus, configure_admin_routes,
+};
 use evento::engine::config::StorageConfig;
-use std::sync::Arc;
-use tempfile::tempdir;
-use tokio::sync::RwLock;
+use evento::engine::storage::sled_store::SledStore;
 use scraper::{Html, Selector};
 use serde_json::Value;
+use std::collections::VecDeque;
+use std::sync::Arc;
+use tempfile::{TempDir, tempdir};
+use tokio::sync::RwLock;
+use tokio::time::{Duration, sleep};
 
-fn create_mock_state() -> web::Data<AppState> {
+fn create_mock_state(
+    max_concurrent_runs: usize,
+    max_active_vus: u32,
+) -> (web::Data<AppState>, TempDir) {
     let temp = tempdir().unwrap();
-    let mut config = StorageConfig::default();
-    config.data_dir = temp.path().to_path_buf();
+    let config = StorageConfig {
+        data_dir: temp.path().to_path_buf(),
+        ..Default::default()
+    };
     let sled_store = Arc::new(SledStore::new(&config).unwrap());
 
-    web::Data::new(AppState {
+    let state = web::Data::new(AppState {
         status: Arc::new(RwLock::new(SystemStatus {
             evento_core: "Active".to_string(),
             sled_store: "Green".to_string(),
-            postgres_store: "Green".to_string(),
-            mcp_server: "Green".to_string(),
+            postgres_store: "Disabled (Sled-only)".to_string(),
+            mcp_server: "Green (:8090)".to_string(),
             uptime_seconds: 42,
         })),
+        metrics_history: Arc::new(RwLock::new(VecDeque::<SystemMetricSnapshot>::new())),
         sled: sled_store,
-    })
+        postgres: Arc::new(RwLock::new(None)),
+        limiter: Arc::new(RunLimiter::new(max_concurrent_runs, max_active_vus)),
+    });
+    (state, temp)
 }
 
 #[actix_web::test]
 async fn test_admin_ui_html_components() {
-    // 1. Initialize the app for testing
-    let app = test::init_service(App::new().app_data(create_mock_state()).configure(configure_admin_routes)).await;
+    let (state, _temp) = create_mock_state(10, 500);
+    let app =
+        test::init_service(App::new().app_data(state).configure(configure_admin_routes)).await;
 
-    // 2. Make a request to the root HTML route
     let req = test::TestRequest::get().uri("/").to_request();
     let resp = test::call_service(&app, req).await;
-
-    // 3. Ensure it returns 200 OK
     assert!(resp.status().is_success());
 
-    // 4. Extract HTML content
     let body = test::read_body(resp).await;
     let html_str = String::from_utf8(body.to_vec()).expect("Response is not valid UTF-8");
-    
-    // 5. Parse the HTML using scraper
     let document = Html::parse_document(&html_str);
 
-    // 6. Define selectors for required components
-    let evento_card_selector = Selector::parse("#card-evento").unwrap();
-    let sled_card_selector = Selector::parse("#card-sled").unwrap();
-    let postgres_card_selector = Selector::parse("#card-postgres").unwrap();
-    let runs_section_selector = Selector::parse("#runs").unwrap();
-    let inspector_selector = Selector::parse("#run-inspector").unwrap();
-    
-    // 7. Assert that all critical UI components exist in the DOM
-    assert!(document.select(&evento_card_selector).next().is_some(), "Evento card missing from UI");
-    assert!(document.select(&sled_card_selector).next().is_some(), "Sled card missing from UI");
-    assert!(document.select(&postgres_card_selector).next().is_some(), "Postgres card missing from UI");
-    assert!(document.select(&runs_section_selector).next().is_some(), "Runs section missing from UI");
-    assert!(document.select(&inspector_selector).next().is_some(), "Run inspector missing from UI");
+    for selector_str in [
+        "#card-evento",
+        "#card-sled",
+        "#card-postgres",
+        "#runs",
+        "#run-inspector",
+    ] {
+        let sel = Selector::parse(selector_str).unwrap();
+        assert!(
+            document.select(&sel).next().is_some(),
+            "Missing DOM selector {}",
+            selector_str
+        );
+    }
 }
 
 #[actix_web::test]
 async fn test_admin_api_status() {
-    let app = test::init_service(App::new().app_data(create_mock_state()).configure(configure_admin_routes)).await;
+    let (state, _temp) = create_mock_state(10, 500);
+    let app =
+        test::init_service(App::new().app_data(state).configure(configure_admin_routes)).await;
+
     let req = test::TestRequest::get().uri("/api/status").to_request();
     let resp = test::call_service(&app, req).await;
-
     assert!(resp.status().is_success());
 
     let body = test::read_body(resp).await;
     let json: Value = serde_json::from_slice(&body).expect("Response is not valid JSON");
 
-    // Ensure all critical status fields are returned
-    assert!(json.get("evento_core").is_some(), "Missing evento_core status");
-    assert!(json.get("sled_store").is_some(), "Missing sled_store status");
-    assert!(json.get("postgres_store").is_some(), "Missing postgres_store status");
-    assert!(json.get("mcp_server").is_some(), "Missing mcp_server status");
+    assert!(json.get("evento_core").is_some());
+    assert!(json.get("sled_store").is_some());
+    assert!(json.get("postgres_store").is_some());
+    assert!(json.get("mcp_server").is_some());
+}
+
+#[actix_web::test]
+async fn test_admin_api_run_lifecycle_and_cancel() {
+    let (state, _temp) = create_mock_state(10, 500);
+    let app =
+        test::init_service(App::new().app_data(state).configure(configure_admin_routes)).await;
+
+    let yaml = r#"
+test: api.lifecycle_check
+config:
+  mock_strategy: required
+  virtual_users: 1
+scenario:
+  - name: step_ok
+    protocol: https
+    endpoint: /api/ping
+    method: GET
+    mock:
+      response:
+        status: 200
+        body:
+          ok: true
+    validate:
+      - response.status == 200
+      - json.ok == true
+"#;
+
+    let submit_req = test::TestRequest::post()
+        .uri("/api/v1/tests/run")
+        .set_json(serde_json::json!({ "yaml_content": yaml }))
+        .to_request();
+    let submit_resp = test::call_service(&app, submit_req).await;
+    assert_eq!(submit_resp.status(), StatusCode::ACCEPTED);
+    let submit_json: Value = test::read_body_json(submit_resp).await;
+    let run_id = submit_json["run_id"].as_str().unwrap().to_string();
+
+    // Poll until completed
+    for _ in 0..40 {
+        let get_req = test::TestRequest::get()
+            .uri(&format!("/api/v1/tests/runs/{}", run_id))
+            .to_request();
+        let get_resp = test::call_service(&app, get_req).await;
+        assert!(get_resp.status().is_success());
+        let get_json: Value = test::read_body_json(get_resp).await;
+        if get_json["state"] == "Completed" {
+            break;
+        }
+        sleep(Duration::from_millis(50)).await;
+    }
+
+    let summary_req = test::TestRequest::get()
+        .uri(&format!("/api/v1/tests/runs/{}/summary", run_id))
+        .to_request();
+    let summary_resp = test::call_service(&app, summary_req).await;
+    assert!(summary_resp.status().is_success());
+    let summary: Value = test::read_body_json(summary_resp).await;
+    assert_eq!(summary["total_steps"], 1);
+    assert_eq!(summary["passed_steps"], 1);
+    assert_eq!(summary["failed_steps"], 0);
+
+    let results_req = test::TestRequest::get()
+        .uri(&format!("/api/v1/tests/runs/{}/results", run_id))
+        .to_request();
+    let results_resp = test::call_service(&app, results_req).await;
+    assert!(results_resp.status().is_success());
+    let results: Value = test::read_body_json(results_resp).await;
+    assert_eq!(results.as_array().unwrap().len(), 1);
+
+    let cancel_req = test::TestRequest::delete()
+        .uri(&format!("/api/v1/tests/runs/{}", run_id))
+        .to_request();
+    let cancel_resp = test::call_service(&app, cancel_req).await;
+    assert!(cancel_resp.status().is_success());
+    let cancel_json: Value = test::read_body_json(cancel_resp).await;
+    assert_eq!(cancel_json["status"], "Cancelled");
+}
+
+#[actix_web::test]
+async fn test_admin_api_returns_429_when_limiter_saturated() {
+    let (state, _temp) = create_mock_state(1, 2);
+    // Hold the sole permit via limiter directly so the next POST hits 429 deterministically
+    let _held = state.limiter.try_acquire(1).unwrap();
+    let app =
+        test::init_service(App::new().app_data(state).configure(configure_admin_routes)).await;
+
+    let yaml = r#"
+test: api.overloaded
+config:
+  virtual_users: 1
+scenario:
+  - name: s1
+    protocol: https
+    endpoint: /
+    mock:
+      response:
+        status: 200
+"#;
+    let req = test::TestRequest::post()
+        .uri("/api/v1/tests/run")
+        .set_json(serde_json::json!({ "yaml_content": yaml }))
+        .to_request();
+    let resp = test::call_service(&app, req).await;
+    assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
 }

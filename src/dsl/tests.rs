@@ -1,4 +1,5 @@
 #[cfg(test)]
+#[allow(clippy::module_inception)]
 mod tests {
     use crate::dsl::dsl_parser::*;
 
@@ -160,7 +161,16 @@ scenario:
         let plan = TestPlan::from_yaml_str(yaml).unwrap();
         assert_eq!(plan.scenario.len(), 5);
         let names: Vec<&str> = plan.scenario.iter().map(|s| s.name.as_str()).collect();
-        assert_eq!(names, vec!["login", "get_profile", "update_settings", "submit_order", "logout"]);
+        assert_eq!(
+            names,
+            vec![
+                "login",
+                "get_profile",
+                "update_settings",
+                "submit_order",
+                "logout"
+            ]
+        );
     }
 
     #[test]
@@ -545,7 +555,10 @@ scenario:
 "#;
         let plan = TestPlan::from_yaml_str(yaml).unwrap();
         assert_eq!(plan.scenario.len(), 5);
-        assert_eq!(plan.scenario[1].on_success.as_deref(), Some("vip_processing"));
+        assert_eq!(
+            plan.scenario[1].on_success.as_deref(),
+            Some("vip_processing")
+        );
     }
 
     #[test]
@@ -1046,7 +1059,10 @@ scenario:
         assert_eq!(wait.len(), 2);
         assert_eq!(wait[0], "task_a");
         assert_eq!(plan.scenario[1].timeout.as_deref(), Some("30s"));
-        assert_eq!(plan.scenario[1].on_timeout.as_deref(), Some("handle_timeout"));
+        assert_eq!(
+            plan.scenario[1].on_timeout.as_deref(),
+            Some("handle_timeout")
+        );
     }
 
     #[test]
@@ -1329,7 +1345,10 @@ scenario:
         assert_eq!(functions.len(), 2);
         assert_eq!(functions[0].language, "rust");
         // Verify module use
-        assert_eq!(plan.scenario[0].use_module.as_deref(), Some("authenticate_user"));
+        assert_eq!(
+            plan.scenario[0].use_module.as_deref(),
+            Some("authenticate_user")
+        );
         assert_eq!(plan.scenario[0].outputs_to.as_deref(), Some("auth_context"));
         // Verify transform
         let transform = plan.scenario[1].transform.as_ref().unwrap();
@@ -1374,7 +1393,13 @@ validation:
         assert!(plan.scenario[0].script.is_some());
         assert_eq!(plan.scenario[0].runtime.as_deref(), Some("python"));
         // Verify global validation
-        let rules = plan.validation.as_ref().unwrap().business_rules.as_ref().unwrap();
+        let rules = plan
+            .validation
+            .as_ref()
+            .unwrap()
+            .business_rules
+            .as_ref()
+            .unwrap();
         assert_eq!(rules.len(), 2);
         assert_eq!(rules[0].name, "order_completion_rate");
         assert_eq!(rules[0].threshold, Some(0.95));
@@ -1583,7 +1608,13 @@ outputs:
         assert!(plan.scenario[6].retry.is_some());
 
         // Global validation
-        let rules = plan.validation.as_ref().unwrap().business_rules.as_ref().unwrap();
+        let rules = plan
+            .validation
+            .as_ref()
+            .unwrap()
+            .business_rules
+            .as_ref()
+            .unwrap();
         assert_eq!(rules.len(), 2);
     }
 
@@ -1872,7 +1903,10 @@ scenario:
         body: { ok: true }
 "#;
         let plan = TestPlan::from_yaml_str(yaml_auto).unwrap();
-        assert_eq!(plan.config.as_ref().unwrap().mock_strategy.as_deref(), Some("auto"));
+        assert_eq!(
+            plan.config.as_ref().unwrap().mock_strategy.as_deref(),
+            Some("auto")
+        );
 
         let yaml_required = r#"
 test: strategy_required
@@ -1888,7 +1922,10 @@ scenario:
         body: { ok: true }
 "#;
         let plan2 = TestPlan::from_yaml_str(yaml_required).unwrap();
-        assert_eq!(plan2.config.as_ref().unwrap().mock_strategy.as_deref(), Some("required"));
+        assert_eq!(
+            plan2.config.as_ref().unwrap().mock_strategy.as_deref(),
+            Some("required")
+        );
 
         let yaml_disabled = r#"
 test: strategy_disabled
@@ -1900,7 +1937,10 @@ scenario:
     endpoint: /api/test
 "#;
         let plan3 = TestPlan::from_yaml_str(yaml_disabled).unwrap();
-        assert_eq!(plan3.config.as_ref().unwrap().mock_strategy.as_deref(), Some("disabled"));
+        assert_eq!(
+            plan3.config.as_ref().unwrap().mock_strategy.as_deref(),
+            Some("disabled")
+        );
         assert!(plan3.scenario[0].mock.is_none());
     }
 
@@ -1945,14 +1985,48 @@ scenario:
         assert_eq!(plan.scenario.len(), 3);
         // All three steps have mocks
         for step in &plan.scenario {
-            assert!(step.mock.is_some(), "Step '{}' should have a mock", step.name);
+            assert!(
+                step.mock.is_some(),
+                "Step '{}' should have a mock",
+                step.name
+            );
         }
         // HTTP mock
-        assert_eq!(plan.scenario[0].mock.as_ref().unwrap().response.as_ref().unwrap().status, Some(200));
+        assert_eq!(
+            plan.scenario[0]
+                .mock
+                .as_ref()
+                .unwrap()
+                .response
+                .as_ref()
+                .unwrap()
+                .status,
+            Some(200)
+        );
         // Kafka mock
-        assert!(plan.scenario[1].mock.as_ref().unwrap().response.as_ref().unwrap().message.is_some());
+        assert!(
+            plan.scenario[1]
+                .mock
+                .as_ref()
+                .unwrap()
+                .response
+                .as_ref()
+                .unwrap()
+                .message
+                .is_some()
+        );
         // DB mock
-        assert!(plan.scenario[2].mock.as_ref().unwrap().response.as_ref().unwrap().rows.is_some());
+        assert!(
+            plan.scenario[2]
+                .mock
+                .as_ref()
+                .unwrap()
+                .response
+                .as_ref()
+                .unwrap()
+                .rows
+                .is_some()
+        );
     }
 
     #[test]
@@ -2119,10 +2193,40 @@ scenario:
         let parallel = plan.scenario[4].parallel.as_ref().unwrap();
         assert_eq!(parallel.len(), 3);
         // DB mock
-        assert!(parallel[0][0].mock.as_ref().unwrap().response.as_ref().unwrap().rows.is_some());
+        assert!(
+            parallel[0][0]
+                .mock
+                .as_ref()
+                .unwrap()
+                .response
+                .as_ref()
+                .unwrap()
+                .rows
+                .is_some()
+        );
         // Kafka mock
-        assert!(parallel[1][0].mock.as_ref().unwrap().response.as_ref().unwrap().message.is_some());
+        assert!(
+            parallel[1][0]
+                .mock
+                .as_ref()
+                .unwrap()
+                .response
+                .as_ref()
+                .unwrap()
+                .message
+                .is_some()
+        );
         // HTTP mock
-        assert_eq!(parallel[2][0].mock.as_ref().unwrap().response.as_ref().unwrap().status, Some(202));
+        assert_eq!(
+            parallel[2][0]
+                .mock
+                .as_ref()
+                .unwrap()
+                .response
+                .as_ref()
+                .unwrap()
+                .status,
+            Some(202)
+        );
     }
 }

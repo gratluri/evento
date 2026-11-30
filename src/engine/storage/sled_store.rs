@@ -10,7 +10,7 @@ pub struct SledStore {
 impl SledStore {
     pub fn new(config: &StorageConfig) -> Result<Self> {
         let dir = config.sled_dir();
-        
+
         // Ensure directory exists
         if !dir.exists() {
             fs::create_dir_all(&dir)
@@ -99,7 +99,7 @@ impl SledStore {
     pub fn get_run_results(&self, run_id: &str) -> Result<Vec<String>> {
         let mut results = Vec::new();
         let prefix = format!("run:{}:ctx:", run_id);
-        
+
         for result in self.db.scan_prefix(&prefix) {
             let (_, v) = result?;
             let v_str = String::from_utf8(v.to_vec())?;
@@ -109,6 +109,12 @@ impl SledStore {
             }
         }
         Ok(results)
+    }
+
+    /// Flush buffered writes to disk cleanly
+    pub fn flush(&self) -> Result<()> {
+        self.db.flush()?;
+        Ok(())
     }
 }
 
@@ -120,23 +126,33 @@ mod tests {
     #[test]
     fn test_sled_store_lifecycle() {
         let temp = tempdir().unwrap();
-        let mut config = StorageConfig::default();
-        config.data_dir = temp.path().to_path_buf();
+        let config = StorageConfig {
+            data_dir: temp.path().to_path_buf(),
+            ..Default::default()
+        };
 
         let store = SledStore::new(&config).expect("Failed to initialize SledStore");
 
         // Test run state
-        store.set_run_state("test-run-123", r#"{"status":"running"}"#).unwrap();
+        store
+            .set_run_state("test-run-123", r#"{"status":"running"}"#)
+            .unwrap();
         let state = store.get_run_state("test-run-123").unwrap();
         assert_eq!(state.unwrap(), r#"{"status":"running"}"#);
 
         // Test VU context
-        store.set_vu_context("test-run-123", 42, "auth_token", "secret123").unwrap();
-        let ctx = store.get_vu_context("test-run-123", 42, "auth_token").unwrap();
+        store
+            .set_vu_context("test-run-123", 42, "auth_token", "secret123")
+            .unwrap();
+        let ctx = store
+            .get_vu_context("test-run-123", 42, "auth_token")
+            .unwrap();
         assert_eq!(ctx.unwrap(), "secret123");
 
         // Test store/list runs
-        store.store_run("test-run-123", r#"{"run_id":"test-run-123"}"#).unwrap();
+        store
+            .store_run("test-run-123", r#"{"run_id":"test-run-123"}"#)
+            .unwrap();
         let plan = store.get_run("test-run-123").unwrap();
         assert_eq!(plan.unwrap(), r#"{"run_id":"test-run-123"}"#);
 

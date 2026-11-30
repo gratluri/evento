@@ -460,9 +460,12 @@
         function updateStatus(id, status) {
             document.getElementById('status-' + id).innerText = status;
             const badge = document.getElementById('badge-' + id);
-            if (status === 'Green' || status === 'Active') {
+            if (status === 'Green' || status === 'Active' || status.startsWith('Green')) {
                 badge.style.color = 'var(--accent-green)';
                 badge.style.background = 'rgba(16, 185, 129, 0.1)';
+            } else if (status.startsWith('Offline') || status.startsWith('Degraded') || status.startsWith('Disabled')) {
+                badge.style.color = '#f59e0b';
+                badge.style.background = 'rgba(245, 158, 11, 0.12)';
             } else {
                 badge.style.color = 'var(--accent-red)';
                 badge.style.background = 'rgba(239, 68, 68, 0.1)';

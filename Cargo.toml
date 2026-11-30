@@ -1,7 +1,13 @@
 [package]
 name = "evento"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
+description = "AI-first, multi-protocol integration, chaos, and load testing platform with an embedded MCP server"
+license = "Apache-2.0"
+readme = "README.md"
+repository = "https://github.com/gratluri/evento"
+keywords = ["testing", "load-testing", "mcp", "dsl", "enterprise"]
+categories = ["development-tools::testing", "command-line-utilities"]
 
 [[bin]]
 name = "evento"
@@ -10,10 +16,6 @@ path = "src/main.rs"
 [[bin]]
 name = "evento-client"
 path = "src/bin/evento_client.rs"
-
-[[bin]]
-name = "debug_parse"
-path = "src/bin/debug_parse.rs"
 
 [dependencies]
 tokio = { version = "1.0", features = ["full"] }

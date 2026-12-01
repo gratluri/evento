@@ -622,3 +622,659 @@ scenario:
             .all(|r| r.request.is_none() && r.response.is_none())
     );
 }
+
+#[tokio::test]
+async fn test_script_seeded_array_loop_and_dollar_variable_substitution() {
+    let (store, _tmp) = make_temp_store();
+    let yaml = r#"
+test: loop.script_seeded_accounts
+config:
+  mock_strategy: required
+  virtual_users: 1
+scenario:
+  - name: seed_accounts
+    protocol: script
+    script: |
+      context.accounts = [
+        "100000000001",
+        "100000000002",
+        "100000000003"
+      ];
+
+  - name: validate_accounts
+    loop:
+      over: current_account
+      from: "${$context.accounts}"
+    do:
+      - name: fetch_customer_graph
+        protocol: https
+        endpoint: /msapi/customergraph
+        method: GET
+        headers:
+          cg-account-id: "${$current_account}"
+          cg-topics: "individuals,accounts"
+        mock:
+          response:
+            status: 200
+            body:
+              accountId: "${$current_account}"
+              accountStatus: "ACTIVE"
+        extract:
+          responseStatus: response.status
+          responseBody: response.body
+
+      - name: assert_account_active
+        protocol: script
+        script: |
+          if context.responseStatus != "200" {
+            throw "HTTP status was not 200";
+          }
+          let body_text = context.responseBody.to_string();
+          if !body_text.contains("\"accountStatus\":\"ACTIVE\"") {
+            throw "ACTIVE account status not found";
+          }
+          context.last_checked = context.current_account;
+"#;
+
+    let (_run_id, state, results) = execute_yaml(yaml, store).await;
+    assert_eq!(state, RunState::Completed);
+
+    // 1 seed_accounts + 3 * (fetch_customer_graph + assert_account_active) = 7 StepResults
+    assert_eq!(results.len(), 7);
+    assert!(results.iter().all(|r| r.status == StepStatus::Success));
+
+    let mut fetch_results: Vec<&StepResult> = results
+        .iter()
+        .filter(|r| r.step_name == "fetch_customer_graph")
+        .collect();
+    fetch_results.sort_by_key(|r| r.executed_at);
+    assert_eq!(fetch_results.len(), 3);
+
+    let sent_headers: Vec<&str> = fetch_results
+        .iter()
+        .map(|r| {
+            r.request
+                .as_ref()
+                .unwrap()
+                .headers
+                .get("cg-account-id")
+                .unwrap()
+                .as_str()
+        })
+        .collect();
+    assert_eq!(
+        sent_headers,
+        vec!["100000000001", "100000000002", "100000000003"]
+    );
+
+    let last_assert = results
+        .iter()
+        .filter(|r| r.step_name == "assert_account_active")
+        .max_by_key(|r| r.executed_at)
+        .unwrap();
+    assert_eq!(
+        last_assert
+            .context_after
+            .get("last_checked")
+            .map(String::as_str),
+        Some("100000000003")
+    );
+    assert!(
+        last_assert
+            .context_after
+            .get("responseBody")
+            .unwrap()
+            .contains("100000000003")
+    );
+}
+
+#[tokio::test]
+async fn test_loop_object_field_substitution_and_invalid_from_fails() {
+    let (store, _tmp) = make_temp_store();
+    let yaml_ok = r#"
+test: loop.object_field_substitution
+config:
+  mock_strategy: required
+  virtual_users: 1
+scenario:
+  - name: seed_products
+    protocol: script
+    script: |
+      context.products = [
+        #{ id: "p-1", qty: 2 },
+        #{ id: "p-2", qty: 5 }
+      ];
+
+  - name: iterate_products
+    loop:
+      over: item
+      from: "${$context.products}"
+      count: 1
+    do:
+      - name: check_product
+        protocol: https
+        endpoint: "/api/products/${$item.id}"
+        method: GET
+        mock:
+          response:
+            status: 200
+            body:
+              id: "${$item.id}"
+        validate:
+          - response.status == 200
+"#;
+
+    let (_run_id, state, results) = execute_yaml(yaml_ok, store.clone()).await;
+    assert_eq!(state, RunState::Completed);
+    let checks: Vec<&StepResult> = results
+        .iter()
+        .filter(|r| r.step_name == "check_product")
+        .collect();
+    assert_eq!(checks.len(), 1); // count: 1 capped the 2-item array
+    assert_eq!(
+        checks[0].request.as_ref().unwrap().target.as_deref(),
+        Some("/api/products/p-1")
+    );
+
+    // Invalid/unresolved loop `from` expression must record a failed StepResult
+    let yaml_bad = r#"
+test: loop.invalid_from
+config:
+  mock_strategy: required
+  virtual_users: 1
+scenario:
+  - name: broken_loop
+    loop:
+      over: item
+      from: "${$context.missing_list}"
+    do:
+      - name: never_runs
+        protocol: https
+        endpoint: /api/noop
+        mock:
+          response:
+            status: 200
+"#;
+    let (_run_id_bad, _state_bad, results_bad) = execute_yaml(yaml_bad, store).await;
+    assert_eq!(results_bad.len(), 1);
+    assert_eq!(results_bad[0].step_name, "broken_loop");
+    match &results_bad[0].status {
+        StepStatus::Failed(msg) => assert!(msg.contains("did not resolve to a JSON array")),
+        other => panic!("Expected Failed status, got {:?}", other),
+    }
+}
+
+#[tokio::test]
+async fn test_real_http_script_loop_header_substitution_and_rhai_assert() {
+    use std::collections::HashMap;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("Failed to bind local loopback test server");
+    let port = listener.local_addr().unwrap().port();
+
+    type CapturedRequests = Arc<tokio::sync::Mutex<Vec<(String, HashMap<String, String>)>>>;
+    let captured: CapturedRequests = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let captured_srv = captured.clone();
+
+    let server_handle = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _addr)) = listener.accept().await else {
+                break;
+            };
+            let captured_conn = captured_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = Vec::with_capacity(4096);
+                let mut chunk = [0u8; 1024];
+                loop {
+                    let Ok(n) = socket.read(&mut chunk).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+
+                let raw_req = String::from_utf8_lossy(&buf);
+                let mut lines = raw_req.split("\r\n");
+                let request_line = lines.next().unwrap_or_default().to_string();
+                let mut headers = HashMap::new();
+                for line in lines {
+                    if line.is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':') {
+                        headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+                    }
+                }
+
+                let acct = headers.get("cg-account-id").cloned().unwrap_or_default();
+                captured_conn.lock().await.push((request_line, headers));
+
+                let body = if acct == "999999999999" {
+                    r#"{"accountId":"999999999999","accountStatus":"SUSPENDED","state":"inactive"}"#
+                        .to_string()
+                } else {
+                    format!(r#"{{"accountId":"{acct}","accountStatus":"ACTIVE","state":"active"}}"#)
+                };
+
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+
+    let build_yaml = |accounts_literal: &str| {
+        format!(
+            r#"
+test: real_http.script_loop_customer_graph
+config:
+  mode: realtime
+  mock_strategy: disabled
+  virtual_users: 1
+  timeout: 3m
+  step_timeout: 20s
+scenario:
+  - name: seed_accounts
+    protocol: script
+    script: |
+      context.accounts = {accounts_literal};
+
+  - name: validate_accounts
+    loop:
+      over: current_account
+      from: "${{$context.accounts}}"
+    do:
+      - name: fetch_customer_graph
+        protocol: http
+        endpoint: "http://127.0.0.1:{port}/msapi/customergraph/v1/customer-graph-data"
+        method: GET
+        headers:
+          Authorization: "Basic dGVzdC11c2VyOnRlc3QtcGFzcw=="
+          cg-account-id: "${{$current_account}}"
+          cg-topics: "individuals,accounts,subscribers"
+          service-type: "WIRELESS"
+          x-att-clientid: "evento-validation-test"
+        extract:
+          responseStatus: response.status
+          responseBody: response.body
+
+      - name: assert_account_active
+        protocol: script
+        script: |
+          if context.responseStatus != "200" {{
+            throw "HTTP status was not 200";
+          }}
+          let body_text = context.responseBody.to_string();
+          if !body_text.contains("\"accountStatus\":\"ACTIVE\"") && !body_text.contains("\"state\":\"active\"") {{
+            throw "ACTIVE account status not found";
+          }}
+          context.last_validated_account = context.current_account;
+"#
+        )
+    };
+
+    let (store, _tmp) = make_temp_store();
+
+    // Sub-case A: Passing 3-account loop over real HTTP
+    let yaml_ok = build_yaml(r#"["552641246858", "555665688059", "555956827182"]"#);
+    let (_run_id, state, results) = execute_yaml(&yaml_ok, store.clone()).await;
+    assert_eq!(state, RunState::Completed);
+    assert_eq!(results.len(), 7, "Unexpected results count: {results:#?}");
+    assert!(
+        results.iter().all(|r| r.status == StepStatus::Success),
+        "Unexpected failed step: {results:#?}"
+    );
+
+    {
+        let wire_reqs = captured.lock().await;
+        assert_eq!(wire_reqs.len(), 3);
+        let wire_accounts: Vec<&str> = wire_reqs
+            .iter()
+            .map(|(_, h)| h.get("cg-account-id").unwrap().as_str())
+            .collect();
+        assert_eq!(
+            wire_accounts,
+            vec!["552641246858", "555665688059", "555956827182"]
+        );
+        for (req_line, h) in wire_reqs.iter() {
+            assert!(
+                req_line.starts_with("GET /msapi/customergraph/v1/customer-graph-data "),
+                "Unexpected request line: {req_line}"
+            );
+            assert_eq!(
+                h.get("authorization").map(String::as_str),
+                Some("Basic dGVzdC11c2VyOnRlc3QtcGFzcw==")
+            );
+            assert_eq!(
+                h.get("cg-topics").map(String::as_str),
+                Some("individuals,accounts,subscribers")
+            );
+            assert_eq!(h.get("service-type").map(String::as_str), Some("WIRELESS"));
+            assert_eq!(
+                h.get("x-att-clientid").map(String::as_str),
+                Some("evento-validation-test")
+            );
+        }
+    }
+
+    let mut fetch_results: Vec<&StepResult> = results
+        .iter()
+        .filter(|r| r.step_name == "fetch_customer_graph")
+        .collect();
+    fetch_results.sort_by_key(|r| r.executed_at);
+    assert_eq!(fetch_results.len(), 3);
+    for (idx, expected_acct) in ["552641246858", "555665688059", "555956827182"]
+        .iter()
+        .enumerate()
+    {
+        let req_trace = fetch_results[idx].request.as_ref().unwrap();
+        assert_eq!(
+            req_trace.headers.get("cg-account-id").map(String::as_str),
+            Some(*expected_acct)
+        );
+        assert_eq!(
+            req_trace.headers.get("Authorization").map(String::as_str),
+            Some("[REDACTED]")
+        );
+        let resp_trace = fetch_results[idx].response.as_ref().unwrap();
+        assert_eq!(resp_trace.status_code, 200);
+        let resp_body = resp_trace.body.as_ref().unwrap();
+        assert_eq!(resp_body["accountId"], *expected_acct);
+        assert_eq!(resp_body["accountStatus"], "ACTIVE");
+    }
+
+    let last_assert = results
+        .iter()
+        .filter(|r| r.step_name == "assert_account_active")
+        .max_by_key(|r| r.executed_at)
+        .unwrap();
+    assert_eq!(
+        last_assert
+            .context_after
+            .get("last_validated_account")
+            .map(String::as_str),
+        Some("555956827182")
+    );
+
+    // Sub-case B: Negative assertion path aborts loop on SUSPENDED account
+    captured.lock().await.clear();
+    let yaml_fail = build_yaml(r#"["552641246858", "999999999999", "555956827182"]"#);
+    let (_run_id_fail, _state_fail, results_fail) = execute_yaml(&yaml_fail, store).await;
+
+    {
+        let wire_reqs = captured.lock().await;
+        assert_eq!(wire_reqs.len(), 2);
+        let wire_accounts: Vec<&str> = wire_reqs
+            .iter()
+            .map(|(_, h)| h.get("cg-account-id").unwrap().as_str())
+            .collect();
+        assert_eq!(wire_accounts, vec!["552641246858", "999999999999"]);
+    }
+
+    assert_eq!(results_fail.len(), 5);
+    let failed_assert = results_fail
+        .iter()
+        .find(|r| {
+            r.step_name == "assert_account_active" && matches!(r.status, StepStatus::Failed(_))
+        })
+        .expect("Expected failing assert_account_active step");
+    match &failed_assert.status {
+        StepStatus::Failed(msg) => assert!(
+            msg.contains("ACTIVE account status not found"),
+            "Unexpected failure message: {msg}"
+        ),
+        other => panic!("Expected Failed status, got {:?}", other),
+    }
+
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn test_loop_edge_cases_empty_unicode_leading_zeros_and_non_json_body() {
+    let (store, _tmp) = make_temp_store();
+
+    // Case 1: Empty JSON array executes zero iterations and succeeds cleanly
+    let yaml_empty = r#"
+test: loop.edge.empty_array
+config:
+  mock_strategy: required
+  virtual_users: 1
+scenario:
+  - name: seed_empty
+    protocol: script
+    script: |
+      context.accounts = [];
+  - name: iterate_empty
+    loop:
+      over: acct
+      from: "${$context.accounts}"
+    do:
+      - name: should_not_execute
+        protocol: https
+        endpoint: /api/never
+        mock:
+          response:
+            status: 200
+  - name: after_empty_loop
+    protocol: script
+    script: |
+      context.finished_empty_loop = "true";
+"#;
+    let (_run_id_e, state_e, results_e) = execute_yaml(yaml_empty, store.clone()).await;
+    assert_eq!(state_e, RunState::Completed);
+    assert!(
+        results_e
+            .iter()
+            .all(|r| r.step_name != "should_not_execute")
+    );
+    let after_step = results_e
+        .iter()
+        .find(|r| r.step_name == "after_empty_loop")
+        .expect("after_empty_loop should execute");
+    assert_eq!(after_step.status, StepStatus::Success);
+    assert_eq!(
+        after_step
+            .context_after
+            .get("finished_empty_loop")
+            .map(String::as_str),
+        Some("true")
+    );
+
+    // Case 2: Leading zeros ("00123"), Unicode ("café-日本語"), and XML payload extraction
+    let yaml_formats = r#"
+test: loop.edge.leading_zeros_unicode_xml
+config:
+  mock_strategy: required
+  virtual_users: 1
+scenario:
+  - name: seed_edge_accounts
+    protocol: script
+    script: |
+      context.accounts = ["00123", "café-日本語", "acct-with-dash"];
+  - name: iterate_edge_accounts
+    loop:
+      over: acct
+      from: "${$context.accounts}"
+    do:
+      - name: fetch_xml_account
+        protocol: https
+        endpoint: "/api/xml/accounts/${$acct}"
+        method: GET
+        headers:
+          X-Account-Id: "${$acct}"
+        mock:
+          response:
+            status: 200
+            body: "<account><id>${$acct}</id><status>ACTIVE</status></account>"
+        extract:
+          responseBody: response.body
+      - name: verify_edge_account
+        protocol: script
+        script: |
+          let expected_tag = "<id>" + context.acct + "</id>";
+          if !context.responseBody.contains(expected_tag) {
+            throw "Expected XML tag missing for " + context.acct;
+          }
+          context.seen_ids = if "seen_ids" in context { context.seen_ids + "," + context.acct } else { context.acct };
+"#;
+    let (_run_id_f, state_f, results_f) = execute_yaml(yaml_formats, store).await;
+    assert_eq!(state_f, RunState::Completed);
+    // 1 seed + 3 * (fetch_xml_account + verify_edge_account) = 7 StepResults
+    assert_eq!(results_f.len(), 7);
+    assert!(results_f.iter().all(|r| r.status == StepStatus::Success));
+
+    let mut fetch_steps: Vec<&StepResult> = results_f
+        .iter()
+        .filter(|r| r.step_name == "fetch_xml_account")
+        .collect();
+    fetch_steps.sort_by_key(|r| r.executed_at);
+    let sent_ids: Vec<&str> = fetch_steps
+        .iter()
+        .map(|r| {
+            r.request
+                .as_ref()
+                .unwrap()
+                .headers
+                .get("X-Account-Id")
+                .unwrap()
+                .as_str()
+        })
+        .collect();
+    assert_eq!(sent_ids, vec!["00123", "café-日本語", "acct-with-dash"]);
+
+    let last_verify = results_f
+        .iter()
+        .filter(|r| r.step_name == "verify_edge_account")
+        .max_by_key(|r| r.executed_at)
+        .unwrap();
+    assert_eq!(
+        last_verify
+            .context_after
+            .get("seen_ids")
+            .map(String::as_str),
+        Some("00123,café-日本語,acct-with-dash")
+    );
+    assert!(
+        last_verify
+            .context_after
+            .get("responseBody")
+            .unwrap()
+            .contains("<account><id>acct-with-dash</id><status>ACTIVE</status></account>")
+    );
+}
+
+#[tokio::test]
+async fn test_multi_vu_context_isolation_in_loops() {
+    use std::collections::{HashMap, HashSet};
+
+    let (store, _tmp) = make_temp_store();
+    let yaml = r#"
+test: loop.multi_vu_isolation
+config:
+  mock_strategy: required
+  virtual_users: 3
+  trace_mode: full
+scenario:
+  - name: create_vu_session
+    protocol: https
+    endpoint: /api/session
+    method: POST
+    mock:
+      response:
+        status: 200
+        body:
+          sessionId: "${$faker.uuid()}"
+    extract:
+      vu_session_id: json.sessionId
+
+  - name: seed_vu_items
+    protocol: script
+    script: |
+      context.items = [context.vu_session_id + "-1", context.vu_session_id + "-2"];
+
+  - name: loop_vu_items
+    loop:
+      over: item
+      from: "${$context.items}"
+    do:
+      - name: fetch_item
+        protocol: https
+        endpoint: "/api/items/${$item}"
+        method: GET
+        headers:
+          X-Item: "${$item}"
+        mock:
+          response:
+            status: 200
+            body:
+              item: "${$item}"
+        validate:
+          - response.status == 200
+"#;
+    let (_run_id, state, results) = execute_yaml(yaml, store).await;
+    assert_eq!(state, RunState::Completed);
+    // 3 VUs * (1 create_vu_session + 1 seed_vu_items + 2 fetch_item) = 12 StepResults
+    assert_eq!(results.len(), 12);
+    assert!(results.iter().all(|r| r.status == StepStatus::Success));
+
+    let mut vu_sessions: HashMap<u32, String> = HashMap::new();
+    for r in results
+        .iter()
+        .filter(|r| r.step_name == "create_vu_session")
+    {
+        let sid = r.context_after.get("vu_session_id").unwrap().clone();
+        assert_ne!(
+            sid, "${$faker.uuid()}",
+            "UUID generator placeholder must resolve"
+        );
+        vu_sessions.insert(r.vu_id, sid);
+    }
+    assert_eq!(vu_sessions.len(), 3);
+    let unique_sessions: HashSet<&String> = vu_sessions.values().collect();
+    assert_eq!(
+        unique_sessions.len(),
+        3,
+        "Each VU must have a distinct vu_session_id (got {vu_sessions:?})"
+    );
+
+    let mut items_by_vu: HashMap<u32, Vec<String>> = HashMap::new();
+    for r in results.iter().filter(|r| r.step_name == "fetch_item") {
+        let expected_prefix = vu_sessions.get(&r.vu_id).unwrap();
+        let sent_item = r
+            .request
+            .as_ref()
+            .unwrap()
+            .headers
+            .get("X-Item")
+            .unwrap()
+            .clone();
+        assert!(
+            sent_item.starts_with(expected_prefix),
+            "VU {} leaked context: got {} expected prefix {}",
+            r.vu_id,
+            sent_item,
+            expected_prefix
+        );
+        items_by_vu.entry(r.vu_id).or_default().push(sent_item);
+    }
+
+    assert_eq!(items_by_vu.len(), 3);
+    for (vu_id, items) in &items_by_vu {
+        let sid = vu_sessions.get(vu_id).unwrap();
+        assert_eq!(items.len(), 2);
+        assert!(items.contains(&format!("{sid}-1")));
+        assert!(items.contains(&format!("{sid}-2")));
+    }
+}

@@ -137,22 +137,71 @@ impl VuWorker {
         if let Some(loop_config) = &step_def.loop_config {
             if let (Some(over_var), Some(from_expr)) = (&loop_config.over, &loop_config.from) {
                 let resolved_from = ctx.interpolate(from_expr);
-                if let Ok(serde_json::Value::Array(items)) = serde_json::from_str(&resolved_from) {
-                    for (iter, item) in items.iter().enumerate() {
-                        let item_str = match item {
-                            serde_json::Value::String(s) => s.clone(),
-                            other => other.to_string(),
+                match serde_json::from_str::<serde_json::Value>(&resolved_from) {
+                    Ok(serde_json::Value::Array(items)) => {
+                        let max_count = match &loop_config.count {
+                            Some(serde_yaml::Value::Number(n)) => n.as_u64().map(|v| v as usize),
+                            Some(serde_yaml::Value::String(s)) => {
+                                ctx.interpolate(s).parse::<usize>().ok()
+                            }
+                            _ => None,
                         };
-                        ctx.set(over_var.clone(), item_str);
+                        let iter_items: Vec<&serde_json::Value> = match max_count {
+                            Some(limit) => items.iter().take(limit).collect(),
+                            None => items.iter().collect(),
+                        };
 
-                        if let Some(do_block) = &step_def.do_steps {
-                            let inner_status = self
-                                .execute_do_block(do_block, &task.task_id, iter as u64, ctx)
-                                .await?;
-                            if let StepStatus::Failed(_) = inner_status {
-                                return Ok(inner_status);
+                        for (iter, item) in iter_items.into_iter().enumerate() {
+                            let item_str = match item {
+                                serde_json::Value::String(s) => s.clone(),
+                                other => other.to_string(),
+                            };
+                            ctx.set(over_var.clone(), item_str);
+
+                            if let Some(do_block) = &step_def.do_steps {
+                                let inner_status = self
+                                    .execute_do_block(do_block, &task.task_id, iter as u64, ctx)
+                                    .await?;
+                                if let StepStatus::Failed(_) = inner_status {
+                                    return Ok(inner_status);
+                                }
                             }
                         }
+                    }
+                    _ => {
+                        let reason = format!(
+                            "Loop 'from' expression '{}' did not resolve to a JSON array (got: '{}')",
+                            from_expr, resolved_from
+                        );
+                        let status = StepStatus::Failed(reason);
+                        let vars = ctx.redacted_variables();
+                        let result = StepResult {
+                            run_id: self.plan.run_id.clone(),
+                            vu_id: self.vu_id,
+                            task_id: task.task_id.clone(),
+                            step_name: task.step_name.clone(),
+                            retry_attempt: 1,
+                            status: status.clone(),
+                            latency_ms: 0,
+                            executed_at: Utc::now(),
+                            request: None,
+                            response: None,
+                            context_diff: HashMap::new(),
+                            validations: Vec::new(),
+                            context_before: vars.clone(),
+                            context_after: vars,
+                        };
+                        let key = format!(
+                            "run:{}:vu:{}:task:{}:attempt:1",
+                            self.plan.run_id, self.vu_id, task.task_id
+                        );
+                        self.store.set_vu_context(
+                            &self.plan.run_id,
+                            self.vu_id,
+                            &key,
+                            &serde_json::to_string(&result)?,
+                        )?;
+                        return Ok(status);
                     }
                 }
             } else {

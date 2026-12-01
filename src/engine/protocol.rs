@@ -22,6 +22,13 @@ impl ProtocolResponse {
             return Some(self.status_code.to_string());
         }
 
+        if path == "response.body" || path == "json" || path == "body" {
+            return self
+                .body_text
+                .clone()
+                .or_else(|| self.body_json.as_ref().map(|v| v.to_string()));
+        }
+
         if let Some(header_key) = path.strip_prefix("header.") {
             return self.lookup_header(header_key);
         }
@@ -431,7 +438,7 @@ impl ProtocolExecutor for ScriptExecutor {
         // Extract modified variables back to ctx
         if let Some(modified_map) = scope.get_value::<rhai::Map>("context") {
             for (k, v) in modified_map {
-                ctx.set(k.to_string(), v.to_string());
+                ctx.set(k.to_string(), rhai_dynamic_to_context_string(&v));
             }
         }
 
@@ -443,5 +450,53 @@ impl ProtocolExecutor for ScriptExecutor {
             body_text: Some("Script executed successfully".to_string()),
             body_bytes: None,
         })
+    }
+}
+
+fn rhai_dynamic_to_context_string(val: &rhai::Dynamic) -> String {
+    if val.is_string() {
+        val.clone()
+            .into_string()
+            .unwrap_or_else(|_| val.to_string())
+    } else if val.is_array() || val.is_map() {
+        serde_json::to_string(&rhai_dynamic_to_json(val)).unwrap_or_else(|_| val.to_string())
+    } else {
+        val.to_string()
+    }
+}
+
+fn rhai_dynamic_to_json(val: &rhai::Dynamic) -> serde_json::Value {
+    if val.is_string() {
+        serde_json::Value::String(
+            val.clone()
+                .into_string()
+                .unwrap_or_else(|_| val.to_string()),
+        )
+    } else if val.is_bool() {
+        serde_json::Value::Bool(val.as_bool().unwrap_or(false))
+    } else if val.is_int() {
+        serde_json::Value::Number(serde_json::Number::from(val.as_int().unwrap_or(0)))
+    } else if val.is_float() {
+        val.as_float()
+            .ok()
+            .and_then(serde_json::Number::from_f64)
+            .map(serde_json::Value::Number)
+            .unwrap_or(serde_json::Value::Null)
+    } else if val.is_unit() {
+        serde_json::Value::Null
+    } else if val.is_array()
+        && let Some(arr) = val.clone().try_cast::<rhai::Array>()
+    {
+        serde_json::Value::Array(arr.iter().map(rhai_dynamic_to_json).collect())
+    } else if val.is_map()
+        && let Some(map) = val.clone().try_cast::<rhai::Map>()
+    {
+        let obj = map
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), rhai_dynamic_to_json(&v)))
+            .collect();
+        serde_json::Value::Object(obj)
+    } else {
+        serde_json::Value::String(val.to_string())
     }
 }

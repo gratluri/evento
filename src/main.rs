@@ -180,7 +180,7 @@ async fn main() -> Result<()> {
             let backend = if let Some(server_url) = server {
                 McpBackend::Remote {
                     server_url,
-                    client: reqwest::Client::new(),
+                    client: engine::context::build_http_client(false),
                 }
             } else {
                 let mut config = StorageConfig::default();

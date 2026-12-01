@@ -94,6 +94,53 @@ const SENSITIVE_KEY_FRAGMENTS: &[&str] = &[
     "cookie",
 ];
 
+fn read_non_empty_env(upper: &str, lower: &str) -> Option<String> {
+    std::env::var(upper)
+        .ok()
+        .or_else(|| std::env::var(lower).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Builds a `reqwest::Client` that honors env proxies without querying OS dynamic proxy stores.
+/// Disabling OS auto-proxy prevents `system-configuration` NULL panics in sandboxed macOS processes.
+#[must_use]
+pub fn build_http_client(cookie_store: bool) -> reqwest::Client {
+    let mut builder = reqwest::Client::builder()
+        .cookie_store(cookie_store)
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(30))
+        .no_proxy();
+
+    type ProxyBuilderFn = fn(&str) -> reqwest::Result<reqwest::Proxy>;
+    let no_proxy = reqwest::NoProxy::from_env();
+    let proxy_specs: [(&str, &str, ProxyBuilderFn); 3] = [
+        ("HTTP_PROXY", "http_proxy", |u| reqwest::Proxy::http(u)),
+        ("HTTPS_PROXY", "https_proxy", |u| reqwest::Proxy::https(u)),
+        ("ALL_PROXY", "all_proxy", |u| reqwest::Proxy::all(u)),
+    ];
+
+    for (upper, lower, make_proxy) in proxy_specs {
+        if let Some(url) = read_non_empty_env(upper, lower) {
+            match make_proxy(&url) {
+                Ok(proxy) => builder = builder.proxy(proxy.no_proxy(no_proxy.clone())),
+                Err(e) => tracing::warn!("Ignoring invalid proxy in {} ({}): {}", upper, url, e),
+            }
+        }
+    }
+
+    builder.build().unwrap_or_else(|e| {
+        tracing::warn!(
+            "Failed to build configured HTTP client ({}), falling back to direct client",
+            e
+        );
+        reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("Failed to build fallback HTTP client")
+    })
+}
+
 impl VuContext {
     pub fn new(run_id: String, vu_id: u32) -> Self {
         Self {
@@ -107,14 +154,7 @@ impl VuContext {
     /// Lazily initialize and get the HTTP client
     pub fn get_http_client(&mut self) -> &reqwest::Client {
         if self.clients.http.is_none() {
-            self.clients.http = Some(
-                reqwest::Client::builder()
-                    .cookie_store(true) // Maintain session cookies per VU
-                    .connect_timeout(std::time::Duration::from_secs(10))
-                    .timeout(std::time::Duration::from_secs(30))
-                    .build()
-                    .unwrap_or_default(),
-            );
+            self.clients.http = Some(build_http_client(true));
         }
         self.clients.http.as_ref().unwrap()
     }
@@ -299,23 +339,65 @@ impl VuContext {
             return Some(val.clone());
         }
 
-        if let Some(ctx_key) = expr
+        let normalized = expr
             .strip_prefix("$context.")
             .or_else(|| expr.strip_prefix("context."))
-            && let Some(val) = self.variables.get(ctx_key)
+            .or_else(|| expr.strip_prefix('$'))
+            .unwrap_or(expr);
+
+        if let Some(val) = self.variables.get(normalized) {
+            return Some(val.clone());
+        }
+
+        if let Some((root_key, sub_path)) = normalized.split_once('.')
+            && let Some(raw_json) = self.variables.get(root_key)
+            && let Ok(json_val) = serde_json::from_str::<serde_json::Value>(raw_json)
+            && let Some(extracted) = traverse_json_path(&json_val, sub_path)
         {
-            return Some(val.clone());
+            return Some(extracted);
         }
 
-        if let Some(val) = self.variables.get(expr) {
-            return Some(val.clone());
-        }
-
-        if let Ok(env_val) = std::env::var(expr) {
+        if let Ok(env_val) = std::env::var(normalized).or_else(|_| std::env::var(expr)) {
             return Some(env_val);
         }
 
         None
+    }
+}
+
+fn traverse_json_path(root: &serde_json::Value, path: &str) -> Option<String> {
+    let mut current = root;
+    for dot_part in path.split('.') {
+        let mut rest = dot_part;
+        while let Some(bracket_start) = rest.find('[') {
+            let prefix = &rest[..bracket_start];
+            if !prefix.is_empty() {
+                current = current.get(prefix)?;
+            }
+            let after = &rest[bracket_start + 1..];
+            let bracket_end = after.find(']')?;
+            let idx_str = after[..bracket_end].trim_matches(|c| c == '\'' || c == '"');
+            if let Ok(idx) = idx_str.parse::<usize>() {
+                current = current.get(idx)?;
+            } else {
+                current = current.get(idx_str)?;
+            }
+            rest = &after[bracket_end + 1..];
+        }
+        if !rest.is_empty() {
+            if let Some(next) = current.get(rest) {
+                current = next;
+            } else if let Ok(idx) = rest.parse::<usize>() {
+                current = current.get(idx)?;
+            } else {
+                return None;
+            }
+        }
+    }
+    match current {
+        serde_json::Value::String(s) => Some(s.clone()),
+        serde_json::Value::Null => None,
+        other => Some(other.to_string()),
     }
 }
 
@@ -531,6 +613,31 @@ mod tests {
             Some(&ContextChange::Removed {
                 before: "gone".to_string()
             })
+        );
+    }
+
+    #[test]
+    fn test_dollar_variable_and_nested_json_interpolation() {
+        let mut ctx = VuContext::new("run-loop".to_string(), 0);
+        ctx.set("current_account".to_string(), "552641246858".to_string());
+        ctx.set(
+            "accounts".to_string(),
+            r#"["552641246858","555665688059"]"#.to_string(),
+        );
+        ctx.set(
+            "selected_product".to_string(),
+            r#"{"id":"prod-42","nested":{"tier":"gold"}}"#.to_string(),
+        );
+
+        assert_eq!(ctx.interpolate("${$current_account}"), "552641246858");
+        assert_eq!(
+            ctx.interpolate("${$context.accounts}"),
+            r#"["552641246858","555665688059"]"#
+        );
+        assert_eq!(ctx.interpolate("${$selected_product.id}"), "prod-42");
+        assert_eq!(
+            ctx.interpolate("${$context.selected_product.nested.tier}"),
+            "gold"
         );
     }
 }

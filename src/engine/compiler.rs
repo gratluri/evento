@@ -79,12 +79,19 @@ impl Compiler {
             }
         };
 
+        let fail_on_http_error = plan
+            .config
+            .as_ref()
+            .and_then(|c| c.fail_on_http_error)
+            .unwrap_or(true);
+
         let config = ExecutionConfig {
             virtual_users,
             duration_ms,
             step_timeout_ms,
             mock_strategy,
             trace_mode,
+            fail_on_http_error,
         };
 
         // Check for duplicate step names first
@@ -180,7 +187,10 @@ mod tests {
             endpoint: None,
             method: None,
             headers: None,
+            params: None,
             body: None,
+            expected_status: None,
+            fail_on_http_error: None,
             topic: None,
             message: None,
             mode: None,

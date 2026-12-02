@@ -243,7 +243,10 @@ scenario:
 "#;
 
     let (_run_id, state, results) = execute_yaml(yaml, store).await;
-    assert_eq!(state, RunState::Completed);
+    assert!(
+        matches!(state, RunState::Failed(_)),
+        "Unrecovered script error must mark run Failed, got {state:?}"
+    );
     assert_eq!(results.len(), 1);
     match &results[0].status {
         StepStatus::Failed(msg) => assert!(msg.contains("Script error")),
@@ -795,7 +798,11 @@ scenario:
           response:
             status: 200
 "#;
-    let (_run_id_bad, _state_bad, results_bad) = execute_yaml(yaml_bad, store).await;
+    let (_run_id_bad, state_bad, results_bad) = execute_yaml(yaml_bad, store).await;
+    assert!(
+        matches!(state_bad, RunState::Failed(_)),
+        "Unresolved loop source must mark run Failed, got {state_bad:?}"
+    );
     assert_eq!(results_bad.len(), 1);
     assert_eq!(results_bad[0].step_name, "broken_loop");
     match &results_bad[0].status {
@@ -1011,7 +1018,11 @@ scenario:
     // Sub-case B: Negative assertion path aborts loop on SUSPENDED account
     captured.lock().await.clear();
     let yaml_fail = build_yaml(r#"["552641246858", "999999999999", "555956827182"]"#);
-    let (_run_id_fail, _state_fail, results_fail) = execute_yaml(&yaml_fail, store).await;
+    let (_run_id_fail, state_fail, results_fail) = execute_yaml(&yaml_fail, store).await;
+    assert!(
+        matches!(state_fail, RunState::Failed(_)),
+        "Aborted assertion loop must mark run Failed, got {state_fail:?}"
+    );
 
     {
         let wire_reqs = captured.lock().await;
@@ -1277,4 +1288,408 @@ scenario:
         assert!(items.contains(&format!("{sid}-1")));
         assert!(items.contains(&format!("{sid}-2")));
     }
+}
+
+#[tokio::test]
+async fn test_config_fail_on_http_error_false_and_run_state_on_unrecovered_failure() {
+    let (store, _tmp) = make_temp_store();
+
+    let build_yaml = |expected_err: &str| {
+        format!(
+            r#"
+test: http.fail_on_http_error_false
+config:
+  mock_strategy: required
+  virtual_users: 1
+  fail_on_http_error: false
+scenario:
+  - name: call_service
+    protocol: https
+    endpoint: /api/v1/accounts
+    method: GET
+    params:
+      id: "00123"
+    mock:
+      response:
+        status: 404
+        body:
+          errorCode: "ERR_NOT_FOUND"
+          detail: "Account missing"
+    extract:
+      httpStatus: response.status
+      errorCode: json.errorCode
+
+  - name: assert_error_code
+    protocol: script
+    script: |
+      if context.httpStatus != "404" {{
+        throw "Unexpected HTTP status " + context.httpStatus;
+      }}
+      if context.errorCode != "{expected_err}" {{
+        throw "Invalid error code: " + context.errorCode;
+      }}
+"#
+        )
+    };
+
+    let (_id_ok, state_ok, results_ok) =
+        execute_yaml(&build_yaml("ERR_NOT_FOUND"), store.clone()).await;
+    assert_eq!(state_ok, RunState::Completed);
+    assert_eq!(results_ok.len(), 2);
+    assert!(results_ok.iter().all(|r| r.status == StepStatus::Success));
+    let call_step = results_ok
+        .iter()
+        .find(|r| r.step_name == "call_service")
+        .unwrap();
+    assert_eq!(
+        call_step.request.as_ref().unwrap().target.as_deref(),
+        Some("/api/v1/accounts?id=00123")
+    );
+
+    let (_id_bad, state_bad, results_bad) = execute_yaml(&build_yaml("ERR_EXPECTED"), store).await;
+    match state_bad {
+        RunState::Failed(msg) => assert!(
+            msg.contains("assert_error_code") && msg.contains("Invalid error code: ERR_NOT_FOUND"),
+            "Unexpected run failure reason: {msg}"
+        ),
+        other => panic!("Expected RunState::Failed, got {other:?}"),
+    }
+    let failed_step = results_bad
+        .iter()
+        .find(|r| r.step_name == "assert_error_code")
+        .unwrap();
+    assert!(matches!(failed_step.status, StepStatus::Failed(_)));
+}
+
+#[tokio::test]
+async fn test_real_http_expected_404_params_extract_retry_on_and_validation() {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("Failed to bind local loopback server");
+    let port = listener.local_addr().unwrap().port();
+
+    type WireReqs = Arc<tokio::sync::Mutex<Vec<(String, HashMap<String, String>)>>>;
+    let captured: WireReqs = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let flaky_counter = Arc::new(AtomicUsize::new(0));
+
+    let captured_srv = captured.clone();
+    let flaky_srv = flaky_counter.clone();
+
+    let server_handle = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let captured_conn = captured_srv.clone();
+            let flaky_conn = flaky_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = Vec::with_capacity(4096);
+                let mut chunk = [0u8; 1024];
+                loop {
+                    let Ok(n) = socket.read(&mut chunk).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+
+                let raw_req = String::from_utf8_lossy(&buf);
+                let mut lines = raw_req.split("\r\n");
+                let request_line = lines.next().unwrap_or_default().to_string();
+                let mut headers = HashMap::new();
+                for line in lines {
+                    if line.is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':') {
+                        headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+                    }
+                }
+                let mode = headers
+                    .get("x-test-mode")
+                    .map(String::as_str)
+                    .unwrap_or("ok_404")
+                    .to_string();
+                captured_conn.lock().await.push((request_line, headers));
+
+                let (status_line, content_type, body) = match mode.as_str() {
+                    "wrong_code_404" => (
+                        "HTTP/1.1 404 Not Found",
+                        "application/json",
+                        r#"{"errorCode":"OTHER_ERR","message":"Wrong error"}"#,
+                    ),
+                    "unexpected_200" => (
+                        "HTTP/1.1 200 OK",
+                        "application/json",
+                        r#"{"errorCode":"NONE"}"#,
+                    ),
+                    "html_404" => (
+                        "HTTP/1.1 404 Not Found",
+                        "text/html",
+                        "<html><body>Not Found</body></html>",
+                    ),
+                    "flaky_503_then_404" => {
+                        let attempt = flaky_conn.fetch_add(1, Ordering::SeqCst);
+                        if attempt == 0 {
+                            (
+                                "HTTP/1.1 503 Service Unavailable",
+                                "application/json",
+                                r#"{"errorCode":"TEMP_DOWN"}"#,
+                            )
+                        } else {
+                            (
+                                "HTTP/1.1 404 Not Found",
+                                "application/json",
+                                r#"{"errorCode":"ACCT_NOT_FOUND","retryRecovered":true}"#,
+                            )
+                        }
+                    }
+                    "hard_400" => (
+                        "HTTP/1.1 400 Bad Request",
+                        "application/json",
+                        r#"{"errorCode":"BAD_INPUT"}"#,
+                    ),
+                    _ => (
+                        "HTTP/1.1 404 Not Found",
+                        "application/json",
+                        r#"{"errorCode":"ACCT_NOT_FOUND","message":"Account missing"}"#,
+                    ),
+                };
+
+                let response = format!(
+                    "{status_line}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+
+    let (store, _tmp) = make_temp_store();
+
+    // Sub-case A: Inline status + JSON errorCode validation with headers & URL-encoded params -> Completed
+    let yaml_a = format!(
+        r#"
+test: real_http.404_inline_validate_ok
+config:
+  mock_strategy: disabled
+  virtual_users: 1
+scenario:
+  - name: seed_query
+    protocol: script
+    script: |
+      context.q_val = "a&b=c";
+      context.u_val = "café-日本語";
+  - name: lookup_missing
+    protocol: http
+    endpoint: "http://127.0.0.1:{port}/api/v1/accounts"
+    method: GET
+    headers:
+      x-client-id: evento-wire-test
+      x-test-mode: ok_404
+    params:
+      filter: "${{$q_val}}"
+      label: "${{$u_val}}"
+    extract:
+      errorCode: json.errorCode
+      httpStatus: response.status
+    validate:
+      - response.status == 404
+      - json.errorCode == "ACCT_NOT_FOUND"
+"#
+    );
+    let (_id_a, state_a, results_a) = execute_yaml(&yaml_a, store.clone()).await;
+    assert_eq!(state_a, RunState::Completed);
+    assert!(results_a.iter().all(|r| r.status == StepStatus::Success));
+    let lookup_a = results_a
+        .iter()
+        .find(|r| r.step_name == "lookup_missing")
+        .unwrap();
+    assert_eq!(
+        lookup_a.context_after.get("errorCode").map(String::as_str),
+        Some("ACCT_NOT_FOUND")
+    );
+    assert_eq!(
+        lookup_a.context_after.get("httpStatus").map(String::as_str),
+        Some("404")
+    );
+    {
+        let wire = captured.lock().await;
+        assert_eq!(wire.len(), 1);
+        assert_eq!(
+            wire[0].0,
+            "GET /api/v1/accounts?filter=a%26b%3Dc&label=caf%C3%A9-%E6%97%A5%E6%9C%AC%E8%AA%9E HTTP/1.1"
+        );
+        assert_eq!(
+            wire[0].1.get("x-client-id").map(String::as_str),
+            Some("evento-wire-test")
+        );
+    }
+
+    // Sub-case B: 404 received with wrong errorCode -> Step Failed + Run Failed
+    captured.lock().await.clear();
+    let yaml_b = yaml_a
+        .replace(
+            "real_http.404_inline_validate_ok",
+            "real_http.404_wrong_code",
+        )
+        .replace("x-test-mode: ok_404", "x-test-mode: wrong_code_404");
+    let (_id_b, state_b, results_b) = execute_yaml(&yaml_b, store.clone()).await;
+    assert!(matches!(state_b, RunState::Failed(_)));
+    let lookup_b = results_b
+        .iter()
+        .find(|r| r.step_name == "lookup_missing")
+        .unwrap();
+    match &lookup_b.status {
+        StepStatus::Failed(msg) => assert!(msg.contains("Validation failed: json.errorCode")),
+        other => panic!("Expected Validation failed, got {other:?}"),
+    }
+
+    // Sub-case C: expected_status: 404 + extract + follow-up Rhai validation -> Completed
+    captured.lock().await.clear();
+    let yaml_c = format!(
+        r#"
+test: real_http.expected_404_then_rhai
+config:
+  mock_strategy: disabled
+  virtual_users: 1
+scenario:
+  - name: check_404
+    protocol: http
+    endpoint: "http://127.0.0.1:{port}/api/v1/accounts"
+    method: GET
+    headers:
+      x-test-mode: ok_404
+    expected_status: 404
+    extract:
+      responseStatus: response.status
+      errorCode: json.errorCode
+      responseBody: response.body
+  - name: validate_error_in_rhai
+    protocol: script
+    script: |
+      if context.responseStatus != "404" {{
+        throw "Expected 404";
+      }}
+      if context.errorCode != "ACCT_NOT_FOUND" {{
+        throw "Unexpected errorCode: " + context.errorCode;
+      }}
+      if !context.responseBody.contains("Account missing") {{
+        throw "Missing error description";
+      }}
+"#
+    );
+    let (_id_c, state_c, results_c) = execute_yaml(&yaml_c, store.clone()).await;
+    assert_eq!(state_c, RunState::Completed);
+    assert_eq!(results_c.len(), 2);
+    assert!(results_c.iter().all(|r| r.status == StepStatus::Success));
+
+    // Sub-case D: expected_status: 404 receives unexpected 200 OK -> Step & Run Failed
+    let yaml_d = yaml_c
+        .replace(
+            "real_http.expected_404_then_rhai",
+            "real_http.expected_404_got_200",
+        )
+        .replace("x-test-mode: ok_404", "x-test-mode: unexpected_200");
+    let (_id_d, state_d, results_d) = execute_yaml(&yaml_d, store.clone()).await;
+    assert!(matches!(state_d, RunState::Failed(_)));
+    assert_eq!(results_d.len(), 1);
+    match &results_d[0].status {
+        StepStatus::Failed(msg) => assert!(msg.contains("Unexpected status 200")),
+        other => panic!("Expected Unexpected status 200, got {other:?}"),
+    }
+
+    // Sub-case E: expected_status: 404 receives HTML 404 body -> extracts responseBody without panic, json validation fails cleanly
+    let yaml_e = format!(
+        r#"
+test: real_http.html_404_body
+config:
+  mock_strategy: disabled
+  virtual_users: 1
+scenario:
+  - name: check_html_404
+    protocol: http
+    endpoint: "http://127.0.0.1:{port}/missing"
+    method: GET
+    headers:
+      x-test-mode: html_404
+    expected_status: 404
+    extract:
+      responseBody: response.body
+      httpStatus: response.status
+    validate:
+      - json.errorCode == "ACCT_NOT_FOUND"
+"#
+    );
+    let (_id_e, state_e, results_e) = execute_yaml(&yaml_e, store.clone()).await;
+    assert!(matches!(state_e, RunState::Failed(_)));
+    assert_eq!(
+        results_e[0]
+            .context_after
+            .get("responseBody")
+            .map(String::as_str),
+        Some("<html><body>Not Found</body></html>")
+    );
+    assert!(matches!(results_e[0].status, StepStatus::Failed(_)));
+
+    // Sub-case F1: retry_on: [503] with expected_status: [404] recovers from 503 -> 404 in 2 attempts
+    captured.lock().await.clear();
+    flaky_counter.store(0, Ordering::SeqCst);
+    let yaml_f1 = format!(
+        r#"
+test: real_http.retry_on_503_then_404
+config:
+  mock_strategy: disabled
+  virtual_users: 1
+scenario:
+  - name: resilient_lookup
+    protocol: http
+    endpoint: "http://127.0.0.1:{port}/api/v1/accounts"
+    method: GET
+    headers:
+      x-test-mode: flaky_503_then_404
+    expected_status: [404]
+    retry:
+      max_attempts: 3
+      backoff: constant
+      delay: 10ms
+      retry_on: [503]
+    validate:
+      - json.errorCode == "ACCT_NOT_FOUND"
+"#
+    );
+    let (_id_f1, state_f1, results_f1) = execute_yaml(&yaml_f1, store.clone()).await;
+    assert_eq!(state_f1, RunState::Completed);
+    assert_eq!(captured.lock().await.len(), 2);
+    assert!(
+        results_f1
+            .iter()
+            .any(|r| r.retry_attempt == 2 && r.status == StepStatus::Success)
+    );
+
+    // Sub-case F2: 400 is NOT in retry_on [503] -> fails immediately on attempt 1 (no extra retries)
+    captured.lock().await.clear();
+    let yaml_f2 = yaml_f1
+        .replace(
+            "real_http.retry_on_503_then_404",
+            "real_http.no_retry_on_400",
+        )
+        .replace("x-test-mode: flaky_503_then_404", "x-test-mode: hard_400");
+    let (_id_f2, state_f2, results_f2) = execute_yaml(&yaml_f2, store).await;
+    assert!(matches!(state_f2, RunState::Failed(_)));
+    assert_eq!(captured.lock().await.len(), 1);
+    assert_eq!(results_f2.len(), 1);
+
+    server_handle.abort();
 }

@@ -60,10 +60,8 @@
 - **Scope:**
   - Support typed context lookups/helpers (or lossless `serde_json::Value` backing with string-safe interpolation) while preserving string formatting for leading-zero IDs (e.g., `"00123"`).
 
-### 10. Configurable Non-2xx Handling (`extract` & `validate` on 4xx/5xx)
-- **Problem:** `VuWorker` immediately returns `Protocol Error <status>` on HTTP status `>= 400`, skipping `extract` and `validate` even when a test expects or inspects a `4xx`/`5xx` payload.
-- **Scope:**
-  - Always run `extract` before status checks or allow `validate` rules on `response.status >= 400` to govern pass/fail semantics when status rules are present.
+### 10. Configurable Non-2xx Handling (`extract` & `validate` on 4xx/5xx) — COMPLETED
+- Implemented `expected_status`, `fail_on_http_error`, status-aware `validate`, `in [...]` validator operator, always-on `extract` for 4xx/5xx payloads, structured `params`/`query_params`, `retry.retry_on`, and `RunState::Failed` propagation for unrecovered step failures.
 
 ### 11. Strict Unresolved-Variable Mode
 - **Problem:** `${missing_var}` placeholders pass through as literal strings during URL/header/body interpolation, masking typos until an upstream system rejects the request.

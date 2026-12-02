@@ -632,10 +632,11 @@
                 const id = runData.run_id;
                 const btnId = 'btn-run-' + id;
                 const activeClass = (activeRunId === id) ? 'active-run' : '';
+                const stateInfo = formatRunState(runData.state);
                 tr.innerHTML = `
                     <td>${runData.plan?.namespace || 'unknown'}</td>
                     <td style="font-family: monospace;">${id.substring(0,8)}...</td>
-                    <td><span class="status-badge" style="display:inline-block">${runData.state}</span></td>
+                    <td><span class="status-badge" style="display:inline-block; background:${stateInfo.bg}; color:${stateInfo.color};">${escapeHtml(stateInfo.label)}</span></td>
                     <td>${runData.plan?.config?.virtual_users || 0}</td>
                     <td><button class="btn ${activeClass}" id="${btnId}" style="padding: 0.2rem 0.5rem; font-size: 0.8rem;" title="View Details">🔍</button></td>
                 `;
@@ -657,6 +658,20 @@
                     }
                 };
             }
+        }
+
+        function formatRunState(state) {
+            if (state === 'Completed') {
+                return { label: 'Completed', detail: 'Success', color: 'var(--accent-green)', bg: 'rgba(16, 185, 129, 0.1)', isFailed: false };
+            }
+            if (typeof state === 'object' && state !== null && state.Failed !== undefined) {
+                return { label: 'Failed', detail: 'Failed: ' + state.Failed, color: 'var(--accent-red)', bg: 'rgba(239, 68, 68, 0.1)', isFailed: true };
+            }
+            if (state === 'Cancelled') {
+                return { label: 'Cancelled', detail: 'Cancelled', color: '#f59e0b', bg: 'rgba(245, 158, 11, 0.1)', isFailed: false };
+            }
+            const raw = typeof state === 'string' ? state : JSON.stringify(state);
+            return { label: raw, detail: raw, color: 'var(--accent-blue)', bg: 'rgba(59, 130, 246, 0.1)', isFailed: false };
         }
 
         function escapeHtml(str) {
@@ -689,8 +704,8 @@
             const submittedAt = runData.plan?.metadata?.submitted_at || 'Unknown';
             document.getElementById('inspector-subtitle').innerText = 'Namespace: ' + (runData.plan?.namespace || 'unknown');
             
-            let resultText = runData.state === 'Completed' ? 'Success' : runData.state;
-            document.getElementById('inspector-time').innerHTML = `Time: ${submittedAt} | Result: <strong style="color:var(--accent-green)">${escapeHtml(typeof resultText === 'string' ? resultText : JSON.stringify(resultText))}</strong>`;
+            const stateInfo = formatRunState(runData.state);
+            document.getElementById('inspector-time').innerHTML = `Time: ${submittedAt} | Result: <strong style="color:${stateInfo.color}">${escapeHtml(stateInfo.detail)}</strong>`;
             
             // Render YAML
             if (runData.plan) {
@@ -711,12 +726,13 @@
                 const tr = document.createElement('tr');
                 tr.className = 'clickable';
                 tr.onclick = () => loadTimeline(runData.run_id, i, runData.plan, submittedAt);
+                const progressClass = stateInfo.isFailed ? 'progress-failed' : 'progress-success';
                 tr.innerHTML = `
                     <td>VU ${i}</td>
-                    <td>${escapeHtml(typeof runData.state === 'string' ? runData.state : JSON.stringify(runData.state))}</td>
+                    <td><span style="color:${stateInfo.color}">${escapeHtml(stateInfo.label)}</span></td>
                     <td>
                         <div class="progress-bar-container">
-                            <div class="progress-segment progress-success" style="width: 100%"></div>
+                            <div class="progress-segment ${progressClass}" style="width: 100%"></div>
                         </div>
                     </td>
                 `;

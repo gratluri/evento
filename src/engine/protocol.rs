@@ -117,6 +117,58 @@ pub trait ProtocolExecutor {
     async fn execute(&self, step: &Step, ctx: &mut VuContext) -> Result<ProtocolResponse>;
 }
 
+/// Interpolates an HTTP `endpoint` and appends sorted, URL-encoded query `params`.
+#[must_use]
+pub fn build_url_with_params(
+    endpoint: &str,
+    params: Option<&HashMap<String, String>>,
+    ctx: &VuContext,
+) -> String {
+    let url = ctx.interpolate(endpoint);
+    let Some(param_map) = params.filter(|m| !m.is_empty()) else {
+        return url;
+    };
+
+    let mut sorted_pairs: Vec<(String, String)> = param_map
+        .iter()
+        .map(|(k, v)| (ctx.interpolate(k), ctx.interpolate(v)))
+        .collect();
+    sorted_pairs.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+    if let Ok(mut parsed) = reqwest::Url::parse(&url) {
+        {
+            let mut qp = parsed.query_pairs_mut();
+            for (k, v) in &sorted_pairs {
+                qp.append_pair(k, v);
+            }
+        }
+        return parsed.to_string();
+    }
+
+    if let Ok(base) = reqwest::Url::parse("http://evento.local")
+        && let Ok(mut parsed) = base.join(&url)
+    {
+        {
+            let mut qp = parsed.query_pairs_mut();
+            for (k, v) in &sorted_pairs {
+                qp.append_pair(k, v);
+            }
+        }
+        let rendered = parsed.to_string();
+        let prefix = if url.starts_with('/') || url.starts_with('?') {
+            "http://evento.local"
+        } else {
+            "http://evento.local/"
+        };
+        return rendered
+            .strip_prefix(prefix)
+            .unwrap_or(&rendered)
+            .to_string();
+    }
+
+    url
+}
+
 /// HTTP/HTTPS Protocol implementation
 pub struct HttpExecutor;
 
@@ -134,7 +186,7 @@ impl ProtocolExecutor for HttpExecutor {
         };
 
         let endpoint_str = step.endpoint.as_deref().unwrap_or("/");
-        let url = ctx.interpolate(endpoint_str);
+        let url = build_url_with_params(endpoint_str, step.params.as_ref(), ctx);
 
         let mut request = ctx.get_http_client().request(reqwest_method, &url);
 
@@ -498,5 +550,43 @@ fn rhai_dynamic_to_json(val: &rhai::Dynamic) -> serde_json::Value {
         serde_json::Value::Object(obj)
     } else {
         serde_json::Value::String(val.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_build_url_with_params_absolute_relative_special_chars_and_unicode() {
+        let mut ctx = VuContext::new("run-url".to_string(), 0);
+        ctx.set("acct".to_string(), "00123".to_string());
+        ctx.set("q".to_string(), "a&b=c #1/café-日本語".to_string());
+
+        // Absolute URL with existing query string + special chars
+        let mut params = HashMap::new();
+        params.insert("accountId".to_string(), "${$acct}".to_string());
+        params.insert("filter".to_string(), "${$q}".to_string());
+
+        let abs = build_url_with_params(
+            "http://127.0.0.1:8080/v1/items?existing=1",
+            Some(&params),
+            &ctx,
+        );
+        assert_eq!(
+            abs,
+            "http://127.0.0.1:8080/v1/items?existing=1&accountId=00123&filter=a%26b%3Dc+%231%2Fcaf%C3%A9-%E6%97%A5%E6%9C%AC%E8%AA%9E"
+        );
+
+        // Relative URL preserves leading slash and appends sorted encoded params
+        let rel = build_url_with_params("/api/accounts", Some(&params), &ctx);
+        assert_eq!(
+            rel,
+            "/api/accounts?accountId=00123&filter=a%26b%3Dc+%231%2Fcaf%C3%A9-%E6%97%A5%E6%9C%AC%E8%AA%9E"
+        );
+
+        // No params preserves interpolated endpoint verbatim
+        let plain = build_url_with_params("/api/${$acct}/status?raw=1", None, &ctx);
+        assert_eq!(plain, "/api/00123/status?raw=1");
     }
 }

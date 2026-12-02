@@ -148,6 +148,10 @@ pub struct Config {
     /// Step payload trace mode: "full", "failures_only", or "off".
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trace_mode: Option<String>,
+
+    /// Whether HTTP status >= 400 fails steps by default when no status assertion is set (default: true).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fail_on_http_error: Option<bool>,
 }
 
 /// Ramp-up strategy (§3.2).
@@ -253,9 +257,22 @@ pub struct Step {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub headers: Option<HashMap<String, String>>,
 
+    /// URL query parameters (appended and URL-encoded onto `endpoint`).
+    #[serde(alias = "query_params")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub params: Option<HashMap<String, String>>,
+
     /// Request payload — flexible to support JSON, XML, etc. (§7.1).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub body: Option<serde_yaml::Value>,
+
+    /// Expected HTTP status code or list of allowed status codes (overrides default >=400 error check).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected_status: Option<ExpectedStatus>,
+
+    /// Step-level override for failing on HTTP status >= 400 when `expected_status` is not set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fail_on_http_error: Option<bool>,
 
     // --- Kafka Fields (§7.2) — deferred for detailed impl ---
     /// Kafka topic name (§7.2).
@@ -422,6 +439,34 @@ pub enum DoBlock {
     Inline(Box<InlineStepBody>),
 }
 
+/// Represents expected HTTP status code(s) on a step (single code or list of codes).
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum ExpectedStatus {
+    Single(u16),
+    Multiple(Vec<u16>),
+}
+
+impl ExpectedStatus {
+    /// Returns true if `status` matches the expected status configuration.
+    #[must_use]
+    pub fn contains(&self, status: u16) -> bool {
+        match self {
+            ExpectedStatus::Single(code) => *code == status,
+            ExpectedStatus::Multiple(codes) => codes.contains(&status),
+        }
+    }
+}
+
+impl std::fmt::Display for ExpectedStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ExpectedStatus::Single(code) => write!(f, "{}", code),
+            ExpectedStatus::Multiple(codes) => write!(f, "{:?}", codes),
+        }
+    }
+}
+
 /// Represents inline step fields used directly inside a `do` block
 /// without wrapping in a named step.
 #[derive(Debug, Deserialize, Serialize, Clone)]
@@ -434,8 +479,15 @@ pub struct InlineStepBody {
     pub method: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub headers: Option<HashMap<String, String>>,
+    #[serde(alias = "query_params")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub params: Option<HashMap<String, String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub body: Option<serde_yaml::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected_status: Option<ExpectedStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fail_on_http_error: Option<bool>,
 }
 
 // =============================================================================
@@ -455,6 +507,10 @@ pub struct RetryConfig {
     /// Initial delay between retries. E.g., "2s".
     #[serde(skip_serializing_if = "Option::is_none")]
     pub delay: Option<String>,
+
+    /// HTTP status codes eligible for retry (network/transport errors always retry).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_on: Option<Vec<u16>>,
 }
 
 // =============================================================================

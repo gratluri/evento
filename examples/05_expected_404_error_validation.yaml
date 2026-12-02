@@ -1,0 +1,44 @@
+test: examples.expected_404_error_validation
+description: Send headers and query parameters to a REST endpoint, accept HTTP 404, and validate the JSON error payload
+config:
+  mode: realtime
+  mock_strategy: required
+  virtual_users: 1
+  timeout: 1m
+  step_timeout: 10s
+scenario:
+  - name: query_missing_account
+    protocol: https
+    endpoint: /api/v1/accounts/lookup
+    method: GET
+    headers:
+      x-client-id: evento-demo
+      Accept: application/json
+    params:
+      accountId: "000999"
+      includeHistory: "false"
+    expected_status: 404
+    mock:
+      response:
+        status: 404
+        body:
+          errorCode: "ERR_ACCOUNT_NOT_FOUND"
+          message: "Account 000999 was not found"
+    extract:
+      httpStatus: response.status
+      errorCode: json.errorCode
+      errorBody: response.body
+    validate:
+      - response.status == 404
+      - json.errorCode == "ERR_ACCOUNT_NOT_FOUND"
+
+  - name: assert_business_error
+    protocol: script
+    script: |
+      if context.httpStatus != "404" {
+        throw "Expected status 404, got " + context.httpStatus;
+      }
+      if context.errorCode != "ERR_ACCOUNT_NOT_FOUND" {
+        throw "Unexpected business errorCode: " + context.errorCode;
+      }
+      context.validated_error = context.errorCode;

@@ -70,7 +70,8 @@ impl RunManager {
 
                 let run_future = worker.run();
                 match tokio::time::timeout(timeout_duration, run_future).await {
-                    Ok(Ok(())) => Ok(()),
+                    Ok(Ok(None)) => Ok(()),
+                    Ok(Ok(Some(failure_msg))) => Err(failure_msg),
                     Ok(Err(e)) => Err(format!("VU {} failed: {:?}", vu_id, e)),
                     Err(_) => Err(format!(
                         "VU {} timed out after {:?}",

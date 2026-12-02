@@ -3,7 +3,7 @@ use crate::engine::config::parse_duration;
 use crate::engine::context::{VuContext, compute_context_diff, redact_map};
 use crate::engine::protocol::{
     CassandraExecutor, HttpExecutor, KafkaExecutor, PostgresExecutor, ProtocolExecutor,
-    ProtocolResponse, ScriptExecutor,
+    ProtocolResponse, ScriptExecutor, build_url_with_params,
 };
 use crate::engine::state::{
     ExecutionPlan, ExecutionTask, StepRequestTrace, StepResponseTrace, StepResult, StepStatus,
@@ -36,7 +36,7 @@ impl VuWorker {
         }
     }
 
-    pub async fn run(&mut self) -> Result<()> {
+    pub async fn run(&mut self) -> Result<Option<String>> {
         let mut context = VuContext::new(self.plan.run_id.clone(), self.vu_id);
 
         let mut current_idx = 0;
@@ -80,7 +80,7 @@ impl VuWorker {
             // Execute the step sequentially
             let status = self.execute_task(&task, &mut context).await?;
 
-            if let StepStatus::Failed(_) = status {
+            if let StepStatus::Failed(reason) = status {
                 if let Some(on_failure) = &task.step_definition.on_failure
                     && let Some(idx) = self
                         .plan
@@ -91,7 +91,10 @@ impl VuWorker {
                     current_idx = idx;
                     continue;
                 }
-                break; // Break if no fallback
+                return Ok(Some(format!(
+                    "VU {} step '{}' failed: {}",
+                    self.vu_id, task.step_name, reason
+                )));
             } else if let Some(on_success) = &task.step_definition.on_success
                 && let Some(idx) = self
                     .plan
@@ -106,7 +109,7 @@ impl VuWorker {
             current_idx += 1;
         }
 
-        Ok(())
+        Ok(None)
     }
 
     fn execute_task_boxed<'a>(
@@ -317,6 +320,17 @@ impl VuWorker {
                 break;
             }
 
+            let retry_allowed = match step_def.retry.as_ref().and_then(|r| r.retry_on.as_ref()) {
+                Some(codes) => {
+                    outcome.is_transport_error
+                        || outcome.http_status.is_some_and(|s| codes.contains(&s))
+                }
+                None => true,
+            };
+            if !retry_allowed {
+                break;
+            }
+
             let delay = if within_duration.is_some() {
                 Duration::from_millis(500)
             } else if let Some(retry) = &step_def.retry {
@@ -380,6 +394,8 @@ impl VuWorker {
                                 )),
                                 response: None,
                                 validations: Vec::new(),
+                                http_status: None,
+                                is_transport_error: false,
                             };
                     }
                     true
@@ -408,6 +424,8 @@ impl VuWorker {
                     request: None,
                     response: None,
                     validations: Vec::new(),
+                    http_status: None,
+                    is_transport_error: false,
                 };
             } else {
                 let fut = async {
@@ -441,51 +459,68 @@ impl VuWorker {
                         .or_else(|| response.body_text.clone().map(serde_json::Value::String)),
                 };
 
-                if response.status_code >= 400 {
-                    AttemptOutcome {
-                        status: StepStatus::Failed(format!(
-                            "Protocol Error {}",
-                            response.status_code
-                        )),
-                        request: Some(request_trace),
-                        response: Some(response_trace),
-                        validations: Vec::new(),
+                if let Some(extract_map) = &step_def.extract {
+                    for (var_name, extract_path) in extract_map {
+                        if let Some(extracted_val) = response.extract(extract_path) {
+                            ctx.set(var_name.clone(), extracted_val);
+                        }
+                    }
+                }
+
+                let mut validations = Vec::new();
+                let mut first_failed_rule: Option<String> = None;
+                let mut has_status_validation = false;
+                if let Some(rules) = &step_def.validate {
+                    for rule in rules {
+                        if rule.trim_start().starts_with("response.status") {
+                            has_status_validation = true;
+                        }
+                        let passed = ctx.evaluate_boolean_rule(rule, &response);
+                        if !passed && first_failed_rule.is_none() {
+                            first_failed_rule = Some(rule.clone());
+                        }
+                        validations.push(ValidationResult {
+                            rule: rule.clone(),
+                            passed,
+                        });
+                    }
+                }
+
+                let status_error = if let Some(expected) = &step_def.expected_status {
+                    if !expected.contains(response.status_code) {
+                        Some(format!(
+                            "Unexpected status {}: expected {}",
+                            response.status_code, expected
+                        ))
+                    } else {
+                        None
                     }
                 } else {
-                    if let Some(extract_map) = &step_def.extract {
-                        for (var_name, extract_path) in extract_map {
-                            if let Some(extracted_val) = response.extract(extract_path) {
-                                ctx.set(var_name.clone(), extracted_val);
-                            }
-                        }
+                    let fail_on_http_error = step_def
+                        .fail_on_http_error
+                        .unwrap_or(self.plan.config.fail_on_http_error);
+                    if fail_on_http_error && !has_status_validation && response.status_code >= 400 {
+                        Some(format!("Protocol Error {}", response.status_code))
+                    } else {
+                        None
                     }
+                };
 
-                    let mut validations = Vec::new();
-                    let mut first_failed_rule: Option<String> = None;
-                    if let Some(rules) = &step_def.validate {
-                        for rule in rules {
-                            let passed = ctx.evaluate_boolean_rule(rule, &response);
-                            if !passed && first_failed_rule.is_none() {
-                                first_failed_rule = Some(rule.clone());
-                            }
-                            validations.push(ValidationResult {
-                                rule: rule.clone(),
-                                passed,
-                            });
-                        }
-                    }
+                let status = if let Some(err) = status_error {
+                    StepStatus::Failed(err)
+                } else if let Some(rule) = first_failed_rule {
+                    StepStatus::Failed(format!("Validation failed: {}", rule))
+                } else {
+                    StepStatus::Success
+                };
 
-                    let status = match first_failed_rule {
-                        Some(rule) => StepStatus::Failed(format!("Validation failed: {}", rule)),
-                        None => StepStatus::Success,
-                    };
-
-                    AttemptOutcome {
-                        status,
-                        request: Some(request_trace),
-                        response: Some(response_trace),
-                        validations,
-                    }
+                AttemptOutcome {
+                    status,
+                    request: Some(request_trace),
+                    response: Some(response_trace),
+                    validations,
+                    http_status: Some(response.status_code),
+                    is_transport_error: false,
                 }
             }
             Err(e) => AttemptOutcome {
@@ -493,6 +528,8 @@ impl VuWorker {
                 request: Some(request_trace),
                 response: None,
                 validations: Vec::new(),
+                http_status: None,
+                is_transport_error: true,
             },
         }
     }
@@ -741,7 +778,10 @@ impl VuWorker {
                     endpoint: inline.endpoint.clone(),
                     method: inline.method.clone(),
                     headers: inline.headers.clone(),
+                    params: inline.params.clone(),
                     body: inline.body.clone(),
+                    expected_status: inline.expected_status.clone(),
+                    fail_on_http_error: inline.fail_on_http_error,
                     topic: None,
                     message: None,
                     mode: None,
@@ -788,6 +828,8 @@ struct AttemptOutcome {
     request: Option<StepRequestTrace>,
     response: Option<StepResponseTrace>,
     validations: Vec<ValidationResult>,
+    http_status: Option<u16>,
+    is_transport_error: bool,
 }
 
 fn build_request_trace(
@@ -809,6 +851,11 @@ fn build_request_trace(
             ctx.interpolate(conn),
             ctx.interpolate(topic)
         ))
+    } else if matches!(protocol, "http" | "https") {
+        step_def
+            .endpoint
+            .as_deref()
+            .map(|ep| build_url_with_params(ep, step_def.params.as_ref(), ctx))
     } else {
         step_def
             .endpoint

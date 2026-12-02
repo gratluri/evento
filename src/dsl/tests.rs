@@ -2229,4 +2229,71 @@ scenario:
             Some(202)
         );
     }
+
+    #[test]
+    fn test_61_http_params_expected_status_fail_on_http_error_and_retry_on() {
+        let yaml = r#"
+test: http_error_handling_dsl
+config:
+  fail_on_http_error: false
+scenario:
+  - name: single_expected_status_with_params
+    protocol: https
+    endpoint: /api/v1/accounts
+    method: GET
+    params:
+      accountId: "00123"
+      mode: lookup
+    expected_status: 404
+    fail_on_http_error: true
+    retry:
+      max_attempts: 3
+      backoff: constant
+      delay: 10ms
+      retry_on: [502, 503, 504]
+
+  - name: multiple_expected_statuses_with_query_params
+    protocol: https
+    endpoint: /api/v1/orders
+    method: GET
+    query_params:
+      orderId: ord-42
+    expected_status: [400, 404]
+"#;
+        let plan = TestPlan::from_yaml_str(yaml).unwrap();
+        assert_eq!(
+            plan.config.as_ref().unwrap().fail_on_http_error,
+            Some(false)
+        );
+
+        let s1 = &plan.scenario[0];
+        assert_eq!(
+            s1.params
+                .as_ref()
+                .unwrap()
+                .get("accountId")
+                .map(String::as_str),
+            Some("00123")
+        );
+        assert_eq!(s1.expected_status, Some(ExpectedStatus::Single(404)));
+        assert_eq!(s1.fail_on_http_error, Some(true));
+        assert_eq!(
+            s1.retry.as_ref().unwrap().retry_on,
+            Some(vec![502, 503, 504])
+        );
+
+        let s2 = &plan.scenario[1];
+        assert_eq!(
+            s2.params
+                .as_ref()
+                .unwrap()
+                .get("orderId")
+                .map(String::as_str),
+            Some("ord-42")
+        );
+        assert_eq!(
+            s2.expected_status,
+            Some(ExpectedStatus::Multiple(vec![400, 404]))
+        );
+    }
 }

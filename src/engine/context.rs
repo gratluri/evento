@@ -234,6 +234,17 @@ impl VuContext {
             "==" => left == right,
             "!=" => left != right,
             "contains" => left.contains(&right),
+            "in" => {
+                let raw_list = rhs_raw.trim();
+                let inner = raw_list
+                    .strip_prefix('[')
+                    .and_then(|s| s.strip_suffix(']'))
+                    .unwrap_or(raw_list);
+                inner
+                    .split(',')
+                    .map(|item| strip_quotes(item.trim()))
+                    .any(|candidate| !candidate.is_empty() && candidate == left)
+            }
             ">" | ">=" | "<" | "<=" => {
                 let left_num = parse_numeric_or_duration_ms(&left);
                 let right_num = parse_numeric_or_duration_ms(&right);
@@ -458,7 +469,7 @@ fn eval_generator(expr: &str) -> Option<String> {
 }
 
 fn split_rule_operator(rule: &str) -> Option<(&str, &str, &str)> {
-    const OPS: &[&str] = &["==", "!=", ">=", "<=", ">", "<", " contains "];
+    const OPS: &[&str] = &["==", "!=", ">=", "<=", ">", "<", " contains ", " in "];
     let bytes = rule.as_bytes();
     let mut in_single = false;
     let mut in_double = false;
@@ -570,6 +581,27 @@ mod tests {
         assert!(ctx.evaluate_boolean_rule("json.amount >= 150", &resp));
         assert!(ctx.evaluate_boolean_rule("header['X-Idempotency-Key'] exists", &resp));
         assert!(!ctx.evaluate_boolean_rule("header['X-Missing'] exists", &resp));
+
+        let resp_404 = ProtocolResponse {
+            status_code: 404,
+            latency_ms: 15,
+            headers: HashMap::new(),
+            body_json: Some(serde_json::json!({
+                "errorCode": "ERR_NOT_FOUND",
+                "message": "account missing"
+            })),
+            body_text: None,
+            body_bytes: None,
+        };
+        assert!(ctx.evaluate_boolean_rule("response.status == 404", &resp_404));
+        assert!(ctx.evaluate_boolean_rule("response.status in [400, 404]", &resp_404));
+        assert!(!ctx.evaluate_boolean_rule("response.status in [200, 201]", &resp_404));
+        assert!(
+            ctx.evaluate_boolean_rule("json.errorCode in ['ERR_NOT_FOUND', 'ERR_GONE']", &resp_404)
+        );
+        assert!(
+            !ctx.evaluate_boolean_rule("json.errorCode in ['ERR_AUTH', 'ERR_RATE']", &resp_404)
+        );
     }
 
     #[test]

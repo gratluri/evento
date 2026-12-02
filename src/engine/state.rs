@@ -10,6 +10,10 @@ fn default_trace_mode() -> String {
     "full".to_string()
 }
 
+fn default_fail_on_http_error() -> bool {
+    true
+}
+
 /// The overall execution plan for a given TestPlan
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct ExecutionPlan {
@@ -31,6 +35,8 @@ pub struct ExecutionConfig {
     pub mock_strategy: String,
     #[serde(default = "default_trace_mode")]
     pub trace_mode: String,
+    #[serde(default = "default_fail_on_http_error")]
+    pub fail_on_http_error: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]

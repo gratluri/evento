@@ -112,6 +112,7 @@ fn read_non_empty_env(upper: &str, lower: &str) -> Option<String> {
 /// Disabling OS auto-proxy prevents `system-configuration` NULL panics in sandboxed macOS processes.
 #[must_use]
 pub fn build_http_client(cookie_store: bool) -> reqwest::Client {
+    crate::telemetry::ensure_rustls_crypto_provider();
     let mut builder = reqwest::Client::builder()
         .cookie_store(cookie_store)
         .connect_timeout(std::time::Duration::from_secs(10))
@@ -215,6 +216,7 @@ impl VuContext {
         endpoint: &str,
         tls: Option<&crate::dsl::dsl_parser::GrpcTlsConfig>,
     ) -> Result<tonic::transport::Channel, anyhow::Error> {
+        crate::telemetry::ensure_rustls_crypto_provider();
         let normalized = if endpoint.starts_with("http://") || endpoint.starts_with("https://") {
             endpoint.to_string()
         } else if tls.is_some() {

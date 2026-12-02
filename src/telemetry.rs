@@ -7,8 +7,18 @@ use opentelemetry_sdk::Resource;
 use opentelemetry_sdk::propagation::TraceContextPropagator;
 use opentelemetry_sdk::trace::TracerProvider;
 use std::collections::HashMap;
-use std::sync::OnceLock;
+use std::sync::{Once, OnceLock};
 use std::time::Duration;
+
+static RUSTLS_PROVIDER_INIT: Once = Once::new();
+
+/// Installs the process-wide `rustls` `CryptoProvider` (`aws-lc-rs`) idempotently.
+/// Prevents panics when multiple crates enable both `ring` and `aws-lc-rs` features.
+pub fn ensure_rustls_crypto_provider() {
+    RUSTLS_PROVIDER_INIT.call_once(|| {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    });
+}
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::fmt;
@@ -140,6 +150,7 @@ fn build_tracer_provider(
 /// If the OTLP endpoint is unreachable or invalid, initialization degrades gracefully
 /// to local spans and never fails the caller.
 pub fn init_telemetry(config: TelemetryConfig) -> Result<TelemetryGuard> {
+    ensure_rustls_crypto_provider();
     opentelemetry::global::set_text_map_propagator(TraceContextPropagator::new());
 
     let (provider, init_warning) =
@@ -197,6 +208,7 @@ pub fn init_telemetry(config: TelemetryConfig) -> Result<TelemetryGuard> {
 
 /// Idempotent subscriber setup for integration tests that verify W3C `traceparent` propagation.
 pub fn init_test_telemetry() {
+    ensure_rustls_crypto_provider();
     static TEST_PROVIDER: OnceLock<TracerProvider> = OnceLock::new();
     let provider = TEST_PROVIDER.get_or_init(|| {
         opentelemetry::global::set_text_map_propagator(TraceContextPropagator::new());

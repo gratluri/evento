@@ -145,6 +145,7 @@ pub struct LdapExecutor;
 impl ProtocolExecutor for LdapExecutor {
     #[tracing::instrument(level = "debug", name = "evento.protocol.ldap", skip_all, fields(step_name = %step.name))]
     async fn execute(&self, step: &Step, ctx: &mut VuContext) -> Result<ProtocolResponse> {
+        crate::telemetry::ensure_rustls_crypto_provider();
         let settings = resolve_ldap_settings(step, ctx)?;
         let ldap_cfg = step.ldap.as_ref();
 

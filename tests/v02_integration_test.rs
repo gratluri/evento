@@ -3202,3 +3202,52 @@ scenario:
 
     server_handle.abort();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_real_tls_crypto_provider_installed_without_panic() {
+    use tokio::net::TcpListener;
+
+    // Bind a TCP socket that immediately drops incoming TLS ClientHello
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let drop_handle = tokio::spawn(async move {
+        while let Ok((sock, _)) = listener.accept().await {
+            drop(sock);
+        }
+    });
+
+    let (store, _tmp) = make_temp_store();
+    let yaml_ldaps = format!(
+        r#"
+test: real_tls.ldaps_crypto_provider
+config:
+  mock_strategy: disabled
+  virtual_users: 1
+  step_timeout: 3s
+scenario:
+  - name: connect_ldaps
+    protocol: ldaps
+    endpoint: "ldaps://127.0.0.1:{port}"
+    ldap:
+      operation: search
+      base_dn: "dc=example,dc=com"
+      filter: "(uid=jdoe)"
+      no_tls_verify: true
+"#
+    );
+
+    // Must return a clean TLS/connection failure (StepStatus::Failed), NEVER panic on CryptoProvider::get_default()
+    let (_id, state, results) = execute_yaml(&yaml_ldaps, store).await;
+    assert!(matches!(state, RunState::Failed(_)));
+    assert_eq!(results.len(), 1);
+    match &results[0].status {
+        StepStatus::Failed(msg) => assert!(
+            !msg.contains("CryptoProvider"),
+            "Unexpected rustls CryptoProvider failure: {msg}"
+        ),
+        other => panic!("Expected clean TLS handshake failure, got {other:?}"),
+    }
+    assert!(rustls::crypto::CryptoProvider::get_default().is_some());
+
+    drop_handle.abort();
+}

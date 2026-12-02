@@ -152,6 +152,10 @@ pub struct Config {
     /// Whether HTTP status >= 400 fails steps by default when no status assertion is set (default: true).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fail_on_http_error: Option<bool>,
+
+    /// Default settings applied to all `grpc` steps unless overridden on the step (§3.6).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub grpc: Option<GrpcDefaults>,
 }
 
 /// Ramp-up strategy (§3.2).
@@ -300,6 +304,26 @@ pub struct Step {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub service: Option<String>,
 
+    /// Optional gRPC metadata (headers) (§7.3).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<HashMap<String, String>>,
+
+    /// Path(s) to `.proto` schema files for dynamic gRPC calls (§7.3).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proto: Option<ProtoFiles>,
+
+    /// Optional include directories for `.proto` imports (§7.3).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proto_includes: Option<Vec<String>>,
+
+    /// Optional path to a pre-compiled protobuf FileDescriptorSet (`.bin`/`.pb`) (§7.3).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub descriptor_set: Option<String>,
+
+    /// Optional TLS/mTLS configuration for this gRPC step (§7.3).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tls: Option<GrpcTlsConfig>,
+
     // --- Database Fields (§7.4) ---
     /// Database connection URI (§7.4).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -439,6 +463,73 @@ pub enum DoBlock {
     Inline(Box<InlineStepBody>),
 }
 
+/// Represents `.proto` schema path(s) on a gRPC step (single path or list of paths).
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum ProtoFiles {
+    Single(String),
+    Multiple(Vec<String>),
+}
+
+impl ProtoFiles {
+    /// Returns all `.proto` file paths as a slice/vector.
+    #[must_use]
+    pub fn as_vec(&self) -> Vec<String> {
+        match self {
+            ProtoFiles::Single(s) => vec![s.clone()],
+            ProtoFiles::Multiple(v) => v.clone(),
+        }
+    }
+}
+
+/// TLS and mTLS configuration for gRPC channels (§7.3).
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
+pub struct GrpcTlsConfig {
+    /// Path to PEM-encoded CA certificate for server verification (uses enabled roots if omitted).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ca_cert: Option<String>,
+
+    /// Path to PEM-encoded client certificate for mTLS.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_cert: Option<String>,
+
+    /// Path to PEM-encoded client private key for mTLS.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_key: Option<String>,
+
+    /// Expected TLS server hostname override (SNI).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub domain_name: Option<String>,
+}
+
+/// Shared default settings for gRPC steps configured under `config.grpc` (§3.6).
+#[derive(Debug, Deserialize, Serialize, Clone, Default, PartialEq, Eq)]
+pub struct GrpcDefaults {
+    /// Default gRPC target endpoint (e.g., `"127.0.0.1:7233"`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+
+    /// Default `.proto` file path(s).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proto: Option<ProtoFiles>,
+
+    /// Default import include directories for `.proto` compilation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proto_includes: Option<Vec<String>>,
+
+    /// Default pre-compiled protobuf `FileDescriptorSet` file path.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub descriptor_set: Option<String>,
+
+    /// Default gRPC metadata headers merged with step-level metadata/headers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<HashMap<String, String>>,
+
+    /// Default TLS/mTLS configuration for gRPC channels.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tls: Option<GrpcTlsConfig>,
+}
+
 /// Represents expected HTTP status code(s) on a step (single code or list of codes).
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
 #[serde(untagged)]
@@ -488,6 +579,20 @@ pub struct InlineStepBody {
     pub expected_status: Option<ExpectedStatus>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fail_on_http_error: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub service: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<serde_yaml::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<HashMap<String, String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proto: Option<ProtoFiles>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proto_includes: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub descriptor_set: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tls: Option<GrpcTlsConfig>,
 }
 
 // =============================================================================

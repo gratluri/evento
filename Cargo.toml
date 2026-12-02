@@ -1,6 +1,6 @@
 [package]
 name = "evento"
-version = "0.2.3"
+version = "0.2.4"
 edition = "2024"
 description = "AI-first, multi-protocol integration, chaos, and load testing platform with an embedded MCP server"
 license = "Apache-2.0"
@@ -43,6 +43,13 @@ rand = "0.10.2"
 rskafka = "0.5.0"
 scylla = "0.14"
 rhai = "1.25.1"
+tonic = { version = "0.12", features = ["tls-roots"] }
+tonic-reflection = "0.12"
+prost = "0.13"
+prost-reflect = { version = "0.14", features = ["serde"] }
+protox = "0.7"
+bytes = "1.0"
+tokio-stream = "0.1"
 
 [dev-dependencies]
 tempfile = "3.8"

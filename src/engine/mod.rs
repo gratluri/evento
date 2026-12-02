@@ -1,6 +1,7 @@
 pub mod compiler;
 pub mod config;
 pub mod context;
+pub mod grpc;
 pub mod manager;
 pub mod protocol;
 pub mod runner;

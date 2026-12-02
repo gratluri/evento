@@ -2,8 +2,8 @@ use crate::dsl::dsl_parser::{DoBlock, MockLatency, MockResponse, Step};
 use crate::engine::config::parse_duration;
 use crate::engine::context::{VuContext, compute_context_diff, redact_map};
 use crate::engine::protocol::{
-    CassandraExecutor, HttpExecutor, KafkaExecutor, PostgresExecutor, ProtocolExecutor,
-    ProtocolResponse, ScriptExecutor, build_url_with_params,
+    CassandraExecutor, GrpcExecutor, HttpExecutor, KafkaExecutor, PostgresExecutor,
+    ProtocolExecutor, ProtocolResponse, ScriptExecutor, build_url_with_params,
 };
 use crate::engine::state::{
     ExecutionPlan, ExecutionTask, StepRequestTrace, StepResponseTrace, StepResult, StepStatus,
@@ -38,6 +38,7 @@ impl VuWorker {
 
     pub async fn run(&mut self) -> Result<Option<String>> {
         let mut context = VuContext::new(self.plan.run_id.clone(), self.vu_id);
+        context.grpc_defaults = self.plan.config.grpc.clone();
 
         let mut current_idx = 0;
         let num_tasks = self.plan.tasks.len();
@@ -431,6 +432,7 @@ impl VuWorker {
                 let fut = async {
                     match resolved_protocol {
                         "http" | "https" => HttpExecutor.execute(step_def, ctx).await,
+                        "grpc" => GrpcExecutor.execute(step_def, ctx).await,
                         "postgres" => PostgresExecutor.execute(step_def, ctx).await,
                         "cassandra" => CassandraExecutor.execute(step_def, ctx).await,
                         "kafka" | "eventhub" => KafkaExecutor.execute(step_def, ctx).await,
@@ -499,8 +501,14 @@ impl VuWorker {
                     let fail_on_http_error = step_def
                         .fail_on_http_error
                         .unwrap_or(self.plan.config.fail_on_http_error);
-                    if fail_on_http_error && !has_status_validation && response.status_code >= 400 {
-                        Some(format!("Protocol Error {}", response.status_code))
+                    if fail_on_http_error && !has_status_validation {
+                        if resolved_protocol_label == "grpc" && response.status_code != 0 {
+                            Some(format!("gRPC Error {}", response.status_code))
+                        } else if resolved_protocol_label != "grpc" && response.status_code >= 400 {
+                            Some(format!("Protocol Error {}", response.status_code))
+                        } else {
+                            None
+                        }
                     } else {
                         None
                     }
@@ -783,11 +791,16 @@ impl VuWorker {
                     expected_status: inline.expected_status.clone(),
                     fail_on_http_error: inline.fail_on_http_error,
                     topic: None,
-                    message: None,
+                    message: inline.message.clone(),
                     mode: None,
                     expect: None,
                     within: None,
-                    service: None,
+                    service: inline.service.clone(),
+                    metadata: inline.metadata.clone(),
+                    proto: inline.proto.clone(),
+                    proto_includes: inline.proto_includes.clone(),
+                    descriptor_set: inline.descriptor_set.clone(),
+                    tls: inline.tls.clone(),
                     connection: None,
                     query: None,
                     r#async: None,
@@ -856,6 +869,24 @@ fn build_request_trace(
             .endpoint
             .as_deref()
             .map(|ep| build_url_with_params(ep, step_def.params.as_ref(), ctx))
+    } else if protocol == "grpc" {
+        let ep = step_def
+            .endpoint
+            .as_deref()
+            .or(step_def.connection.as_deref())
+            .or_else(|| {
+                ctx.grpc_defaults
+                    .as_ref()
+                    .and_then(|g| g.endpoint.as_deref())
+            })
+            .map(|s| ctx.interpolate(s));
+        let svc = step_def.service.as_deref().map(|s| ctx.interpolate(s));
+        match (ep, svc) {
+            (Some(e), Some(s)) => Some(format!("{} ({})", e, s)),
+            (Some(e), None) => Some(e),
+            (None, Some(s)) => Some(s),
+            (None, None) => None,
+        }
     } else {
         step_def
             .endpoint
@@ -866,7 +897,14 @@ fn build_request_trace(
     };
 
     let mut interpolated_headers = HashMap::new();
-    if let Some(hdrs) = &step_def.headers {
+    if protocol == "grpc"
+        && let Some(default_meta) = ctx.grpc_defaults.as_ref().and_then(|g| g.metadata.as_ref())
+    {
+        for (k, v) in default_meta {
+            interpolated_headers.insert(k.clone(), ctx.interpolate(v));
+        }
+    }
+    if let Some(hdrs) = step_def.metadata.as_ref().or(step_def.headers.as_ref()) {
         for (k, v) in hdrs {
             interpolated_headers.insert(k.clone(), ctx.interpolate(v));
         }
@@ -901,6 +939,9 @@ fn build_request_trace(
 }
 
 fn resolve_protocol_name<'a>(raw: &'a str, step: &Step) -> &'a str {
+    if raw == "grpc.server_streaming" {
+        return "grpc";
+    }
     if raw == "database"
         && let Some(conn) = step.connection.as_deref().or(step.endpoint.as_deref())
         && (conn.starts_with("postgres://") || conn.starts_with("postgresql://"))

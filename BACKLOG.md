@@ -56,7 +56,7 @@
   - Evaluate `validation.business_rules` at run completion and fail the run if thresholds are violated.
 
 ### 9. Typed Context Values or Rhai Type Helpers
-- **Problem:** `VuContext` flattens every extracted value into `String`, forcing Rhai scripts to know whether numbers/statuses arrived as strings (e.g., `context.responseStatus != "200"` vs `!= 200`).
+- **Problem:** `VuContext` flattens every extracted value into `String`, forcing Rhai scripts to know whether numbers/statuses arrived as strings (e.g., `context.responseStatus != "200"` vs `!= 200`) and causing JSON body interpolation to quote numeric loop items (e.g., `"1000.01"` instead of `1000.01`).
 - **Scope:**
   - Support typed context lookups/helpers (or lossless `serde_json::Value` backing with string-safe interpolation) while preserving string formatting for leading-zero IDs (e.g., `"00123"`).
 
@@ -73,21 +73,32 @@
 - **Scope:**
   - Convert or wire orphaned `tests/*.yaml` specs into automated Rust integration tests and systematically cover all 6 layers in `TESTING_GUIDELINES.md`.
 
+### 13. Compound `validate` Expressions (`&&`, `||`, Regex, and `null` Assertions)
+- **Problem:** `validate` rules only support single binary/unary expressions, lack regex matching, and cannot assert `null` JSON fields directly (e.g., `json.transactionId == null`).
+- **Scope:**
+  - Add boolean combinators (`&&`, `||`, `!`), regex matching (`=~`), `!contains`, and explicit `null` comparison support in `VuContext::evaluate_boolean_rule`.
+
+### 14. Non-Blocking `delay` & Conditional `poll` (`until`) Steps
+- **Problem:** Async state-machine workflows (such as Temporal signals) cannot wait for intermediate states (e.g., `PAYMENT_COMPLETED`) before sending signals.
+- **Scope:**
+  - Implement non-blocking `tokio::time::sleep` `delay` steps and `poll` blocks (`interval` floor `>= 50ms`–`100ms`, mandatory `within` + `max_attempts` caps, optional backoff/jitter, and final-result-only Sled persistence).
+
 ---
 
 ## P2 — Enterprise Protocols, Security & Distribution
 
-### 13. Async Observation & Additional Protocols
+### 15. Async Observation & Additional Protocols
 - Implement Kafka `mode: observe` (consumer/CDC matching with `within` temporal assertions).
 - Extract full rows (`json.rows`) in `CassandraExecutor`.
-- Add `gRPC` (`tonic`) and `JMS`/`AMQP` protocol executors.
+- Generic `gRPC` unary & server-streaming (`tonic`, `prost-reflect`, `protox`, Server Reflection, `DescriptorPool` cache, `config.grpc` defaults, TLS/mTLS, `grpc-status-details-bin` decoding) is COMPLETED; add client/bidirectional gRPC streaming and `JMS`/`AMQP` protocol executors.
 
-### 14. Security, Auth & Multi-Environment
-- Add OAuth2 / Bearer token authentication for `evento server` REST API, Admin UI, and SSE MCP endpoint.
+### 16. Security, Auth, API Pagination & Sled Retention
+- Add OAuth2 / Bearer token authentication for `evento server` REST API (`:9090`), Admin UI, and SSE MCP endpoint (`:9080`).
+- Add pagination (`limit`, `offset`, namespace/state filters) to `GET /api/v1/tests/runs` and configurable TTL / max-run retention cleanup in `SledStore`.
 - Bundle Chart.js and fonts locally inside `src/admin/ui/` for air-gapped enterprise deployments.
 - Expose `/metrics` in Prometheus exposition format.
 
-### 15. Packaging & Developer Experience
+### 17. Packaging & Developer Experience
 - Add an in-browser YAML editor (`Validate` + `Run Now`) and report export (`JSON` / `JUnit`) to `src/admin/ui/index.html`.
 - Publish `evento` to `crates.io` (`cargo install evento`).
 - Add `x86_64-apple-darwin` cross-compiled binary target on `ubuntu-latest` or `macos-latest` so Intel Macs also get pre-built Homebrew binaries.

@@ -2296,4 +2296,122 @@ scenario:
             Some(ExpectedStatus::Multiple(vec![400, 404]))
         );
     }
+
+    #[test]
+    fn test_62_grpc_metadata_proto_includes_and_descriptor_set() {
+        let yaml = r#"
+test: grpc_dsl_fields
+scenario:
+  - name: call_proto
+    protocol: grpc
+    endpoint: http://localhost:7233
+    service: temporal.api.workflowservice.v1.WorkflowService/GetWorkflowExecutionHistory
+    proto:
+      - protos/temporal/api/workflowservice/v1/service.proto
+    proto_includes:
+      - protos
+    metadata:
+      authorization: "Bearer ${ENV_TOKEN}"
+    message:
+      namespace: default
+  - name: call_desc
+    protocol: grpc
+    endpoint: http://localhost:50051
+    service: demo.Echo/Ping
+    descriptor_set: target/echo.bin
+    expected_status: 0
+"#;
+        let plan = TestPlan::from_yaml_str(yaml).unwrap();
+        let s1 = &plan.scenario[0];
+        assert_eq!(
+            s1.proto,
+            Some(ProtoFiles::Multiple(vec![
+                "protos/temporal/api/workflowservice/v1/service.proto".to_string()
+            ]))
+        );
+        assert_eq!(s1.proto_includes, Some(vec!["protos".to_string()]));
+        assert_eq!(
+            s1.metadata
+                .as_ref()
+                .unwrap()
+                .get("authorization")
+                .map(String::as_str),
+            Some("Bearer ${ENV_TOKEN}")
+        );
+
+        let s2 = &plan.scenario[1];
+        assert_eq!(s2.descriptor_set.as_deref(), Some("target/echo.bin"));
+        assert_eq!(s2.expected_status, Some(ExpectedStatus::Single(0)));
+    }
+
+    #[test]
+    fn test_63_grpc_config_defaults_and_tls() {
+        let yaml = r#"
+test: grpc_defaults_and_tls
+config:
+  grpc:
+    endpoint: "https://temporal.example.com:7233"
+    proto: protos/temporal.proto
+    proto_includes:
+      - protos
+    metadata:
+      x-client: evento
+      authorization: "Bearer ${ENV_TOKEN}"
+    tls:
+      ca_cert: certs/ca.pem
+      client_cert: certs/client.pem
+      client_key: certs/client.key
+      domain_name: temporal.example.com
+scenario:
+  - name: stream_events
+    protocol: grpc.server_streaming
+    service: orders.OrderService/StreamOrderEvents
+    message:
+      orderId: "ord-1"
+    tls:
+      ca_cert: certs/override-ca.pem
+      domain_name: override.example.com
+"#;
+        let plan = TestPlan::from_yaml_str(yaml).unwrap();
+        let grpc_cfg = plan.config.as_ref().unwrap().grpc.as_ref().unwrap();
+        assert_eq!(
+            grpc_cfg.endpoint.as_deref(),
+            Some("https://temporal.example.com:7233")
+        );
+        assert_eq!(
+            grpc_cfg.proto,
+            Some(ProtoFiles::Single("protos/temporal.proto".to_string()))
+        );
+        assert_eq!(grpc_cfg.proto_includes, Some(vec!["protos".to_string()]));
+        assert_eq!(
+            grpc_cfg
+                .metadata
+                .as_ref()
+                .unwrap()
+                .get("x-client")
+                .map(String::as_str),
+            Some("evento")
+        );
+        let cfg_tls = grpc_cfg.tls.as_ref().unwrap();
+        assert_eq!(cfg_tls.ca_cert.as_deref(), Some("certs/ca.pem"));
+        assert_eq!(cfg_tls.client_cert.as_deref(), Some("certs/client.pem"));
+        assert_eq!(cfg_tls.client_key.as_deref(), Some("certs/client.key"));
+        assert_eq!(cfg_tls.domain_name.as_deref(), Some("temporal.example.com"));
+
+        let s1 = &plan.scenario[0];
+        assert_eq!(s1.protocol.as_deref(), Some("grpc.server_streaming"));
+        let step_tls = s1.tls.as_ref().unwrap();
+        assert_eq!(step_tls.ca_cert.as_deref(), Some("certs/override-ca.pem"));
+        assert_eq!(
+            step_tls.domain_name.as_deref(),
+            Some("override.example.com")
+        );
+
+        let compiled = crate::engine::compiler::Compiler::compile(&plan).unwrap();
+        assert!(compiled.config.grpc.is_some());
+        assert_eq!(
+            compiled.config.grpc.unwrap().endpoint.as_deref(),
+            Some("https://temporal.example.com:7233")
+        );
+    }
 }

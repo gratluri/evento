@@ -85,6 +85,8 @@ impl Compiler {
             .and_then(|c| c.fail_on_http_error)
             .unwrap_or(true);
 
+        let grpc = plan.config.as_ref().and_then(|c| c.grpc.clone());
+
         let config = ExecutionConfig {
             virtual_users,
             duration_ms,
@@ -92,6 +94,7 @@ impl Compiler {
             mock_strategy,
             trace_mode,
             fail_on_http_error,
+            grpc,
         };
 
         // Check for duplicate step names first
@@ -197,6 +200,11 @@ mod tests {
             expect: None,
             within: None,
             service: None,
+            metadata: None,
+            proto: None,
+            proto_includes: None,
+            descriptor_set: None,
+            tls: None,
             connection: None,
             query: None,
             r#async: None,

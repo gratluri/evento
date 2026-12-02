@@ -12,6 +12,8 @@ pub struct ProtocolClients {
     pub kafka: Option<std::sync::Arc<rskafka::client::Client>>,
     // Cassandra session is Clone (internally Arc)
     pub cassandra: Option<std::sync::Arc<scylla::Session>>,
+    // gRPC channels cached per endpoint (tonic Channel is Clone & multiplexed over HTTP/2)
+    pub grpc: HashMap<String, tonic::transport::Channel>,
 }
 
 /// Context holds the variables extracted and manipulated by a Virtual User (VU) during a test run.
@@ -20,6 +22,8 @@ pub struct VuContext {
     pub vu_id: u32,
     pub run_id: String,
     pub variables: HashMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grpc_defaults: Option<crate::dsl::dsl_parser::GrpcDefaults>,
     #[serde(skip)]
     pub clients: ProtocolClients,
 }
@@ -147,6 +151,7 @@ impl VuContext {
             vu_id,
             run_id,
             variables: HashMap::new(),
+            grpc_defaults: None,
             clients: ProtocolClients::default(),
         }
     }
@@ -199,6 +204,100 @@ impl VuContext {
             self.clients.cassandra = Some(std::sync::Arc::new(session));
         }
         Ok(self.clients.cassandra.as_ref().unwrap().clone())
+    }
+
+    /// Lazily connect and reuse a multiplexed HTTP/2 gRPC channel per endpoint and TLS config.
+    pub async fn get_grpc_channel(
+        &mut self,
+        endpoint: &str,
+        tls: Option<&crate::dsl::dsl_parser::GrpcTlsConfig>,
+    ) -> Result<tonic::transport::Channel, anyhow::Error> {
+        let normalized = if endpoint.starts_with("http://") || endpoint.starts_with("https://") {
+            endpoint.to_string()
+        } else if tls.is_some() {
+            format!("https://{}", endpoint)
+        } else {
+            format!("http://{}", endpoint)
+        };
+
+        let interpolated_tls = tls.map(|cfg| {
+            (
+                cfg.ca_cert
+                    .as_deref()
+                    .map(|p| self.interpolate(p))
+                    .filter(|s| !s.trim().is_empty()),
+                cfg.client_cert
+                    .as_deref()
+                    .map(|p| self.interpolate(p))
+                    .filter(|s| !s.trim().is_empty()),
+                cfg.client_key
+                    .as_deref()
+                    .map(|p| self.interpolate(p))
+                    .filter(|s| !s.trim().is_empty()),
+                cfg.domain_name
+                    .as_deref()
+                    .map(|d| self.interpolate(d))
+                    .filter(|s| !s.trim().is_empty()),
+            )
+        });
+
+        let cache_key = match &interpolated_tls {
+            Some((ca, cert, key, domain)) => format!(
+                "{}|ca={}|cert={}|key={}|domain={}",
+                normalized,
+                ca.as_deref().unwrap_or(""),
+                cert.as_deref().unwrap_or(""),
+                key.as_deref().unwrap_or(""),
+                domain.as_deref().unwrap_or(""),
+            ),
+            None => normalized.clone(),
+        };
+
+        if let Some((_ca, cert, key, _domain)) = &interpolated_tls
+            && (cert.is_some() ^ key.is_some())
+        {
+            anyhow::bail!("gRPC mTLS requires both tls.client_cert and tls.client_key");
+        }
+
+        if let Some(ch) = self.clients.grpc.get(&cache_key) {
+            return Ok(ch.clone());
+        }
+
+        let mut ep = tonic::transport::Endpoint::from_shared(normalized.clone())?
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .timeout(std::time::Duration::from_secs(30));
+
+        if let Some((ca, cert, key, domain)) = interpolated_tls {
+            let mut tls_cfg = tonic::transport::ClientTlsConfig::new();
+            if let Some(ca_path) = ca {
+                let ca_pem = std::fs::read(&ca_path).map_err(|e| {
+                    anyhow::anyhow!("Failed to read gRPC tls.ca_cert '{}': {}", ca_path, e)
+                })?;
+                tls_cfg = tls_cfg.ca_certificate(tonic::transport::Certificate::from_pem(ca_pem));
+            } else {
+                tls_cfg = tls_cfg.with_enabled_roots();
+            }
+            if let (Some(cert_path), Some(key_path)) = (cert, key) {
+                let cert_pem = std::fs::read(&cert_path).map_err(|e| {
+                    anyhow::anyhow!("Failed to read gRPC tls.client_cert '{}': {}", cert_path, e)
+                })?;
+                let key_pem = std::fs::read(&key_path).map_err(|e| {
+                    anyhow::anyhow!("Failed to read gRPC tls.client_key '{}': {}", key_path, e)
+                })?;
+                tls_cfg = tls_cfg.identity(tonic::transport::Identity::from_pem(cert_pem, key_pem));
+            }
+            if let Some(dom) = domain {
+                tls_cfg = tls_cfg.domain_name(dom);
+            }
+            ep = ep.tls_config(tls_cfg)?;
+        } else if normalized.starts_with("https://") {
+            let tls_cfg = tonic::transport::ClientTlsConfig::new().with_enabled_roots();
+            ep = ep.tls_config(tls_cfg)?;
+        }
+
+        let channel = ep.connect().await?;
+        self.clients.grpc.insert(cache_key, channel.clone());
+        Ok(channel)
     }
 
     /// Returns a copy of `variables` with sensitive values masked for safe persistence.

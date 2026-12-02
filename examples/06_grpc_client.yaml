@@ -1,0 +1,76 @@
+test: examples.grpc_client
+description: Demonstrates config.grpc defaults, unary gRPC calls, server-streaming responses, and rich error detail assertions
+config:
+  mode: realtime
+  mock_strategy: required
+  virtual_users: 1
+  timeout: 1m
+  step_timeout: 10s
+  grpc:
+    endpoint: http://localhost:50051
+    proto: protos/orders.proto
+    metadata:
+      x-client-name: evento-grpc-demo
+
+scenario:
+  - name: create_order_rpc
+    protocol: grpc
+    service: orders.OrderService/CreateOrder
+    message:
+      customerId: "cust-${$faker.uuid()}"
+      sku: "WIDGET-100"
+      quantity: 2
+    mock:
+      response:
+        status: 0
+        body:
+          orderId: "ORD-9001"
+          state: "ACCEPTED"
+    extract:
+      orderId: json.orderId
+    validate:
+      - response.status == 0
+      - json.state == "ACCEPTED"
+
+  - name: stream_order_events
+    protocol: grpc.server_streaming
+    service: orders.OrderService/StreamOrderEvents
+    message:
+      orderId: "${$context.orderId}"
+    mock:
+      response:
+        status: 0
+        body:
+          count: 2
+          messages:
+            - eventType: "ORDER_CREATED"
+              orderId: "${$context.orderId}"
+            - eventType: "PAYMENT_AUTHORIZED"
+              orderId: "${$context.orderId}"
+    validate:
+      - response.status == 0
+      - json.count == 2
+      - json.messages[0].eventType == "ORDER_CREATED"
+      - json.messages[1].eventType == "PAYMENT_AUTHORIZED"
+
+  - name: missing_order_error
+    protocol: grpc
+    service: orders.OrderService/GetOrder
+    message:
+      orderId: "ORD-MISSING"
+    expected_status: 5
+    mock:
+      response:
+        status: 5
+        body:
+          grpc_code: 5
+          grpc_status: "NotFound"
+          message: "Order not found"
+          details:
+            - "@type": "type.googleapis.com/orders.OrderErrorDetail"
+              errorCode: "ORDER_NOT_FOUND"
+              retryable: false
+    validate:
+      - response.status == 5
+      - json.grpc_status == "NotFound"
+      - json.details[0].errorCode == "ORDER_NOT_FOUND"

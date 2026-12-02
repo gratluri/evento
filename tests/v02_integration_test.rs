@@ -1693,3 +1693,880 @@ scenario:
 
     server_handle.abort();
 }
+
+#[tokio::test]
+async fn test_real_grpc_proto_reflection_metadata_and_error_status() {
+    use prost::Message;
+    use prost_reflect::{DescriptorPool, DynamicMessage, MethodDescriptor, Value as ReflectValue};
+    use std::collections::HashMap;
+    use std::convert::Infallible;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use tokio::net::TcpListener;
+    use tonic::Status;
+    use tonic::codec::{Codec, DecodeBuf, Decoder, EncodeBuf, Encoder};
+
+    let proto_dir = tempdir().unwrap();
+    let proto_path = proto_dir.path().join("echo.proto");
+    std::fs::write(
+        &proto_path,
+        r#"syntax = "proto3";
+package evento.test.v1;
+
+service EchoService {
+  rpc CheckOrder (CheckOrderRequest) returns (CheckOrderReply);
+}
+
+message CheckOrderRequest {
+  string order_id = 1;
+}
+
+message CheckOrderReply {
+  string order_id = 1;
+  string status = 2;
+  string shipping_address = 3;
+}
+"#,
+    )
+    .unwrap();
+
+    let fds = protox::compile([&proto_path], [proto_dir.path()]).unwrap();
+    let fds_bytes = fds.encode_to_vec();
+    let pool = DescriptorPool::decode(fds_bytes.as_slice()).unwrap();
+    let svc_desc = pool
+        .get_service_by_name("evento.test.v1.EchoService")
+        .unwrap();
+    let method_desc = svc_desc
+        .methods()
+        .find(|m| m.name() == "CheckOrder")
+        .unwrap();
+
+    #[derive(Clone)]
+    struct TestCodec(MethodDescriptor);
+    impl Codec for TestCodec {
+        type Encode = DynamicMessage;
+        type Decode = DynamicMessage;
+        type Encoder = TestEnc;
+        type Decoder = TestDec;
+        fn encoder(&mut self) -> Self::Encoder {
+            TestEnc
+        }
+        fn decoder(&mut self) -> Self::Decoder {
+            TestDec(self.0.input())
+        }
+    }
+    #[derive(Default)]
+    struct TestEnc;
+    impl Encoder for TestEnc {
+        type Item = DynamicMessage;
+        type Error = Status;
+        fn encode(&mut self, item: Self::Item, dst: &mut EncodeBuf<'_>) -> Result<(), Self::Error> {
+            item.encode(dst)
+                .map_err(|e| Status::internal(e.to_string()))
+        }
+    }
+    struct TestDec(prost_reflect::MessageDescriptor);
+    impl Decoder for TestDec {
+        type Item = DynamicMessage;
+        type Error = Status;
+        fn decode(&mut self, src: &mut DecodeBuf<'_>) -> Result<Option<Self::Item>, Self::Error> {
+            DynamicMessage::decode(self.0.clone(), src)
+                .map(Some)
+                .map_err(|e| Status::internal(e.to_string()))
+        }
+    }
+
+    type CapturedCalls = Arc<tokio::sync::Mutex<Vec<(String, HashMap<String, String>)>>>;
+    let captured: CapturedCalls = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+
+    #[derive(Clone)]
+    struct CheckOrderHandler {
+        output_desc: prost_reflect::MessageDescriptor,
+        captured: CapturedCalls,
+    }
+
+    impl tonic::server::UnaryService<DynamicMessage> for CheckOrderHandler {
+        type Response = DynamicMessage;
+        type Future =
+            Pin<Box<dyn Future<Output = Result<tonic::Response<Self::Response>, Status>> + Send>>;
+
+        fn call(&mut self, req: tonic::Request<DynamicMessage>) -> Self::Future {
+            let output_desc = self.output_desc.clone();
+            let captured = self.captured.clone();
+            Box::pin(async move {
+                let mut meta_map = HashMap::new();
+                for kv in req.metadata().iter() {
+                    if let tonic::metadata::KeyAndValueRef::Ascii(k, v) = kv
+                        && let Ok(val) = v.to_str()
+                    {
+                        meta_map.insert(k.as_str().to_string(), val.to_string());
+                    }
+                }
+                let msg = req.into_inner();
+                let order_id = msg
+                    .get_field_by_name("order_id")
+                    .and_then(|v| v.as_str().map(str::to_string))
+                    .unwrap_or_default();
+                captured.lock().await.push((order_id.clone(), meta_map));
+
+                if order_id == "999" {
+                    return Err(Status::not_found("Order 999 missing"));
+                }
+
+                let mut reply = DynamicMessage::new(output_desc);
+                reply.set_field_by_name("order_id", ReflectValue::String(order_id));
+                reply.set_field_by_name("status", ReflectValue::String("SHIPPED".to_string()));
+                reply.set_field_by_name(
+                    "shipping_address",
+                    ReflectValue::String("456 Oak Ave, Boston, MA 02101".to_string()),
+                );
+                Ok(tonic::Response::new(reply))
+            })
+        }
+    }
+
+    #[derive(Clone)]
+    struct DynamicEchoService {
+        method_desc: MethodDescriptor,
+        captured: CapturedCalls,
+    }
+
+    impl tonic::server::NamedService for DynamicEchoService {
+        const NAME: &'static str = "evento.test.v1.EchoService";
+    }
+
+    impl tonic::codegen::Service<tonic::codegen::http::Request<tonic::body::BoxBody>>
+        for DynamicEchoService
+    {
+        type Response = tonic::codegen::http::Response<tonic::body::BoxBody>;
+        type Error = Infallible;
+        type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+        fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn call(
+            &mut self,
+            req: tonic::codegen::http::Request<tonic::body::BoxBody>,
+        ) -> Self::Future {
+            let mut grpc = tonic::server::Grpc::new(TestCodec(self.method_desc.clone()));
+            let handler = CheckOrderHandler {
+                output_desc: self.method_desc.output(),
+                captured: self.captured.clone(),
+            };
+            Box::pin(async move { Ok(grpc.unary(handler, req).await) })
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+
+    let reflection_svc = tonic_reflection::server::Builder::configure()
+        .register_encoded_file_descriptor_set(&fds_bytes)
+        .build_v1()
+        .unwrap();
+
+    let echo_svc = DynamicEchoService {
+        method_desc,
+        captured: captured.clone(),
+    };
+
+    let server_handle = tokio::spawn(async move {
+        let _ = tonic::transport::Server::builder()
+            .add_service(reflection_svc)
+            .add_service(echo_svc)
+            .serve_with_incoming(incoming)
+            .await;
+    });
+
+    let (store, _tmp) = make_temp_store();
+    let proto_str = proto_path.to_str().unwrap();
+
+    // Sub-case A: Explicit .proto file + metadata redaction + context interpolation
+    let yaml_proto = format!(
+        r#"
+test: real_grpc.proto_and_metadata
+config:
+  mock_strategy: disabled
+  virtual_users: 1
+scenario:
+  - name: seed_order
+    protocol: script
+    script: |
+      context.orderId = "00123";
+  - name: call_grpc_proto
+    protocol: grpc
+    endpoint: "http://127.0.0.1:{port}"
+    service: evento.test.v1.EchoService/CheckOrder
+    proto: "{proto_str}"
+    metadata:
+      authorization: "Bearer grpc-secret"
+      x-trace-id: "tr-01"
+    message:
+      orderId: "${{$context.orderId}}"
+    extract:
+      shippingAddress: json.shippingAddress
+      grpcStatus: response.status
+    validate:
+      - response.status == 0
+      - json.orderId == "00123"
+      - json.status == "SHIPPED"
+"#
+    );
+    let (_id_a, state_a, results_a) = execute_yaml(&yaml_proto, store.clone()).await;
+    assert_eq!(state_a, RunState::Completed);
+    let grpc_step_a = results_a
+        .iter()
+        .find(|r| r.step_name == "call_grpc_proto")
+        .unwrap();
+    assert_eq!(grpc_step_a.status, StepStatus::Success);
+    assert_eq!(
+        grpc_step_a
+            .context_after
+            .get("shippingAddress")
+            .map(String::as_str),
+        Some("456 Oak Ave, Boston, MA 02101")
+    );
+    assert_eq!(
+        grpc_step_a
+            .request
+            .as_ref()
+            .unwrap()
+            .headers
+            .get("authorization")
+            .map(String::as_str),
+        Some("[REDACTED]")
+    );
+
+    // Sub-case B: gRPC Server Reflection (no proto or descriptor_set)
+    let yaml_reflect = format!(
+        r#"
+test: real_grpc.server_reflection
+config:
+  mock_strategy: disabled
+  virtual_users: 1
+scenario:
+  - name: call_grpc_reflect
+    protocol: grpc
+    endpoint: "http://127.0.0.1:{port}"
+    service: evento.test.v1.EchoService/CheckOrder
+    message:
+      orderId: "ord-77"
+    extract:
+      shippingAddress: json.shippingAddress
+    validate:
+      - response.status == 0
+      - json.shippingAddress == "456 Oak Ave, Boston, MA 02101"
+"#
+    );
+    let (_id_b, state_b, results_b) = execute_yaml(&yaml_reflect, store.clone()).await;
+    assert_eq!(state_b, RunState::Completed);
+    assert_eq!(results_b[0].status, StepStatus::Success);
+
+    // Sub-case C: Non-zero gRPC error (NOT_FOUND = 5) fails by default
+    let yaml_err = format!(
+        r#"
+test: real_grpc.not_found_fails_default
+config:
+  mock_strategy: disabled
+  virtual_users: 1
+scenario:
+  - name: call_missing_order
+    protocol: grpc
+    endpoint: "http://127.0.0.1:{port}"
+    service: evento.test.v1.EchoService/CheckOrder
+    message:
+      orderId: "999"
+"#
+    );
+    let (_id_c, state_c, results_c) = execute_yaml(&yaml_err, store.clone()).await;
+    assert!(matches!(state_c, RunState::Failed(_)));
+    match &results_c[0].status {
+        StepStatus::Failed(msg) => assert!(msg.contains("gRPC Error 5")),
+        other => panic!("Expected gRPC Error 5, got {other:?}"),
+    }
+
+    // Sub-case D: expected_status: 5 accepts gRPC NOT_FOUND
+    let yaml_expected = format!(
+        r#"
+test: real_grpc.expected_not_found
+config:
+  mock_strategy: disabled
+  virtual_users: 1
+scenario:
+  - name: call_missing_order_expected
+    protocol: grpc
+    endpoint: "http://127.0.0.1:{port}"
+    service: evento.test.v1.EchoService/CheckOrder
+    message:
+      orderId: "999"
+    expected_status: 5
+    validate:
+      - response.status == 5
+      - json.grpc_status == "NotFound"
+"#
+    );
+    let (_id_d, state_d, results_d) = execute_yaml(&yaml_expected, store).await;
+    assert_eq!(state_d, RunState::Completed);
+    assert_eq!(results_d[0].status, StepStatus::Success);
+
+    let wire = captured.lock().await;
+    assert_eq!(wire.len(), 4);
+    assert_eq!(wire[0].0, "00123");
+    assert_eq!(
+        wire[0].1.get("authorization").map(String::as_str),
+        Some("Bearer grpc-secret")
+    );
+    assert_eq!(wire[1].0, "ord-77");
+    assert_eq!(wire[2].0, "999");
+    assert_eq!(wire[3].0, "999");
+
+    server_handle.abort();
+}
+
+#[tokio::test]
+#[allow(clippy::result_large_err)]
+async fn test_real_grpc_streaming_config_defaults_cache_details_and_tls_validation() {
+    use prost::Message;
+    use prost_reflect::{DescriptorPool, DynamicMessage, MethodDescriptor, Value as ReflectValue};
+    use std::collections::HashMap;
+    use std::convert::Infallible;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::Arc;
+    use std::task::{Context, Poll};
+    use tokio::net::TcpListener;
+    use tonic::Status;
+    use tonic::codec::{Codec, DecodeBuf, Decoder, EncodeBuf, Encoder};
+
+    #[derive(prost::Message)]
+    struct TestGoogleRpcStatus {
+        #[prost(int32, tag = "1")]
+        code: i32,
+        #[prost(string, tag = "2")]
+        message: String,
+        #[prost(message, repeated, tag = "3")]
+        details: Vec<prost_reflect::prost_types::Any>,
+    }
+
+    let proto_dir = tempfile::tempdir().unwrap();
+    let proto_path = proto_dir.path().join("stream_orders.proto");
+    let desc_path = proto_dir.path().join("stream_orders.bin");
+
+    std::fs::write(
+        &proto_path,
+        r#"
+syntax = "proto3";
+package evento.test.v2;
+
+service StreamService {
+  rpc CheckOrder (OrderRequest) returns (OrderReply);
+  rpc StreamOrderEvents (OrderRequest) returns (stream OrderEvent);
+  rpc UploadEvents (stream OrderEvent) returns (OrderReply);
+}
+
+message OrderRequest {
+  string order_id = 1;
+}
+
+message OrderReply {
+  string order_id = 1;
+  string status = 2;
+}
+
+message OrderEvent {
+  string order_id = 1;
+  string event_type = 2;
+  int32 sequence = 3;
+}
+
+message OrderErrorDetail {
+  string error_code = 1;
+  bool retryable = 2;
+}
+"#,
+    )
+    .unwrap();
+
+    let fds = protox::compile([&proto_path], [proto_dir.path()]).unwrap();
+    let fds_bytes = fds.encode_to_vec();
+    std::fs::write(&desc_path, &fds_bytes).unwrap();
+
+    let pool = DescriptorPool::decode(fds_bytes.as_slice()).unwrap();
+    let svc_desc = pool
+        .get_service_by_name("evento.test.v2.StreamService")
+        .unwrap();
+    let check_method = svc_desc
+        .methods()
+        .find(|m| m.name() == "CheckOrder")
+        .unwrap();
+    let stream_method = svc_desc
+        .methods()
+        .find(|m| m.name() == "StreamOrderEvents")
+        .unwrap();
+    let detail_desc = pool
+        .get_message_by_name("evento.test.v2.OrderErrorDetail")
+        .unwrap();
+
+    #[derive(Clone)]
+    struct DynCodec(MethodDescriptor);
+    impl Codec for DynCodec {
+        type Encode = DynamicMessage;
+        type Decode = DynamicMessage;
+        type Encoder = DynEnc;
+        type Decoder = DynDec;
+        fn encoder(&mut self) -> Self::Encoder {
+            DynEnc
+        }
+        fn decoder(&mut self) -> Self::Decoder {
+            DynDec(self.0.input())
+        }
+    }
+    #[derive(Default)]
+    struct DynEnc;
+    impl Encoder for DynEnc {
+        type Item = DynamicMessage;
+        type Error = Status;
+        fn encode(&mut self, item: Self::Item, dst: &mut EncodeBuf<'_>) -> Result<(), Self::Error> {
+            item.encode(dst)
+                .map_err(|e| Status::internal(e.to_string()))
+        }
+    }
+    struct DynDec(prost_reflect::MessageDescriptor);
+    impl Decoder for DynDec {
+        type Item = DynamicMessage;
+        type Error = Status;
+        fn decode(&mut self, src: &mut DecodeBuf<'_>) -> Result<Option<Self::Item>, Self::Error> {
+            DynamicMessage::decode(self.0.clone(), src)
+                .map(Some)
+                .map_err(|e| Status::internal(e.to_string()))
+        }
+    }
+
+    type WireLog = Arc<tokio::sync::Mutex<Vec<(String, HashMap<String, String>)>>>;
+    let wire_log: WireLog = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+
+    #[derive(Clone)]
+    struct UnaryOrderHandler {
+        output_desc: prost_reflect::MessageDescriptor,
+        detail_desc: prost_reflect::MessageDescriptor,
+        wire_log: WireLog,
+    }
+
+    impl tonic::server::UnaryService<DynamicMessage> for UnaryOrderHandler {
+        type Response = DynamicMessage;
+        type Future =
+            Pin<Box<dyn Future<Output = Result<tonic::Response<Self::Response>, Status>> + Send>>;
+
+        fn call(&mut self, req: tonic::Request<DynamicMessage>) -> Self::Future {
+            let output_desc = self.output_desc.clone();
+            let detail_desc = self.detail_desc.clone();
+            let wire_log = self.wire_log.clone();
+            Box::pin(async move {
+                let mut meta = HashMap::new();
+                for kv in req.metadata().iter() {
+                    if let tonic::metadata::KeyAndValueRef::Ascii(k, v) = kv
+                        && let Ok(val) = v.to_str()
+                    {
+                        meta.insert(k.as_str().to_string(), val.to_string());
+                    }
+                }
+                let msg = req.into_inner();
+                let order_id = msg
+                    .get_field_by_name("order_id")
+                    .and_then(|v| v.as_str().map(str::to_string))
+                    .unwrap_or_default();
+                wire_log.lock().await.push((order_id.clone(), meta));
+
+                if order_id == "detail-err" {
+                    let mut detail_msg = DynamicMessage::new(detail_desc);
+                    detail_msg.set_field_by_name(
+                        "error_code",
+                        ReflectValue::String("INSUFFICIENT_STOCK".to_string()),
+                    );
+                    detail_msg.set_field_by_name("retryable", ReflectValue::Bool(true));
+
+                    let rpc_status = TestGoogleRpcStatus {
+                        code: 9,
+                        message: "Order cannot ship".to_string(),
+                        details: vec![prost_reflect::prost_types::Any {
+                            type_url: "type.googleapis.com/evento.test.v2.OrderErrorDetail"
+                                .to_string(),
+                            value: detail_msg.encode_to_vec(),
+                        }],
+                    };
+                    return Err(Status::with_details(
+                        tonic::Code::FailedPrecondition,
+                        "Order cannot ship",
+                        rpc_status.encode_to_vec().into(),
+                    ));
+                }
+
+                let mut reply = DynamicMessage::new(output_desc);
+                reply.set_field_by_name("order_id", ReflectValue::String(order_id));
+                reply.set_field_by_name("status", ReflectValue::String("READY".to_string()));
+                Ok(tonic::Response::new(reply))
+            })
+        }
+    }
+
+    #[derive(Clone)]
+    struct StreamEventsHandler {
+        output_desc: prost_reflect::MessageDescriptor,
+    }
+
+    type OrderEventStream =
+        Pin<Box<dyn tokio_stream::Stream<Item = Result<DynamicMessage, Status>> + Send>>;
+
+    impl tonic::server::ServerStreamingService<DynamicMessage> for StreamEventsHandler {
+        type Response = DynamicMessage;
+        type ResponseStream = OrderEventStream;
+        type Future = Pin<
+            Box<dyn Future<Output = Result<tonic::Response<Self::ResponseStream>, Status>> + Send>,
+        >;
+
+        fn call(&mut self, req: tonic::Request<DynamicMessage>) -> Self::Future {
+            let output_desc = self.output_desc.clone();
+            Box::pin(async move {
+                let order_id = req
+                    .into_inner()
+                    .get_field_by_name("order_id")
+                    .and_then(|v| v.as_str().map(str::to_string))
+                    .unwrap_or_default();
+
+                let events = ["CREATED", "PAID", "SHIPPED"]
+                    .into_iter()
+                    .enumerate()
+                    .map(move |(idx, ev)| {
+                        let mut msg = DynamicMessage::new(output_desc.clone());
+                        msg.set_field_by_name("order_id", ReflectValue::String(order_id.clone()));
+                        msg.set_field_by_name("event_type", ReflectValue::String(ev.to_string()));
+                        msg.set_field_by_name("sequence", ReflectValue::I32((idx + 1) as i32));
+                        Ok(msg)
+                    })
+                    .collect::<Vec<_>>();
+
+                let stream: OrderEventStream = Box::pin(tokio_stream::iter(events));
+                Ok(tonic::Response::new(stream))
+            })
+        }
+    }
+
+    #[derive(Clone)]
+    struct DynamicStreamService {
+        check_method: MethodDescriptor,
+        stream_method: MethodDescriptor,
+        detail_desc: prost_reflect::MessageDescriptor,
+        wire_log: WireLog,
+    }
+
+    impl tonic::server::NamedService for DynamicStreamService {
+        const NAME: &'static str = "evento.test.v2.StreamService";
+    }
+
+    impl tonic::codegen::Service<tonic::codegen::http::Request<tonic::body::BoxBody>>
+        for DynamicStreamService
+    {
+        type Response = tonic::codegen::http::Response<tonic::body::BoxBody>;
+        type Error = Infallible;
+        type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+        fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn call(
+            &mut self,
+            req: tonic::codegen::http::Request<tonic::body::BoxBody>,
+        ) -> Self::Future {
+            let path = req.uri().path().to_string();
+            if path.ends_with("/StreamOrderEvents") {
+                let mut grpc = tonic::server::Grpc::new(DynCodec(self.stream_method.clone()));
+                let handler = StreamEventsHandler {
+                    output_desc: self.stream_method.output(),
+                };
+                Box::pin(async move { Ok(grpc.server_streaming(handler, req).await) })
+            } else {
+                let mut grpc = tonic::server::Grpc::new(DynCodec(self.check_method.clone()));
+                let handler = UnaryOrderHandler {
+                    output_desc: self.check_method.output(),
+                    detail_desc: self.detail_desc.clone(),
+                    wire_log: self.wire_log.clone(),
+                };
+                Box::pin(async move { Ok(grpc.unary(handler, req).await) })
+            }
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+
+    let svc = DynamicStreamService {
+        check_method,
+        stream_method,
+        detail_desc,
+        wire_log: wire_log.clone(),
+    };
+    let server_handle = tokio::spawn(async move {
+        let _ = tonic::transport::Server::builder()
+            .add_service(svc)
+            .serve_with_incoming(incoming)
+            .await;
+    });
+
+    let (store, _tmp) = make_temp_store();
+    let proto_str = proto_path.to_str().unwrap();
+    let desc_str = desc_path.to_str().unwrap();
+
+    // Sub-case A: config.grpc defaults (endpoint + descriptor_set + metadata merge) & DescriptorPool cache reuse across a loop
+    let yaml_defaults_loop = format!(
+        r#"
+test: real_grpc.config_defaults_and_cache
+config:
+  mock_strategy: disabled
+  virtual_users: 1
+  grpc:
+    endpoint: "http://127.0.0.1:{port}"
+    descriptor_set: "{desc_str}"
+    metadata:
+      x-global-client: "evento-suite"
+      authorization: "Bearer default-secret"
+scenario:
+  - name: seed_orders
+    protocol: script
+    script: |
+      context.order_ids = ["A1", "B2", "C3"];
+
+  - name: check_order_loop
+    loop:
+      over: current_order
+      from: "${{$context.order_ids}}"
+    do:
+      - name: call_check
+        protocol: grpc
+        service: evento.test.v2.StreamService/CheckOrder
+        metadata:
+          authorization: "Bearer step-secret"
+        message:
+          orderId: "${{$current_order}}"
+        validate:
+          - response.status == 0
+          - json.status == "READY"
+"#
+    );
+
+    let (_id_a1, state_a1, results_a1) = execute_yaml(&yaml_defaults_loop, store.clone()).await;
+    assert_eq!(state_a1, RunState::Completed);
+    assert!(results_a1.iter().all(|r| r.status == StepStatus::Success));
+    let cache_after_first = evento::engine::grpc::descriptor_cache_len();
+    assert!(cache_after_first >= 1);
+
+    // Delete descriptor file on disk; second run (and Sub-case C) must succeed solely from DESCRIPTOR_CACHE.
+    std::fs::remove_file(&desc_path).unwrap();
+
+    let (_id_a2, state_a2, _) = execute_yaml(&yaml_defaults_loop, store.clone()).await;
+    assert_eq!(state_a2, RunState::Completed);
+
+    {
+        let log = wire_log.lock().await;
+        assert_eq!(log.len(), 6);
+        assert_eq!(log[0].0, "A1");
+        assert_eq!(
+            log[0].1.get("x-global-client").map(String::as_str),
+            Some("evento-suite")
+        );
+        assert_eq!(
+            log[0].1.get("authorization").map(String::as_str),
+            Some("Bearer step-secret")
+        );
+    }
+
+    // Check redaction in request trace of step-level metadata override
+    let call_check_trace = results_a1
+        .iter()
+        .find(|r| r.step_name == "call_check")
+        .unwrap();
+    assert_eq!(
+        call_check_trace
+            .request
+            .as_ref()
+            .unwrap()
+            .headers
+            .get("authorization")
+            .map(String::as_str),
+        Some("[REDACTED]")
+    );
+
+    // Sub-case B: Server-streaming (`grpc.server_streaming`), `grpc.server_streaming` on unary mismatch, & unsupported client-streaming
+    let yaml_stream = format!(
+        r#"
+test: real_grpc.server_streaming
+config:
+  mock_strategy: disabled
+  virtual_users: 1
+  grpc:
+    endpoint: "http://127.0.0.1:{port}"
+    proto: "{proto_str}"
+scenario:
+  - name: stream_events
+    protocol: grpc.server_streaming
+    service: evento.test.v2.StreamService/StreamOrderEvents
+    message:
+      orderId: "ORD-STREAM-77"
+    extract:
+      eventCount: json.count
+      thirdEvent: json.messages[2].eventType
+    validate:
+      - response.status == 0
+      - json.count == 3
+      - json.messages[0].eventType == "CREATED"
+      - json.messages[1].sequence == 2
+      - json.messages[2].eventType == "SHIPPED"
+"#
+    );
+    let (_id_b, state_b, results_b) = execute_yaml(&yaml_stream, store.clone()).await;
+    assert_eq!(state_b, RunState::Completed);
+    assert_eq!(results_b[0].status, StepStatus::Success);
+    assert_eq!(
+        results_b[0]
+            .context_after
+            .get("eventCount")
+            .map(String::as_str),
+        Some("3")
+    );
+    assert_eq!(
+        results_b[0]
+            .context_after
+            .get("thirdEvent")
+            .map(String::as_str),
+        Some("SHIPPED")
+    );
+
+    // Sub-case B2: Client-streaming RPC must fail loudly
+    let yaml_client_stream = format!(
+        r#"
+test: real_grpc.client_stream_unsupported
+config:
+  mock_strategy: disabled
+  virtual_users: 1
+  grpc:
+    endpoint: "http://127.0.0.1:{port}"
+    proto: "{proto_str}"
+scenario:
+  - name: upload_events
+    protocol: grpc
+    service: evento.test.v2.StreamService/UploadEvents
+    message:
+      orderId: "ORD-1"
+"#
+    );
+    let (_id_cs, state_cs, results_cs) = execute_yaml(&yaml_client_stream, store.clone()).await;
+    assert!(matches!(state_cs, RunState::Failed(_)));
+    match &results_cs[0].status {
+        StepStatus::Failed(msg) => assert!(
+            msg.contains("Client-streaming and bidirectional gRPC RPCs are not yet supported"),
+            "Unexpected error: {msg}"
+        ),
+        other => panic!("Expected explicit client-streaming error, got {other:?}"),
+    }
+
+    // Sub-case C: Rich error details (`grpc-status-details-bin`) decoded into `json.details`
+    let yaml_details = format!(
+        r#"
+test: real_grpc.status_details_bin
+config:
+  mock_strategy: disabled
+  virtual_users: 1
+  grpc:
+    endpoint: "http://127.0.0.1:{port}"
+    descriptor_set: "{desc_str}"
+scenario:
+  - name: check_detail_err
+    protocol: grpc
+    service: evento.test.v2.StreamService/CheckOrder
+    message:
+      orderId: "detail-err"
+    expected_status: 9
+    extract:
+      errCode: json.details[0].errorCode
+    validate:
+      - response.status == 9
+      - json.grpc_status == "FailedPrecondition"
+      - json.details[0].errorCode == "INSUFFICIENT_STOCK"
+      - json.details[0].retryable == true
+      - json.details[0]["@type"] == "type.googleapis.com/evento.test.v2.OrderErrorDetail"
+"#
+    );
+    let (_id_c, state_c, results_c) = execute_yaml(&yaml_details, store.clone()).await;
+    assert_eq!(state_c, RunState::Completed);
+    assert_eq!(results_c[0].status, StepStatus::Success);
+    assert_eq!(
+        results_c[0]
+            .context_after
+            .get("errCode")
+            .map(String::as_str),
+        Some("INSUFFICIENT_STOCK")
+    );
+
+    // Sub-case D: Invalid TLS / partial mTLS configuration must fail loudly
+    let yaml_bad_ca = format!(
+        r#"
+test: real_grpc.bad_ca
+config:
+  mock_strategy: disabled
+  virtual_users: 1
+scenario:
+  - name: missing_ca
+    protocol: grpc
+    endpoint: "https://127.0.0.1:{port}"
+    service: evento.test.v2.StreamService/CheckOrder
+    descriptor_set: "{desc_str}"
+    tls:
+      ca_cert: "/nonexistent/path/ca.pem"
+    message:
+      orderId: "1"
+"#
+    );
+    let (_id_d1, state_d1, results_d1) = execute_yaml(&yaml_bad_ca, store.clone()).await;
+    assert!(matches!(state_d1, RunState::Failed(_)));
+    match &results_d1[0].status {
+        StepStatus::Failed(msg) => {
+            assert!(msg.contains("Failed to read gRPC tls.ca_cert"), "{msg}")
+        }
+        other => panic!("Expected tls.ca_cert read failure, got {other:?}"),
+    }
+
+    let yaml_partial_mtls = format!(
+        r#"
+test: real_grpc.partial_mtls
+config:
+  mock_strategy: disabled
+  virtual_users: 1
+scenario:
+  - name: half_mtls
+    protocol: grpc
+    endpoint: "https://127.0.0.1:{port}"
+    service: evento.test.v2.StreamService/CheckOrder
+    descriptor_set: "{desc_str}"
+    tls:
+      client_cert: "{proto_str}"
+    message:
+      orderId: "1"
+"#
+    );
+    let (_id_d2, state_d2, results_d2) = execute_yaml(&yaml_partial_mtls, store).await;
+    assert!(matches!(state_d2, RunState::Failed(_)));
+    match &results_d2[0].status {
+        StepStatus::Failed(msg) => assert!(
+            msg.contains("gRPC mTLS requires both tls.client_cert and tls.client_key"),
+            "{msg}"
+        ),
+        other => panic!("Expected partial mTLS failure, got {other:?}"),
+    }
+
+    server_handle.abort();
+}

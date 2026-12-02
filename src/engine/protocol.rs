@@ -1,5 +1,6 @@
 use crate::dsl::dsl_parser::Step;
 use crate::engine::context::VuContext;
+pub use crate::engine::grpc::GrpcExecutor;
 use anyhow::Result;
 use async_trait::async_trait;
 use reqwest::Method;

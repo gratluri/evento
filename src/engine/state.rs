@@ -37,6 +37,8 @@ pub struct ExecutionConfig {
     pub trace_mode: String,
     #[serde(default = "default_fail_on_http_error")]
     pub fail_on_http_error: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grpc: Option<crate::dsl::dsl_parser::GrpcDefaults>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]

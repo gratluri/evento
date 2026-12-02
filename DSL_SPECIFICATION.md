@@ -127,6 +127,38 @@ Global safety rails MUST be defined to prevent runaway processes.
 *   `timeout` (duration string, default: "1m"): The maximum allowed time for the entire scenario to complete. If a scenario exceeds this duration, the Manager MUST terminate it and mark the execution as a failure (Timeout).
 *   `step_timeout` (duration string, default: "10s"): The default timeout for individual steps if not explicitly defined within the step itself.
 
+### 3.5 HTTP Error Handling & Tracing Controls
+
+*   `fail_on_http_error` (boolean, default: `true`): When `true`, HTTP status codes `>= 400` fail the step unless the step defines `expected_status`, `fail_on_http_error: false`, or a `response.status` rule in `validate`.
+*   `trace_mode` (enum): Controls per-step `request`/`response` payload capture in results.
+    *   `full` (default when `virtual_users <= 5`): Captures redacted request/response headers and full bodies on all steps.
+    *   `failures_only` (default when `virtual_users > 5`): Captures request/response payloads only on failed steps.
+    *   `off`: Omits request/response payloads from step results.
+
+### 3.6 gRPC Defaults (`config.grpc`)
+
+Shared defaults MAY be declared once under `config.grpc` and inherited by every `grpc` / `grpc.server_streaming` step unless overridden on the step itself:
+
+```yaml
+config:
+  grpc:
+    endpoint: "https://api.example.com:443"
+    proto: protos/service.proto
+    proto_includes:
+      - protos
+    descriptor_set: target/service.bin # Optional alternative to proto / reflection
+    metadata:
+      authorization: "Bearer ${$context.token}"
+    tls:
+      ca_cert: certs/ca.pem
+      client_cert: certs/client.pem
+      client_key: certs/client.key
+      domain_name: api.example.com
+```
+
+*   **Precedence:** Step-level `endpoint`, `proto`, `proto_includes`, `descriptor_set`, and `tls` override `config.grpc.*`.
+*   **Metadata Merge:** `config.grpc.metadata` and step-level `metadata` (or `headers`) are merged per key; step-level values overwrite `config.grpc.metadata` on key collision.
+
 ## 4. Data Sources and Generation
 
 Robust enterprise testing requires realistic data distributions, spanning synthetic mock data and genuine subsets of production data. 
@@ -267,7 +299,34 @@ retry:
   max_attempts: 3
   backoff: exponential # Can be 'linear', 'exponential', or 'constant'
   delay: 2s # Initial delay
+  retry_on: [429, 502, 503, 504] # Optional HTTP status codes eligible for retry
 ```
+
+*   `retry_on` (list of integers, OPTIONAL): Restricts HTTP retries to the specified status codes (transport/timeout errors always retry). When omitted, any failed attempt is retried up to `max_attempts`.
+
+### 5.7 Delays and Conditional Polling (`delay`, `poll`) `[PLANNED / NOT YET IMPLEMENTED]`
+
+For asynchronous workflows (such as waiting for a Temporal workflow state transition before sending a signal), eDSL plans non-blocking async timers via `delay` and conditional `poll` blocks. Both constructs yield the Tokio task via `tokio::time::sleep` without holding OS threads.
+
+> **CAUTION:** Never poll without a `within` timeout and `max_attempts` cap, or stuck workflows will exhaust Sled storage, target connections, and `RunLimiter` VU permits.
+
+```yaml
+- name: wait_for_payment_completed
+  poll:
+    interval: 500ms # Minimum recommended floor: 100ms (with optional jitter/backoff)
+    within: 30s # Bounded by config.timeout
+    max_attempts: 60 # Hard cap on poll iterations
+    until:
+      - json.status == "PAYMENT_COMPLETED"
+  protocol: http
+  endpoint: "http://localhost:8081/api/orders/${$context.workflowId}/status"
+  method: GET
+```
+
+Implementation guardrails for `poll`:
+*   Enforce a minimum `interval` floor (e.g., `50ms`–`100ms`) and bound `within` by `config.timeout`.
+*   Persist only the final `poll` `StepResult` (with total attempt count) to Sled instead of every intermediate poll attempt.
+*   Support optional exponential backoff and jitter on `interval` for high-VU load runs.
 
 ## 6. State and Context Management
 
@@ -278,37 +337,45 @@ Testing complex systems often requires maintaining state across multiple steps (
 The `context` is a dynamic dictionary available throughout the lifecycle of a scenario execution. Each Virtual User maintains its own isolated context.
 
 Variables can be injected into the context via:
-*   Initial data source mapping.
+*   Initial data source mapping (`[PLANNED / NOT YET IMPLEMENTED]` for CSV/JSON/database auto-seeding).
 *   Data extraction (`extract`) blocks in steps.
-*   Explicit variable declarations using `let` or `set`.
+*   Embedded Rhai script steps (`protocol: script`) setting `context.<key> = ...`.
+*   Explicit variable declarations using `let` or `set` (`[PLANNED / NOT YET IMPLEMENTED]`).
 
 ### 6.2 Data Extraction and Variable Assignment
 
-Steps MAY include an `extract` block to parse and store values from a protocol response.
+Steps MAY include an `extract` block to parse and store values from a protocol response. Extraction runs even on `4xx`/`5xx` HTTP responses so error payloads can be inspected and asserted.
 
 ```yaml
 - name: login
   protocol: https
   endpoint: /api/login
   extract:
-    authToken: response.body.token
+    httpStatus: response.status
+    rawBody: response.body
+    authToken: json.token
     userId: response.body.user.id
+    reqId: header['X-Request-Id']
 ```
 
-The syntax for the right-hand side of an assignment SHOULD support dot notation for object traversal (e.g., `response.body.token`) and bracket notation for array indexing (e.g., `response.items[0].id`).
+Supported extraction paths:
+*   `response.status` / `response.status_code`: Numeric HTTP status code as a string (e.g., `"200"`, `"404"`).
+*   `response.body` / `json` / `body`: Full response body text (JSON, XML, HTML, or plaintext).
+*   `json.<path>` / `response.body.<path>` / `result.<path>` / `message.<path>`: Dot-notation and bracket indexing (e.g., `json.items[0].id`).
+*   `header.<name>` / `header['<name>']`: Case-insensitive response header lookup.
 
 ### 6.3 Type System and Expression Interpolation
 
-eDSL is dynamically typed. The context supports primitive types (strings, integers, booleans, floats) and complex types (objects, arrays).
+In the current runtime, `VuContext` stores context entries as strings; Rhai arrays and maps assigned to `context.*` are serialized as JSON strings so `loop` (`over`/`from`) and nested `${$item.field}` interpolation work seamlessly. Inside Rhai scripts, extracted statuses and numbers are strings (for example, `context.httpStatus != "404"`).
 
-To inject variables into test configuration, eDSL uses interpolation with `${$variable}`.
+To inject variables into URLs, `params`, headers, and bodies, eDSL supports `${$context.var}`, `${$var}`, `${var}`, and nested JSON paths like `${$selected_product.id}`.
 
 ```yaml
 headers:
   Authorization: "Bearer ${$context.authToken}"
 ```
 
-Inside `${$...}`, basic expressions and method calls are supported (e.g., `${$context.amount * 1.2}`, `${$context.items.length}`).
+`[PLANNED / NOT YET IMPLEMENTED]`: Inline arithmetic or method expressions inside `${$...}` (such as `${$context.amount * 1.2}` or `${$context.items.length}`); use `protocol: script` (Rhai) for calculations today.
 
 ---
 
@@ -320,15 +387,18 @@ One of the defining features of eDSL is its multi-protocol abstraction. The `pro
 
 The foundational protocol for REST and web interactions.
 
-*   `endpoint`: The URL path.
+*   `endpoint`: The URL path or full URL.
 *   `method`: GET, POST, PUT, DELETE, PATCH (Default: GET).
 *   `headers`: Dictionary of HTTP headers.
-*   `body`: The payload (JSON, XML, form-data).
-*   `auth`: Built-in support for OAuth2, Basic Auth, mTLS.
+*   `params` (alias `query_params`): Dictionary of URL query parameters appended and URL-encoded onto `endpoint`.
+*   `body`: The payload (JSON, XML, plaintext).
+*   `expected_status`: Expected HTTP status code (e.g., `404`) or list of allowed codes (e.g., `[400, 404]`). Overrides the default `>= 400` error check and fails if the received status does not match.
+*   `fail_on_http_error` (boolean): Step-level override of `config.fail_on_http_error` (`true` by default). Set `false` to allow `4xx`/`5xx` responses to pass to `extract` and downstream script steps.
+*   `auth` (`OAuth2`, `mTLS`): `[PLANNED / NOT YET IMPLEMENTED]` — pass `Authorization` headers explicitly in `headers` today (values are automatically redacted as `"[REDACTED]"` in traces).
 
 ### 7.2 Kafka (Publishing and Observing)
 
-For event-driven architectures, eDSL supports both producing and consuming messages.
+For event-driven architectures, eDSL supports producing messages (`protocol: kafka`).
 
 **Publishing (Producer):**
 ```yaml
@@ -341,7 +411,7 @@ message:
     { "orderId": "${$context.orderId}" }
 ```
 
-**Observing (Consumer/CDC):**
+**Observing (Consumer/CDC) `[PLANNED / NOT YET IMPLEMENTED for live Kafka; supported with step mocks]`:**
 When `mode: observe` is set, the step acts as a consumer that scans the topic for a message matching a specified expectation within a timeout window.
 
 ```yaml
@@ -354,13 +424,56 @@ expect:
 within: 5s
 ```
 
-### 7.3 gRPC
+### 7.3 gRPC (Dynamic Unary & Server-Streaming Protobuf Client)
 
-Provides support for Protocol Buffers and RPC streaming.
+Generic gRPC unary and server-streaming calls over HTTP/2 (`http://` plaintext or `https://` TLS/mTLS) with automatic JSON-to-Protobuf encoding, Protobuf-to-JSON response decoding, and process-wide `DescriptorPool` caching across steps, loops, and Virtual Users.
 
-*   `service`: The fully qualified gRPC service method (e.g., `inventory.InventoryService/CheckStock`).
-*   `message`: The protobuf payload defined as a dictionary or JSON string mapping.
-*   `metadata`: Optional gRPC metadata (headers).
+*   `protocol`: Use `grpc` (auto-detects unary vs server-streaming from the protobuf `MethodDescriptor`) or `grpc.server_streaming` (requires a server-streaming RPC and fails loudly if pointed at a unary RPC).
+*   `endpoint`: Target gRPC server URL (e.g., `http://localhost:7233` or `https://api.example.com:443`). Inherits `config.grpc.endpoint` when omitted.
+*   `service`: Fully qualified gRPC service and method (`package.Service/Method`, e.g., `temporal.api.workflowservice.v1.WorkflowService/GetWorkflowExecutionHistory`).
+*   `message`: Protobuf request payload as a YAML/JSON object (supports `${$context.*}` interpolation).
+*   `metadata` (optional): gRPC metadata headers merged with `config.grpc.metadata` (sensitive keys like `authorization` or `token` are redacted in traces).
+*   `proto` (optional): Single `.proto` file path or list of `.proto` file paths compiled once at runtime in pure Rust (no external `protoc` required) and cached by path/include key. Inherits `config.grpc.proto` when omitted.
+*   `proto_includes` (optional): List of import root directories for `.proto` dependencies. Inherits `config.grpc.proto_includes` when omitted.
+*   `descriptor_set` (optional): Path to a pre-compiled `FileDescriptorSet` `.bin`/`.pb` file (cached across calls). Inherits `config.grpc.descriptor_set` when omitted.
+*   `tls` (optional): TLS/mTLS configuration object (`ca_cert`, `client_cert`, `client_key`, `domain_name`). Setting only one of `client_cert` / `client_key` or an unreadable PEM path fails loudly before connecting. Inherits `config.grpc.tls` when omitted.
+*   **Server Reflection:** When neither `proto` nor `descriptor_set` is set (on step or `config.grpc`), `evento` queries gRPC Server Reflection (`grpc.reflection.v1` with `v1alpha` fallback) once per `(endpoint, service)` and caches the resulting `DescriptorPool`.
+*   **Server-Streaming Payload:** Server-streaming calls collect every message from the stream until EOF (and capture trailing metadata headers) into JSON `{ "messages": [ ... ], "count": N }`, so rules can inspect `json.count` or `json.messages[0].*`.
+*   **gRPC Status Codes & Rich Error Details:** `response.status` equals the numeric gRPC status code (`0` = `OK`, `3` = `INVALID_ARGUMENT`, `5` = `NOT_FOUND`, etc.). Non-zero status codes fail the step unless `expected_status`, `fail_on_http_error: false`, or a `response.status` rule in `validate` accepts them. When the server sends `grpc-status-details-bin` (`google.rpc.Status`), `evento` decodes each `Any` detail using `DescriptorPool` into `json.details` (`@type` + decoded fields, or `@type` + `raw_hex` when a message type is unknown).
+
+```yaml
+config:
+  grpc:
+    endpoint: http://localhost:7233
+    proto: protos/temporal_workflow_service.proto
+    metadata:
+      client-name: evento-runner
+
+scenario:
+  - name: get_temporal_history
+    protocol: grpc
+    service: temporal.api.workflowservice.v1.WorkflowService/GetWorkflowExecutionHistory
+    message:
+      namespace: "default"
+      execution:
+        workflowId: "${$context.workflowId}"
+    extract:
+      events: json.history.events
+    validate:
+      - response.status == 0
+
+  - name: subscribe_order_events
+    protocol: grpc.server_streaming
+    endpoint: http://localhost:50051
+    service: orders.OrderService/StreamOrderEvents
+    message:
+      orderId: "${$context.orderId}"
+    validate:
+      - response.status == 0
+      - json.count >= 1
+```
+
+`[PLANNED / NOT YET IMPLEMENTED]`: Client-streaming and bidirectional gRPC streaming RPCs (attempting them fails explicitly with `"Client-streaming and bidirectional gRPC RPCs are not yet supported"`).
 
 ### 7.4 Databases (SQL/NoSQL)
 
@@ -619,28 +732,30 @@ Assertions verify that the system under test behaves correctly. eDSL allows asse
 
 ### 8.1 Protocol-Level Validation
 
-Every step MAY contain a `validate` list containing boolean expressions.
+Every step MAY contain a `validate` list containing boolean expressions. Supported operators: `==`, `!=`, `>=`, `<=`, `>`, `<`, `contains`, `in [...]`, and `exists`.
 
 ```yaml
 validate:
   - response.status == 200
+  - response.status in [400, 404]
   - response.time < 500ms
   - header['X-Idempotency-Key'] exists
+  - json.errorCode in ["ERR_NOT_FOUND", "ERR_GONE"]
 ```
 
-If any expression in the `validate` list evaluates to `false`, the step is marked as failed.
+When a step includes a `response.status` (or `response.status_code`) rule in `validate`, HTTP `4xx`/`5xx` responses are evaluated against `validate` instead of failing automatically with `Protocol Error`. If any expression in the `validate` list evaluates to `false`, the step is marked as failed.
 
 ### 8.2 Business Rule Validation
 
-Beyond technical validations, eDSL encourages testing business logic by parsing response bodies.
+Beyond technical validations, eDSL validates JSON response fields directly via `json.<path>` or `response.body.<path>` (and Rhai script steps for complex assertions).
 
 ```yaml
 validate:
-  - json.parse(response.body).status == "approved"
-  - json.parse(response.body).amount == context.expectedAmount
+  - json.status == "approved"
+  - json.amount == "${$context.expectedAmount}"
 ```
 
-Global business rules MAY be placed in the top-level `validation` block. These are evaluated after the entire scenario completes.
+`[PLANNED / NOT YET IMPLEMENTED]`: Inline `json.parse(response.body)` calls inside `validate` and top-level `validation.business_rules` evaluation at scenario completion.
 
 ```yaml
 validation:
@@ -672,23 +787,32 @@ If the expectation is not met before the `within` timer expires, the assertion f
 
 Declarative DSLs inevitably hit boundaries where complex transformations or proprietary logic are required. eDSL escapes these boundaries via a tiered scripting and extensibility model.
 
-### 9.1 Inline Scripts (Rust, Python, WebAssembly)
+### 9.1 Inline Scripts (Embedded Rhai; Python/Wasm Planned)
 
-For complex decision-making or data manipulation, eDSL allows inline script execution or calls to external script files. 
+For complex decision-making, data seeding, or custom assertions, eDSL executes sandboxed **Rhai** scripts via `protocol: script` (or a `script:` field without `protocol`).
 
 ```yaml
-- name: complex_decision
+- name: seed_accounts
+  protocol: script
   script: |
-    if context.user.tier == "premium":
-        return "kafka", "premium-topic"
-    else:
-        return "https", "/standard-endpoint"
-  runtime: python
+    context.accounts = ["100000000001", "100000000002"];
+
+- name: validate_error_code
+  protocol: script
+  script: |
+    if context.httpStatus != "404" {
+      throw "Expected 404, got " + context.httpStatus;
+    }
+    if context.errorCode != "ACCT_NOT_FOUND" {
+      throw "Unexpected errorCode: " + context.errorCode;
+    }
 ```
 
-The runtime environment (e.g., Python via embedded interpreters, or Rust via compiled plugins) MUST execute the script within a sandboxed context, passing the current `context` object as a local variable.
+The Rhai runtime executes within strict sandbox limits (`max_operations: 100_000`, `max_call_levels: 32`, `max_string_size: 1_048_576`, `max_array_size: 10_000`, `max_map_size: 10_000`) and passes `context` as a map of string values.
 
-### 9.2 Custom Functions and Transformers
+`[PLANNED / NOT YET IMPLEMENTED]`: External `runtime: python` and `wasm` script runtimes.
+
+### 9.2 Custom Functions and Transformers `[PLANNED / NOT YET IMPLEMENTED]`
 
 Reusable logic can be defined globally and mapped to eDSL identifiers.
 

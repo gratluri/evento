@@ -6,3 +6,4 @@ pub mod mcp;
 pub mod metrics;
 pub mod protocols;
 pub mod simulator;
+pub mod telemetry;

@@ -1,6 +1,7 @@
 use crate::dsl::dsl_parser::{DoBlock, MockLatency, MockResponse, Step};
 use crate::engine::config::parse_duration;
 use crate::engine::context::{VuContext, compute_context_diff, redact_map};
+use crate::engine::ldap::LdapExecutor;
 use crate::engine::protocol::{
     CassandraExecutor, GrpcExecutor, HttpExecutor, KafkaExecutor, PostgresExecutor,
     ProtocolExecutor, ProtocolResponse, ScriptExecutor, build_url_with_params,
@@ -36,9 +37,15 @@ impl VuWorker {
         }
     }
 
+    #[tracing::instrument(
+        name = "evento.vu",
+        skip(self),
+        fields(run_id = %self.plan.run_id, vu_id = self.vu_id)
+    )]
     pub async fn run(&mut self) -> Result<Option<String>> {
         let mut context = VuContext::new(self.plan.run_id.clone(), self.vu_id);
         context.grpc_defaults = self.plan.config.grpc.clone();
+        context.ldap_defaults = self.plan.config.ldap.clone();
 
         let mut current_idx = 0;
         let num_tasks = self.plan.tasks.len();
@@ -353,6 +360,17 @@ impl VuWorker {
         Ok(final_status)
     }
 
+    #[tracing::instrument(
+        level = "debug",
+        name = "evento.step",
+        skip_all,
+        fields(
+            run_id = %self.plan.run_id,
+            vu_id = self.vu_id,
+            step_name = %step_def.name,
+            protocol = tracing::field::Empty
+        )
+    )]
     async fn execute_single_attempt(
         &mut self,
         step_def: &Step,
@@ -433,6 +451,7 @@ impl VuWorker {
                     match resolved_protocol {
                         "http" | "https" => HttpExecutor.execute(step_def, ctx).await,
                         "grpc" => GrpcExecutor.execute(step_def, ctx).await,
+                        "ldap" => LdapExecutor.execute(step_def, ctx).await,
                         "postgres" => PostgresExecutor.execute(step_def, ctx).await,
                         "cassandra" => CassandraExecutor.execute(step_def, ctx).await,
                         "kafka" | "eventhub" => KafkaExecutor.execute(step_def, ctx).await,
@@ -449,9 +468,18 @@ impl VuWorker {
         };
 
         let request_trace = build_request_trace(step_def, resolved_protocol_label, use_mock, ctx);
+        tracing::Span::current().record("protocol", resolved_protocol_label);
 
         match exec_outcome {
             Ok(response) => {
+                tracing::debug!(
+                    step_name = %step_def.name,
+                    protocol = resolved_protocol_label,
+                    status_code = response.status_code,
+                    latency_ms = response.latency_ms,
+                    mocked = use_mock,
+                    "step attempt finished"
+                );
                 let response_trace = StepResponseTrace {
                     status_code: response.status_code,
                     headers: redact_map(&response.headers),
@@ -504,7 +532,11 @@ impl VuWorker {
                     if fail_on_http_error && !has_status_validation {
                         if resolved_protocol_label == "grpc" && response.status_code != 0 {
                             Some(format!("gRPC Error {}", response.status_code))
-                        } else if resolved_protocol_label != "grpc" && response.status_code >= 400 {
+                        } else if resolved_protocol_label == "ldap" && response.status_code != 0 {
+                            Some(format!("LDAP Error {}", response.status_code))
+                        } else if !matches!(resolved_protocol_label, "grpc" | "ldap")
+                            && response.status_code >= 400
+                        {
                             Some(format!("Protocol Error {}", response.status_code))
                         } else {
                             None
@@ -531,14 +563,22 @@ impl VuWorker {
                     is_transport_error: false,
                 }
             }
-            Err(e) => AttemptOutcome {
-                status: StepStatus::Failed(e.to_string()),
-                request: Some(request_trace),
-                response: None,
-                validations: Vec::new(),
-                http_status: None,
-                is_transport_error: true,
-            },
+            Err(e) => {
+                tracing::warn!(
+                    step_name = %step_def.name,
+                    protocol = resolved_protocol_label,
+                    error = %format!("{e:#}"),
+                    "step attempt transport error"
+                );
+                AttemptOutcome {
+                    status: StepStatus::Failed(e.to_string()),
+                    request: Some(request_trace),
+                    response: None,
+                    validations: Vec::new(),
+                    http_status: None,
+                    is_transport_error: true,
+                }
+            }
         }
     }
 
@@ -801,6 +841,7 @@ impl VuWorker {
                     proto_includes: inline.proto_includes.clone(),
                     descriptor_set: inline.descriptor_set.clone(),
                     tls: inline.tls.clone(),
+                    ldap: inline.ldap.clone(),
                     connection: None,
                     query: None,
                     r#async: None,
@@ -887,6 +928,37 @@ fn build_request_trace(
             (None, Some(s)) => Some(s),
             (None, None) => None,
         }
+    } else if protocol == "ldap" {
+        let ep = step_def
+            .endpoint
+            .as_deref()
+            .or(step_def.connection.as_deref())
+            .or_else(|| {
+                ctx.ldap_defaults
+                    .as_ref()
+                    .and_then(|l| l.endpoint.as_deref())
+            })
+            .map(|s| ctx.interpolate(s))
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                let env_ep = crate::engine::ldap::LdapSettings::from_env().endpoint;
+                if env_ep.trim().is_empty() {
+                    None
+                } else {
+                    Some(env_ep)
+                }
+            });
+        let op = step_def
+            .ldap
+            .as_ref()
+            .and_then(|l| l.operation.as_deref())
+            .or(step_def.method.as_deref())
+            .map(|s| ctx.interpolate(s))
+            .unwrap_or_else(|| "search".to_string());
+        match ep {
+            Some(e) => Some(format!("{} ({})", e, op)),
+            None => Some(op),
+        }
     } else {
         step_def
             .endpoint
@@ -912,7 +984,83 @@ fn build_request_trace(
     let headers = redact_map(&interpolated_headers);
 
     let empty = HashMap::new();
-    let body = if let Some(body_yaml) = &step_def.body {
+    let body = if protocol == "ldap" {
+        let ldap_cfg = step_def.ldap.as_ref();
+        let mut obj = serde_json::Map::new();
+        let op = ldap_cfg
+            .and_then(|l| l.operation.as_deref())
+            .or(step_def.method.as_deref())
+            .map(|s| ctx.interpolate(s))
+            .unwrap_or_else(|| "search".to_string());
+        obj.insert("operation".to_string(), serde_json::Value::String(op));
+        if let Some(base) = ldap_cfg.and_then(|l| l.base_dn.as_deref()).or_else(|| {
+            ctx.ldap_defaults
+                .as_ref()
+                .and_then(|d| d.base_dn.as_deref())
+        }) {
+            obj.insert(
+                "base_dn".to_string(),
+                serde_json::Value::String(ctx.interpolate(base)),
+            );
+        }
+        if let Some(scope) = ldap_cfg.and_then(|l| l.scope.as_deref()) {
+            obj.insert(
+                "scope".to_string(),
+                serde_json::Value::String(ctx.interpolate(scope)),
+            );
+        }
+        if let Some(filter) = ldap_cfg
+            .and_then(|l| l.filter.as_deref())
+            .or(step_def.query.as_deref())
+        {
+            obj.insert(
+                "filter".to_string(),
+                serde_json::Value::String(ctx.interpolate(filter)),
+            );
+        }
+        if let Some(attrs) = ldap_cfg.and_then(|l| l.attributes.as_ref()) {
+            let list: Vec<serde_json::Value> = attrs
+                .iter()
+                .map(|a| serde_json::Value::String(ctx.interpolate(a)))
+                .collect();
+            obj.insert("attributes".to_string(), serde_json::Value::Array(list));
+        }
+        if let Some(user_dn) = ldap_cfg.and_then(|l| l.user_dn.as_deref()) {
+            obj.insert(
+                "user_dn".to_string(),
+                serde_json::Value::String(ctx.interpolate(user_dn)),
+            );
+        }
+        if let Some(bind_dn) = ldap_cfg.and_then(|l| l.bind_dn.as_deref()).or_else(|| {
+            ctx.ldap_defaults
+                .as_ref()
+                .and_then(|d| d.bind_dn.as_deref())
+        }) {
+            obj.insert(
+                "bind_dn".to_string(),
+                serde_json::Value::String(ctx.interpolate(bind_dn)),
+            );
+        }
+        if ldap_cfg.and_then(|l| l.password.as_ref()).is_some() {
+            obj.insert(
+                "password".to_string(),
+                serde_json::Value::String("[REDACTED]".to_string()),
+            );
+        }
+        if ldap_cfg.and_then(|l| l.bind_password.as_ref()).is_some()
+            || ctx
+                .ldap_defaults
+                .as_ref()
+                .and_then(|d| d.bind_password.as_ref())
+                .is_some()
+        {
+            obj.insert(
+                "bind_password".to_string(),
+                serde_json::Value::String("[REDACTED]".to_string()),
+            );
+        }
+        Some(serde_json::Value::Object(obj))
+    } else if let Some(body_yaml) = &step_def.body {
         serde_json::to_value(body_yaml)
             .ok()
             .map(|v| interpolate_json_value(&v, ctx, &empty))
@@ -941,6 +1089,9 @@ fn build_request_trace(
 fn resolve_protocol_name<'a>(raw: &'a str, step: &Step) -> &'a str {
     if raw == "grpc.server_streaming" {
         return "grpc";
+    }
+    if raw == "ldaps" {
+        return "ldap";
     }
     if raw == "database"
         && let Some(conn) = step.connection.as_deref().or(step.endpoint.as_deref())

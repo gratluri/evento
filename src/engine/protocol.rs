@@ -175,6 +175,7 @@ pub struct HttpExecutor;
 
 #[async_trait]
 impl ProtocolExecutor for HttpExecutor {
+    #[tracing::instrument(level = "debug", name = "evento.protocol.http", skip_all, fields(step_name = %step.name))]
     async fn execute(&self, step: &Step, ctx: &mut VuContext) -> Result<ProtocolResponse> {
         let method = step.method.as_deref().unwrap_or("GET");
         let reqwest_method = match method.to_uppercase().as_str() {
@@ -190,6 +191,16 @@ impl ProtocolExecutor for HttpExecutor {
         let url = build_url_with_params(endpoint_str, step.params.as_ref(), ctx);
 
         let mut request = ctx.get_http_client().request(reqwest_method, &url);
+
+        for (k, v) in crate::telemetry::current_trace_headers() {
+            let already_set = step
+                .headers
+                .as_ref()
+                .is_some_and(|hdrs| hdrs.keys().any(|hk| hk.eq_ignore_ascii_case(&k)));
+            if !already_set {
+                request = request.header(&k, v);
+            }
+        }
 
         if let Some(headers) = &step.headers {
             for (k, v) in headers {
@@ -249,6 +260,7 @@ pub struct PostgresExecutor;
 
 #[async_trait]
 impl ProtocolExecutor for PostgresExecutor {
+    #[tracing::instrument(level = "debug", name = "evento.protocol.postgres", skip_all, fields(step_name = %step.name))]
     async fn execute(&self, step: &Step, ctx: &mut VuContext) -> Result<ProtocolResponse> {
         let endpoint_str = step
             .connection
@@ -324,6 +336,7 @@ pub struct KafkaExecutor;
 
 #[async_trait]
 impl ProtocolExecutor for KafkaExecutor {
+    #[tracing::instrument(level = "debug", name = "evento.protocol.kafka", skip_all, fields(step_name = %step.name))]
     async fn execute(&self, step: &Step, ctx: &mut VuContext) -> Result<ProtocolResponse> {
         let endpoint_str = step
             .connection
@@ -374,10 +387,14 @@ impl ProtocolExecutor for KafkaExecutor {
 
         let start = std::time::Instant::now();
         use rskafka::record::Record;
+        let mut kafka_headers = std::collections::BTreeMap::new();
+        for (k, v) in crate::telemetry::current_trace_headers() {
+            kafka_headers.insert(k, v.into_bytes());
+        }
         let record = Record {
             key: None,
             value: Some(body_str.into_bytes()),
-            headers: std::collections::BTreeMap::new(),
+            headers: kafka_headers,
             timestamp: chrono::Utc::now(),
         };
 
@@ -404,6 +421,7 @@ pub struct CassandraExecutor;
 
 #[async_trait]
 impl ProtocolExecutor for CassandraExecutor {
+    #[tracing::instrument(level = "debug", name = "evento.protocol.cassandra", skip_all, fields(step_name = %step.name))]
     async fn execute(&self, step: &Step, ctx: &mut VuContext) -> Result<ProtocolResponse> {
         let endpoint_str = step
             .connection
@@ -459,6 +477,7 @@ pub struct ScriptExecutor;
 
 #[async_trait]
 impl ProtocolExecutor for ScriptExecutor {
+    #[tracing::instrument(level = "debug", name = "evento.protocol.script", skip_all, fields(step_name = %step.name))]
     async fn execute(&self, step: &Step, ctx: &mut VuContext) -> Result<ProtocolResponse> {
         let script_content = step
             .script

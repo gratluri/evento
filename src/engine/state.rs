@@ -39,6 +39,8 @@ pub struct ExecutionConfig {
     pub fail_on_http_error: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grpc: Option<crate::dsl::dsl_parser::GrpcDefaults>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ldap: Option<crate::dsl::dsl_parser::LdapDefaults>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]

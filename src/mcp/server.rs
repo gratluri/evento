@@ -188,7 +188,7 @@ impl McpBackend {
                         let _permit = permit;
                         let manager = RunManager::with_postgres(exec_plan, sled_clone, pg_opt);
                         if let Err(e) = manager.execute().await {
-                            error!("MCP background run {} failed: {}", run_id_bg, e);
+                            error!(run_id = %run_id_bg, error = %format!("{e:#}"), "mcp background run failed");
                         }
                     });
                     Ok(json!({

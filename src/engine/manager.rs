@@ -6,7 +6,7 @@ use crate::engine::worker::VuWorker;
 use anyhow::Result;
 use std::sync::Arc;
 use tokio::task;
-use tracing::warn;
+use tracing::{Instrument as _, info, warn};
 use uuid::Uuid;
 
 pub struct RunManager {
@@ -37,6 +37,15 @@ impl RunManager {
     }
 
     /// Spawns all virtual users and orchestrates the run
+    #[tracing::instrument(
+        name = "evento.run",
+        skip(self),
+        fields(
+            run_id = %self.plan.run_id,
+            namespace = %self.plan.namespace,
+            virtual_users = self.plan.config.virtual_users
+        )
+    )]
     pub async fn execute(&self) -> Result<()> {
         let run_id = self.plan.run_id.clone();
         let parsed_run_uuid = Uuid::parse_str(&run_id).ok();
@@ -45,12 +54,20 @@ impl RunManager {
         let running_state = serde_json::to_string(&RunState::Running)?;
         self.store.set_run_state(&run_id, &running_state)?;
 
+        info!(
+            run_id = %run_id,
+            namespace = %self.plan.namespace,
+            virtual_users = self.plan.config.virtual_users,
+            "starting test run"
+        );
+
         if let (Some(pg), Some(uid)) = (&self.postgres, parsed_run_uuid)
             && let Err(e) = pg.insert_run(uid, &self.plan.namespace, "Running").await
         {
             warn!(
-                "Postgres insert_run degraded to Sled-only for {}: {}",
-                run_id, e
+                run_id = %run_id,
+                error = %format!("{e:#}"),
+                "postgres insert_run failed; continuing with sled only"
             );
         }
 
@@ -61,24 +78,28 @@ impl RunManager {
         for vu_id in 0..vus {
             let plan_clone = self.plan.clone();
             let store_clone = self.store.clone();
+            let parent_span = tracing::Span::current();
 
-            let handle = task::spawn(async move {
-                let mut worker = VuWorker::new(vu_id, plan_clone, store_clone);
+            let handle = task::spawn(
+                async move {
+                    let mut worker = VuWorker::new(vu_id, plan_clone, store_clone);
 
-                let timeout_duration =
-                    std::time::Duration::from_millis(worker.plan.config.duration_ms);
+                    let timeout_duration =
+                        std::time::Duration::from_millis(worker.plan.config.duration_ms);
 
-                let run_future = worker.run();
-                match tokio::time::timeout(timeout_duration, run_future).await {
-                    Ok(Ok(None)) => Ok(()),
-                    Ok(Ok(Some(failure_msg))) => Err(failure_msg),
-                    Ok(Err(e)) => Err(format!("VU {} failed: {:?}", vu_id, e)),
-                    Err(_) => Err(format!(
-                        "VU {} timed out after {:?}",
-                        vu_id, timeout_duration
-                    )),
+                    let run_future = worker.run();
+                    match tokio::time::timeout(timeout_duration, run_future).await {
+                        Ok(Ok(None)) => Ok(()),
+                        Ok(Ok(Some(failure_msg))) => Err(failure_msg),
+                        Ok(Err(e)) => Err(format!("VU {} failed: {:?}", vu_id, e)),
+                        Err(_) => Err(format!(
+                            "VU {} timed out after {:?}",
+                            vu_id, timeout_duration
+                        )),
+                    }
                 }
-            });
+                .instrument(parent_span),
+            );
             handles.push(handle);
         }
 
@@ -113,11 +134,19 @@ impl RunManager {
         };
 
         // 5. Export metrics and status to optional Postgres analytics sink
+        info!(
+            run_id = %run_id,
+            status = %terminal_status_str,
+            fatal_vu_errors = fatal_errors.len(),
+            "test run finished"
+        );
+
         if let (Some(pg), Some(uid)) = (&self.postgres, parsed_run_uuid) {
             if let Err(e) = pg.update_run_status(uid, &terminal_status_str).await {
                 warn!(
-                    "Postgres update_run_status failed for {} (Sled remains authoritative): {}",
-                    run_id, e
+                    run_id = %run_id,
+                    error = %format!("{e:#}"),
+                    "postgres update_run_status failed; sled remains authoritative"
                 );
             } else if let Ok(raw_results) = self.store.get_run_results(&run_id) {
                 for raw in raw_results {
@@ -131,7 +160,11 @@ impl RunManager {
                             .insert_metric(uid, name, "latency_ms", step_res.latency_ms as f64)
                             .await
                         {
-                            warn!("Postgres insert_metric failed for {}: {}", run_id, e);
+                            warn!(
+                                run_id = %run_id,
+                                error = %format!("{e:#}"),
+                                "postgres insert_metric failed"
+                            );
                             break;
                         }
                     }

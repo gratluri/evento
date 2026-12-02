@@ -2414,4 +2414,70 @@ scenario:
             Some("https://temporal.example.com:7233")
         );
     }
+
+    #[test]
+    fn test_64_ldap_config_defaults_and_step_fields() {
+        let yaml = r#"
+test: ldap_defaults_and_steps
+config:
+  ldap:
+    endpoint: "ldaps://ldap.example.com:636"
+    bind_dn: "cn=svc,dc=example,dc=com"
+    bind_password: "${LDAP_BIND_PASSWORD}"
+    base_dn: "dc=example,dc=com"
+    pool_size: 12
+    timeout: "8s"
+    no_tls_verify: true
+    starttls: false
+scenario:
+  - name: search_users
+    protocol: ldaps
+    ldap:
+      operation: search
+      scope: subtree
+      filter: "(uid=jdoe)"
+      attributes: ["uid", "cn", "mail"]
+      page_size: 50
+  - name: auth_user
+    protocol: ldap
+    ldap:
+      operation: authenticate
+      user_dn: "uid=jdoe,dc=example,dc=com"
+      password: "secret"
+      no_tls_verify: false
+"#;
+        let plan = TestPlan::from_yaml_str(yaml).unwrap();
+        let ldap_cfg = plan.config.as_ref().unwrap().ldap.as_ref().unwrap();
+        assert_eq!(
+            ldap_cfg.endpoint.as_deref(),
+            Some("ldaps://ldap.example.com:636")
+        );
+        assert_eq!(
+            ldap_cfg.bind_dn.as_deref(),
+            Some("cn=svc,dc=example,dc=com")
+        );
+        assert_eq!(ldap_cfg.pool_size, Some(12));
+        assert_eq!(ldap_cfg.timeout.as_deref(), Some("8s"));
+        assert_eq!(ldap_cfg.no_tls_verify, Some(true));
+        assert_eq!(ldap_cfg.starttls, Some(false));
+
+        let s1 = &plan.scenario[0];
+        let s1_ldap = s1.ldap.as_ref().unwrap();
+        assert_eq!(s1_ldap.operation.as_deref(), Some("search"));
+        assert_eq!(s1_ldap.scope.as_deref(), Some("subtree"));
+        assert_eq!(s1_ldap.filter.as_deref(), Some("(uid=jdoe)"));
+        assert_eq!(
+            s1_ldap.attributes.as_ref().unwrap(),
+            &vec!["uid".to_string(), "cn".to_string(), "mail".to_string()]
+        );
+        assert_eq!(s1_ldap.page_size, Some(50));
+
+        let s2 = &plan.scenario[1];
+        let s2_ldap = s2.ldap.as_ref().unwrap();
+        assert_eq!(s2_ldap.operation.as_deref(), Some("authenticate"));
+        assert_eq!(s2_ldap.no_tls_verify, Some(false));
+
+        let compiled = crate::engine::compiler::Compiler::compile(&plan).unwrap();
+        assert_eq!(compiled.config.ldap.as_ref().unwrap().pool_size, Some(12));
+    }
 }

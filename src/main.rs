@@ -23,6 +23,7 @@ pub mod mcp;
 pub mod metrics;
 pub mod protocols;
 pub mod simulator;
+pub mod telemetry;
 
 struct EphemeralDir(std::path::PathBuf);
 
@@ -53,14 +54,22 @@ async fn main() -> Result<()> {
         }
     );
 
-    if is_stdio_mcp {
-        tracing_subscriber::fmt()
-            .with_writer(std::io::stderr)
-            .with_ansi(false)
-            .init();
-    } else {
-        tracing_subscriber::fmt::init();
-    }
+    let defaults = telemetry::TelemetryConfig::default();
+    let log_format = match cli.log_format {
+        Some(cli::parser::LogFormatArg::Json) => telemetry::LogFormat::Json,
+        Some(cli::parser::LogFormatArg::Text) => telemetry::LogFormat::Text,
+        None => defaults.log_format,
+    };
+    let telemetry_guard = telemetry::init_telemetry(telemetry::TelemetryConfig {
+        service_name: defaults.service_name,
+        log_format,
+        writer: if is_stdio_mcp {
+            telemetry::LogWriter::Stderr
+        } else {
+            telemetry::LogWriter::Stdout
+        },
+        otlp_endpoint: cli.otlp_endpoint.clone().or(defaults.otlp_endpoint),
+    })?;
 
     match cli.command {
         Commands::Run {
@@ -150,6 +159,7 @@ async fn main() -> Result<()> {
             }
 
             if failed {
+                drop(telemetry_guard);
                 process::exit(1);
             }
         }
@@ -162,6 +172,7 @@ async fn main() -> Result<()> {
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
             if !valid {
+                drop(telemetry_guard);
                 process::exit(1);
             }
         }

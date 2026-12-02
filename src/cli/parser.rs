@@ -13,9 +13,23 @@ pub enum McpTransportArg {
     Stdio,
 }
 
+#[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]
+pub enum LogFormatArg {
+    Text,
+    Json,
+}
+
 #[derive(Parser, Debug)]
 #[command(author, version, about = "evento — AI-first multi-protocol integration, chaos, and load testing platform", long_about = None)]
 pub struct Cli {
+    /// Log output format: text or json (overrides EVENTO_LOG_FORMAT)
+    #[arg(long, global = true, value_enum)]
+    pub log_format: Option<LogFormatArg>,
+
+    /// Optional OpenTelemetry OTLP gRPC endpoint (overrides OTEL_EXPORTER_OTLP_ENDPOINT)
+    #[arg(long, global = true, value_name = "URL")]
+    pub otlp_endpoint: Option<String>,
+
     #[command(subcommand)]
     pub command: Commands,
 }

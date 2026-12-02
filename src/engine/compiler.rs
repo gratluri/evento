@@ -86,6 +86,7 @@ impl Compiler {
             .unwrap_or(true);
 
         let grpc = plan.config.as_ref().and_then(|c| c.grpc.clone());
+        let ldap = plan.config.as_ref().and_then(|c| c.ldap.clone());
 
         let config = ExecutionConfig {
             virtual_users,
@@ -95,6 +96,7 @@ impl Compiler {
             trace_mode,
             fail_on_http_error,
             grpc,
+            ldap,
         };
 
         // Check for duplicate step names first
@@ -205,6 +207,7 @@ mod tests {
             proto_includes: None,
             descriptor_set: None,
             tls: None,
+            ldap: None,
             connection: None,
             query: None,
             r#async: None,

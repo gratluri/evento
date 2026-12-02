@@ -86,7 +86,7 @@ async fn submit_run(data: web::Data<AppState>, req: web::Json<RunRequest>) -> im
         let _permit = permit;
         let manager = RunManager::with_postgres(exec_plan, sled_clone, pg_opt);
         if let Err(e) = manager.execute().await {
-            error!("RunManager failed for {}: {}", run_id_clone, e);
+            error!(run_id = %run_id_clone, error = %format!("{e:#}"), "run manager failed");
         }
     });
 

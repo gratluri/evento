@@ -2570,3 +2570,635 @@ scenario:
 
     server_handle.abort();
 }
+
+#[tokio::test]
+#[allow(clippy::result_large_err)]
+async fn test_real_opentelemetry_traceparent_propagation_http_and_grpc() {
+    use prost::Message;
+    use prost_reflect::{DescriptorPool, DynamicMessage, MethodDescriptor, Value as ReflectValue};
+    use std::collections::HashMap;
+    use std::convert::Infallible;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::Arc;
+    use std::task::{Context, Poll};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tonic::Status;
+    use tonic::codec::{Codec, DecodeBuf, Decoder, EncodeBuf, Encoder};
+
+    evento::telemetry::init_test_telemetry();
+
+    // 1. Start minimal HTTP/1.1 server capturing incoming headers
+    let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_port = http_listener.local_addr().unwrap().port();
+    let http_headers_log: Arc<tokio::sync::Mutex<Vec<HashMap<String, String>>>> =
+        Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let http_log_clone = http_headers_log.clone();
+    let http_handle = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = http_listener.accept().await else {
+                break;
+            };
+            let log = http_log_clone.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                if let Ok(n) = sock.read(&mut buf).await
+                    && n > 0
+                {
+                    let req_str = String::from_utf8_lossy(&buf[..n]);
+                    let mut hdrs = HashMap::new();
+                    for line in req_str.lines().skip(1) {
+                        if line.trim().is_empty() {
+                            break;
+                        }
+                        if let Some((k, v)) = line.split_once(':') {
+                            hdrs.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+                        }
+                    }
+                    log.lock().await.push(hdrs);
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            });
+        }
+    });
+
+    // 2. Start minimal Tonic gRPC server capturing incoming metadata
+    let proto_dir = tempfile::tempdir().unwrap();
+    let proto_path = proto_dir.path().join("trace_echo.proto");
+    std::fs::write(
+        &proto_path,
+        r#"
+syntax = "proto3";
+package evento.trace.v1;
+
+service TraceEcho {
+  rpc Ping (PingReq) returns (PingResp);
+}
+
+message PingReq { string msg = 1; }
+message PingResp { string reply = 1; }
+"#,
+    )
+    .unwrap();
+    let fds = protox::compile([&proto_path], [proto_dir.path()]).unwrap();
+    let fds_bytes = fds.encode_to_vec();
+    let pool = DescriptorPool::decode(fds_bytes.as_slice()).unwrap();
+    let method_desc = pool
+        .get_service_by_name("evento.trace.v1.TraceEcho")
+        .unwrap()
+        .methods()
+        .find(|m| m.name() == "Ping")
+        .unwrap();
+
+    #[derive(Clone)]
+    struct TraceCodec(MethodDescriptor);
+    impl Codec for TraceCodec {
+        type Encode = DynamicMessage;
+        type Decode = DynamicMessage;
+        type Encoder = TraceEnc;
+        type Decoder = TraceDec;
+        fn encoder(&mut self) -> Self::Encoder {
+            TraceEnc
+        }
+        fn decoder(&mut self) -> Self::Decoder {
+            TraceDec(self.0.input())
+        }
+    }
+    #[derive(Default)]
+    struct TraceEnc;
+    impl Encoder for TraceEnc {
+        type Item = DynamicMessage;
+        type Error = Status;
+        fn encode(&mut self, item: Self::Item, dst: &mut EncodeBuf<'_>) -> Result<(), Self::Error> {
+            item.encode(dst)
+                .map_err(|e| Status::internal(e.to_string()))
+        }
+    }
+    struct TraceDec(prost_reflect::MessageDescriptor);
+    impl Decoder for TraceDec {
+        type Item = DynamicMessage;
+        type Error = Status;
+        fn decode(&mut self, src: &mut DecodeBuf<'_>) -> Result<Option<Self::Item>, Self::Error> {
+            DynamicMessage::decode(self.0.clone(), src)
+                .map(Some)
+                .map_err(|e| Status::internal(e.to_string()))
+        }
+    }
+
+    let grpc_meta_log: Arc<tokio::sync::Mutex<Vec<HashMap<String, String>>>> =
+        Arc::new(tokio::sync::Mutex::new(Vec::new()));
+
+    #[derive(Clone)]
+    struct PingHandler {
+        output_desc: prost_reflect::MessageDescriptor,
+        meta_log: Arc<tokio::sync::Mutex<Vec<HashMap<String, String>>>>,
+    }
+    impl tonic::server::UnaryService<DynamicMessage> for PingHandler {
+        type Response = DynamicMessage;
+        type Future =
+            Pin<Box<dyn Future<Output = Result<tonic::Response<Self::Response>, Status>> + Send>>;
+        fn call(&mut self, req: tonic::Request<DynamicMessage>) -> Self::Future {
+            let output_desc = self.output_desc.clone();
+            let meta_log = self.meta_log.clone();
+            Box::pin(async move {
+                let mut hdrs = HashMap::new();
+                for kv in req.metadata().iter() {
+                    if let tonic::metadata::KeyAndValueRef::Ascii(k, v) = kv
+                        && let Ok(val) = v.to_str()
+                    {
+                        hdrs.insert(k.as_str().to_string(), val.to_string());
+                    }
+                }
+                meta_log.lock().await.push(hdrs);
+                let mut reply = DynamicMessage::new(output_desc);
+                reply.set_field_by_name("reply", ReflectValue::String("pong".to_string()));
+                Ok(tonic::Response::new(reply))
+            })
+        }
+    }
+
+    #[derive(Clone)]
+    struct TraceEchoService {
+        method_desc: MethodDescriptor,
+        meta_log: Arc<tokio::sync::Mutex<Vec<HashMap<String, String>>>>,
+    }
+    impl tonic::server::NamedService for TraceEchoService {
+        const NAME: &'static str = "evento.trace.v1.TraceEcho";
+    }
+    impl tonic::codegen::Service<tonic::codegen::http::Request<tonic::body::BoxBody>>
+        for TraceEchoService
+    {
+        type Response = tonic::codegen::http::Response<tonic::body::BoxBody>;
+        type Error = Infallible;
+        type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+        fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+        fn call(
+            &mut self,
+            req: tonic::codegen::http::Request<tonic::body::BoxBody>,
+        ) -> Self::Future {
+            let mut grpc = tonic::server::Grpc::new(TraceCodec(self.method_desc.clone()));
+            let handler = PingHandler {
+                output_desc: self.method_desc.output(),
+                meta_log: self.meta_log.clone(),
+            };
+            Box::pin(async move { Ok(grpc.unary(handler, req).await) })
+        }
+    }
+
+    let grpc_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let grpc_port = grpc_listener.local_addr().unwrap().port();
+    let incoming = tokio_stream::wrappers::TcpListenerStream::new(grpc_listener);
+    let svc = TraceEchoService {
+        method_desc,
+        meta_log: grpc_meta_log.clone(),
+    };
+    let grpc_handle = tokio::spawn(async move {
+        let _ = tonic::transport::Server::builder()
+            .add_service(svc)
+            .serve_with_incoming(incoming)
+            .await;
+    });
+
+    let proto_str = proto_path.to_str().unwrap();
+    let explicit_tp = "00-11111111111111111111111111111111-2222222222222222-01";
+    let yaml = format!(
+        r#"
+test: real_otel.traceparent_propagation
+config:
+  mock_strategy: disabled
+  virtual_users: 1
+scenario:
+  - name: http_auto_trace
+    protocol: http
+    endpoint: "http://127.0.0.1:{http_port}/auto"
+    method: GET
+    validate:
+      - response.status == 200
+  - name: http_explicit_trace
+    protocol: http
+    endpoint: "http://127.0.0.1:{http_port}/explicit"
+    method: GET
+    headers:
+      traceparent: "{explicit_tp}"
+    validate:
+      - response.status == 200
+  - name: grpc_auto_trace
+    protocol: grpc
+    endpoint: "http://127.0.0.1:{grpc_port}"
+    service: evento.trace.v1.TraceEcho/Ping
+    proto: "{proto_str}"
+    message:
+      msg: "hello"
+    validate:
+      - response.status == 0
+      - json.reply == "pong"
+"#
+    );
+
+    let (store, _tmp) = make_temp_store();
+    let (_run_id, state, results) = execute_yaml(&yaml, store).await;
+    assert_eq!(state, RunState::Completed);
+    assert_eq!(results.len(), 3);
+    assert!(results.iter().all(|r| r.status == StepStatus::Success));
+
+    let http_hdrs = http_headers_log.lock().await;
+    assert_eq!(http_hdrs.len(), 2);
+    let auto_http_tp = http_hdrs[0]
+        .get("traceparent")
+        .expect("HTTP step must inject W3C traceparent by default");
+    let http_parts: Vec<&str> = auto_http_tp.split('-').collect();
+    assert_eq!(http_parts.len(), 4);
+    assert_eq!(http_parts[0], "00");
+    assert_eq!(http_parts[1].len(), 32);
+
+    assert_eq!(
+        http_hdrs[1].get("traceparent").map(String::as_str),
+        Some(explicit_tp),
+        "Explicit user traceparent header must not be overwritten"
+    );
+
+    let grpc_hdrs = grpc_meta_log.lock().await;
+    assert_eq!(grpc_hdrs.len(), 1);
+    let auto_grpc_tp = grpc_hdrs[0]
+        .get("traceparent")
+        .expect("gRPC step must inject W3C traceparent by default");
+    let grpc_parts: Vec<&str> = auto_grpc_tp.split('-').collect();
+    assert_eq!(grpc_parts.len(), 4);
+    assert_eq!(
+        grpc_parts[1], http_parts[1],
+        "HTTP and gRPC steps in the same RunManager run must share the same OTel trace_id"
+    );
+    assert_ne!(
+        grpc_parts[2], http_parts[2],
+        "Distinct protocol spans must have distinct span_ids"
+    );
+
+    http_handle.abort();
+    grpc_handle.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_real_ldap_search_authenticate_noop_and_error_codes() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    fn ber_len(len: usize) -> Vec<u8> {
+        if len < 128 {
+            vec![len as u8]
+        } else if len < 256 {
+            vec![0x81, len as u8]
+        } else {
+            vec![0x82, (len >> 8) as u8, (len & 0xff) as u8]
+        }
+    }
+
+    fn ber_tlv(tag: u8, payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(1 + 3 + payload.len());
+        out.push(tag);
+        out.extend_from_slice(&ber_len(payload.len()));
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn ber_octet(s: &str) -> Vec<u8> {
+        ber_tlv(0x04, s.as_bytes())
+    }
+
+    fn ber_enum(val: u8) -> Vec<u8> {
+        ber_tlv(0x0A, &[val])
+    }
+
+    fn parse_tlv(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+        if input.len() < 2 {
+            return None;
+        }
+        let tag = input[0];
+        let (len, hdr_len) = if input[1] & 0x80 == 0 {
+            (input[1] as usize, 2)
+        } else {
+            let num_octets = (input[1] & 0x7f) as usize;
+            if input.len() < 2 + num_octets {
+                return None;
+            }
+            let mut l = 0usize;
+            for &b in &input[2..2 + num_octets] {
+                l = (l << 8) | (b as usize);
+            }
+            (l, 2 + num_octets)
+        };
+        if input.len() < hdr_len + len {
+            return None;
+        }
+        Some((tag, &input[hdr_len..hdr_len + len], &input[hdr_len + len..]))
+    }
+
+    fn wrap_ldap_msg(msg_id_bytes: &[u8], op_tag: u8, op_payload: &[u8]) -> Vec<u8> {
+        let mut inner = Vec::new();
+        inner.extend_from_slice(&ber_tlv(0x02, msg_id_bytes));
+        inner.extend_from_slice(&ber_tlv(op_tag, op_payload));
+        ber_tlv(0x30, &inner)
+    }
+
+    fn ldap_result_payload(rc: u8, msg: &str) -> Vec<u8> {
+        let mut p = Vec::new();
+        p.extend_from_slice(&ber_enum(rc));
+        p.extend_from_slice(&ber_octet(""));
+        p.extend_from_slice(&ber_octet(msg));
+        p
+    }
+
+    fn search_entry_payload(dn: &str, attrs: &[(&str, &[&str])]) -> Vec<u8> {
+        let mut attr_seq = Vec::new();
+        for (name, vals) in attrs {
+            let mut val_set = Vec::new();
+            for v in *vals {
+                val_set.extend_from_slice(&ber_octet(v));
+            }
+            let mut partial = Vec::new();
+            partial.extend_from_slice(&ber_octet(name));
+            partial.extend_from_slice(&ber_tlv(0x31, &val_set));
+            attr_seq.extend_from_slice(&ber_tlv(0x30, &partial));
+        }
+        let mut p = Vec::new();
+        p.extend_from_slice(&ber_octet(dn));
+        p.extend_from_slice(&ber_tlv(0x30, &attr_seq));
+        p
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server_handle = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                loop {
+                    while let Some((outer_tag, msg_body, rest)) = parse_tlv(&buf) {
+                        let consumed = buf.len() - rest.len();
+                        if outer_tag != 0x30 {
+                            buf.drain(..consumed);
+                            continue;
+                        }
+                        let Some((id_tag, id_bytes, after_id)) = parse_tlv(msg_body) else {
+                            buf.drain(..consumed);
+                            continue;
+                        };
+                        let id_copy = id_bytes.to_vec();
+                        if id_tag != 0x02 {
+                            buf.drain(..consumed);
+                            continue;
+                        }
+                        let Some((op_tag, op_body, _)) = parse_tlv(after_id) else {
+                            buf.drain(..consumed);
+                            continue;
+                        };
+
+                        match op_tag {
+                            // BindRequest
+                            0x60 => {
+                                let (_, _ver, after_ver) = parse_tlv(op_body).unwrap();
+                                let (_, dn_bytes, after_dn) = parse_tlv(after_ver).unwrap();
+                                let (_, pw_bytes, _) = parse_tlv(after_dn).unwrap();
+                                let dn = String::from_utf8_lossy(dn_bytes);
+                                let pw = String::from_utf8_lossy(pw_bytes);
+                                let (rc, msg) = if (dn == "cn=admin,dc=example,dc=com"
+                                    && pw == "admin-pass")
+                                    || (dn == "uid=jdoe,ou=users,dc=example,dc=com"
+                                        && pw == "jdoe-secret")
+                                {
+                                    (0u8, "")
+                                } else {
+                                    (49u8, "Invalid credentials")
+                                };
+                                let resp =
+                                    wrap_ldap_msg(&id_copy, 0x61, &ldap_result_payload(rc, msg));
+                                if sock.write_all(&resp).await.is_err() {
+                                    return;
+                                }
+                            }
+                            // SearchRequest
+                            0x63 => {
+                                let (_, base_bytes, _) = parse_tlv(op_body).unwrap();
+                                let base_dn = String::from_utf8_lossy(base_bytes);
+                                if base_dn == "ou=missing,dc=example,dc=com" {
+                                    let done = wrap_ldap_msg(
+                                        &id_copy,
+                                        0x65,
+                                        &ldap_result_payload(32, "No such object"),
+                                    );
+                                    let _ = sock.write_all(&done).await;
+                                } else if op_body.windows(4).any(|w| w == b"jdoe") {
+                                    let entry = wrap_ldap_msg(
+                                        &id_copy,
+                                        0x64,
+                                        &search_entry_payload(
+                                            "uid=jdoe,ou=users,dc=example,dc=com",
+                                            &[
+                                                ("uid", &["jdoe"]),
+                                                ("cn", &["Jane Doe"]),
+                                                ("mail", &["jane@example.com"]),
+                                                (
+                                                    "memberOf",
+                                                    &[
+                                                        "cn=devs,dc=example,dc=com",
+                                                        "cn=admins,dc=example,dc=com",
+                                                    ],
+                                                ),
+                                            ],
+                                        ),
+                                    );
+                                    let done =
+                                        wrap_ldap_msg(&id_copy, 0x65, &ldap_result_payload(0, ""));
+                                    let _ = sock.write_all(&entry).await;
+                                    let _ = sock.write_all(&done).await;
+                                } else {
+                                    let done =
+                                        wrap_ldap_msg(&id_copy, 0x65, &ldap_result_payload(0, ""));
+                                    let _ = sock.write_all(&done).await;
+                                }
+                            }
+                            // UnbindRequest
+                            0x42 => return,
+                            _ => {}
+                        }
+                        buf.drain(..consumed);
+                    }
+                    match sock.read(&mut tmp).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                    }
+                }
+            });
+        }
+    });
+
+    let (store, _tmp) = make_temp_store();
+
+    // 1. Pooled search (single + multi-valued attributes), 0-match search, direct auth,
+    //    filter-based search-then-bind auth, wrong-password with expected_status: 49,
+    //    NoSuchObject (32) with expected_status: 32, post-failure pool health, trace redaction, & noop
+    let yaml_happy_and_expected = format!(
+        r#"
+test: real_ldap.search_auth_and_noop
+config:
+  mock_strategy: disabled
+  virtual_users: 1
+  ldap:
+    endpoint: "ldap://127.0.0.1:{port}"
+    bind_dn: "cn=admin,dc=example,dc=com"
+    bind_password: "admin-pass"
+    base_dn: "dc=example,dc=com"
+    pool_size: 4
+    timeout: "5s"
+scenario:
+  - name: search_existing_user
+    protocol: ldap
+    ldap:
+      operation: search
+      scope: subtree
+      filter: "(uid=jdoe)"
+      attributes: ["uid", "cn", "mail", "memberOf"]
+    extract:
+      foundDn: json.entries[0].dn
+      userMail: json.entries[0].mail
+    validate:
+      - response.status == 0
+      - json.count == 1
+      - json.entries[0].cn == "Jane Doe"
+      - json.entries[0].mail == "jane@example.com"
+      - json.entries[0].memberOf[1] == "cn=admins,dc=example,dc=com"
+
+  - name: search_empty_result
+    protocol: ldap
+    ldap:
+      operation: search
+      filter: "(uid=nobody)"
+    validate:
+      - response.status == 0
+      - json.count == 0
+
+  - name: search_missing_base_expected_32
+    protocol: ldap
+    ldap:
+      operation: search
+      base_dn: "ou=missing,dc=example,dc=com"
+      filter: "(uid=jdoe)"
+    expected_status: 32
+    validate:
+      - response.status == 32
+      - json.result_code == 32
+
+  - name: auth_direct_dn_valid
+    protocol: ldap
+    ldap:
+      operation: authenticate
+      user_dn: "${{$context.foundDn}}"
+      password: "jdoe-secret"
+    validate:
+      - response.status == 0
+      - json.authenticated == true
+
+  - name: auth_filter_lookup_valid
+    protocol: ldap
+    ldap:
+      operation: authenticate
+      filter: "(uid=jdoe)"
+      password: "jdoe-secret"
+    validate:
+      - response.status == 0
+      - json.authenticated == true
+      - json.user_dn == "uid=jdoe,ou=users,dc=example,dc=com"
+
+  - name: auth_wrong_password_expected_49
+    protocol: ldap
+    ldap:
+      operation: authenticate
+      user_dn: "${{$context.foundDn}}"
+      password: "wrong-password"
+    expected_status: 49
+    validate:
+      - response.status == 49
+      - json.authenticated == false
+      - json.result_code == 49
+
+  - name: search_after_failed_user_auth_uses_healthy_pool
+    protocol: ldap
+    ldap:
+      operation: search
+      filter: "(uid=jdoe)"
+    validate:
+      - response.status == 0
+      - json.count == 1
+
+  - name: local_noop_step
+    protocol: ldap
+    endpoint: "ldap://noop"
+    ldap:
+      operation: search
+      filter: "(uid=offline)"
+    validate:
+      - response.status == 0
+      - json.noop == true
+      - json.count == 0
+"#
+    );
+
+    let (_id1, state1, results1) = execute_yaml(&yaml_happy_and_expected, store.clone()).await;
+    assert_eq!(state1, RunState::Completed, "results: {results1:?}");
+    assert_eq!(results1.len(), 8);
+    assert!(results1.iter().all(|r| r.status == StepStatus::Success));
+    assert!(evento::engine::ldap::ldap_pool_count() >= 1);
+
+    // Verify secret redaction in StepRequestTrace for password and bind_password
+    let auth_trace = results1
+        .iter()
+        .find(|r| r.step_name == "auth_direct_dn_valid")
+        .unwrap()
+        .request
+        .as_ref()
+        .unwrap()
+        .body
+        .as_ref()
+        .unwrap();
+    assert_eq!(
+        auth_trace.get("password").and_then(|v| v.as_str()),
+        Some("[REDACTED]")
+    );
+    assert_eq!(
+        auth_trace.get("bind_password").and_then(|v| v.as_str()),
+        Some("[REDACTED]")
+    );
+
+    // 2. Verify non-zero LDAP errors fail by default when expected_status is omitted
+    let yaml_unhandled_49 = format!(
+        r#"
+test: real_ldap.unhandled_invalid_credentials
+config:
+  mock_strategy: disabled
+  virtual_users: 1
+scenario:
+  - name: auth_fail_default
+    protocol: ldap
+    endpoint: "ldap://127.0.0.1:{port}"
+    ldap:
+      operation: authenticate
+      user_dn: "uid=jdoe,ou=users,dc=example,dc=com"
+      password: "bad"
+"#
+    );
+    let (_id2, state2, results2) = execute_yaml(&yaml_unhandled_49, store).await;
+    assert!(matches!(state2, RunState::Failed(_)));
+    match &results2[0].status {
+        StepStatus::Failed(msg) => assert!(msg.contains("LDAP Error 49"), "{msg}"),
+        other => panic!("Expected LDAP Error 49, got {other:?}"),
+    }
+
+    server_handle.abort();
+}

@@ -1,6 +1,6 @@
 [package]
 name = "evento"
-version = "0.2.4"
+version = "0.2.5"
 edition = "2024"
 description = "AI-first, multi-protocol integration, chaos, and load testing platform with an embedded MCP server"
 license = "Apache-2.0"
@@ -25,7 +25,11 @@ clap = { version = "4.0", features = ["derive"] }
 anyhow = "1.0"
 thiserror = "1.0"
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "registry"] }
+tracing-opentelemetry = "0.28"
+opentelemetry = "0.27"
+opentelemetry_sdk = { version = "0.27", features = ["rt-tokio"] }
+opentelemetry-otlp = { version = "0.27", features = ["grpc-tonic"] }
 mcp-core = { version = "0.1.50", features = ["sse"] }
 serde_json = "1.0"
 sled = "0.34"
@@ -50,6 +54,8 @@ prost-reflect = { version = "0.14", features = ["serde"] }
 protox = "0.7"
 bytes = "1.0"
 tokio-stream = "0.1"
+url = "2"
+simple-ldap = { version = "11", default-features = false, features = ["pool", "tls-rustls"] }
 
 [dev-dependencies]
 tempfile = "3.8"

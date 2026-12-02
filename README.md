@@ -2,13 +2,13 @@
 
 **AI-first, multi-protocol integration, chaos, and load testing platform built in Rust.**
 
-`evento` unifies functional API testing, multi-protocol orchestration (HTTP/HTTPS, gRPC, PostgreSQL, Cassandra, Kafka/EventHub, and embedded Rhai scripts), pre-implementation step-level mocking, chaos injection, and AI agent MCP workflows in a single declarative YAML DSL (`eDSL`).
+`evento` unifies functional API testing, multi-protocol orchestration (HTTP/HTTPS, gRPC, LDAP/LDAPS, PostgreSQL, Cassandra, Kafka/EventHub, and embedded Rhai scripts), pre-implementation step-level mocking, chaos injection, and AI agent MCP workflows in a single declarative YAML DSL (`eDSL`).
 
 ## Features
 
 - **AI-Agent Native (MCP Server):** Built-in Model Context Protocol (`sse` and `stdio`) server with tools for reading the `eDSL` spec, retrieving sequence-diagram templates, validating YAML, executing tests, and inspecting `context_before`/`context_after` failure telemetry.
 - **Pre-Implementation & Chaos Testing:** Step-level `mock` definitions (`response`, stateful `responses` sequences, `$faker.*`, `$request.body.*`, probabilistic `error_rate` / `timeout_rate`, and latency distributions) allow testing distributed flows before services are built.
-- **Multi-Protocol Orchestration:** Combine `http`/`https` (with query `params`, `expected_status`, `fail_on_http_error`, and `retry.retry_on`), dynamic `grpc` (unary & server-streaming, `.proto`/`descriptor_set`/Server Reflection, `config.grpc` defaults, TLS/mTLS, and `grpc-status-details-bin`), `postgres`, `cassandra`, `kafka`/`eventhub`, and sandboxed `script` (Rhai) steps in a single scenario graph with `on_success`/`on_failure` branching, `loop`, `parallel`, `retry`, `within` polling, and `async`/`wait_for`.
+- **Multi-Protocol Orchestration:** Combine `http`/`https` (with query `params`, `expected_status`, `fail_on_http_error`, and `retry.retry_on`), dynamic `grpc` (unary & server-streaming, `.proto`/`descriptor_set`/Server Reflection, `config.grpc` defaults, TLS/mTLS, and `grpc-status-details-bin`), `ldap`/`ldaps` (`simple-ldap` + `deadpool` pooled search, isolated bind auth, `config.ldap`, `ldap://noop`), `postgres`, `cassandra`, `kafka`/`eventhub`, and sandboxed `script` (Rhai) steps in a single scenario graph with `on_success`/`on_failure` branching, `loop`, `parallel`, `retry`, `within` polling, and `async`/`wait_for`.
 - **Zero-Dependency Local Operation + Optional Postgres Analytics:** Uses embedded `Sled` by default. If `DATABASE_URL` (or `--postgres-url`) is provided, `evento server` checks Postgres availability and gracefully degrades to `Sled`-only if Postgres is offline.
 - **Built-In Admin UI, REST API & Simulator:** Single-binary server exposing REST API + Admin Dashboard (`:8080`), HTTP Mock Simulator (`:8081`), and embedded MCP SSE endpoint (`:8090`).
 
@@ -55,6 +55,7 @@ evento run --plan examples/03_load_chaos_resilience.yaml
 evento run --plan examples/04_script_loop_substitution.yaml
 evento run --plan examples/05_expected_404_error_validation.yaml
 evento run --plan examples/06_grpc_client.yaml --format json
+evento run --plan examples/07_ldap_client.yaml --format json
 ```
 
 ### 2. Start the Persistent Server (`evento server`)
@@ -117,6 +118,7 @@ Available MCP tools:
 | --- | --- | --- |
 | `http` / `https` | Implemented | `reqwest` with cookies, headers, query `params`, `expected_status`, `retry_on`, JSON/text bodies, timeouts |
 | `grpc` / `grpc.server_streaming` | Implemented | `tonic` + `prost-reflect` + `protox` dynamic unary & server-streaming, Server Reflection, `config.grpc` defaults, TLS/mTLS, descriptor caching, `grpc-status-details-bin` |
+| `ldap` / `ldaps` | Implemented | `simple-ldap` + `deadpool` pooled search, isolated bind authentication, StartTLS / `no_tls_verify`, `config.ldap` + `LDAP_*` fallbacks, local `ldap://noop` |
 | `postgres` | Implemented | `sqlx` parameterized queries, row extraction |
 | `cassandra` | Implemented | `scylla` CQL execution (`row_count` telemetry) |
 | `kafka` / `eventhub` | Implemented | `rskafka` producer via `step.topic` or `headers.topic` |

@@ -1,0 +1,52 @@
+test: examples.ldap_client
+description: Demonstrates config.ldap defaults, local non-failing ldap://noop validation, search, and isolated bind authentication
+config:
+  mode: realtime
+  mock_strategy: disabled
+  virtual_users: 1
+  timeout: 1m
+  step_timeout: 10s
+  ldap:
+    # Point to ldap://localhost:389 (or set LDAP_URL) when validating a live LDAP proxy.
+    # ldap://noop executes locally with status 0 and no network calls for CI or offline runs.
+    endpoint: ldap://noop
+    bind_dn: "cn=readonly,dc=example,dc=com"
+    bind_password: "readonly-secret"
+    base_dn: "dc=example,dc=com"
+    pool_size: 4
+    timeout: "5s"
+    no_tls_verify: false
+
+scenario:
+  - name: ldap_pool_ping
+    protocol: ldap
+    ldap:
+      operation: ping
+    validate:
+      - response.status == 0
+      - json.result_code == 0
+
+  - name: search_directory_user
+    protocol: ldap
+    ldap:
+      operation: search
+      scope: subtree
+      filter: "(uid=jdoe)"
+      attributes:
+        - uid
+        - cn
+        - mail
+    validate:
+      - response.status == 0
+      - json.result_code == 0
+      - json.count >= 0
+
+  - name: authenticate_directory_user
+    protocol: ldap
+    ldap:
+      operation: authenticate
+      user_dn: "uid=jdoe,ou=users,dc=example,dc=com"
+      password: "user-secret"
+    validate:
+      - response.status == 0
+      - json.authenticated == true

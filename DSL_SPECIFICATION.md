@@ -159,6 +159,28 @@ config:
 *   **Precedence:** Step-level `endpoint`, `proto`, `proto_includes`, `descriptor_set`, and `tls` override `config.grpc.*`.
 *   **Metadata Merge:** `config.grpc.metadata` and step-level `metadata` (or `headers`) are merged per key; step-level values overwrite `config.grpc.metadata` on key collision.
 
+### 3.7 LDAP Defaults (`config.ldap`)
+
+Shared defaults MAY be declared once under `config.ldap` and inherited by every `ldap` / `ldaps` step unless overridden on the step itself:
+
+```yaml
+config:
+  ldap:
+    endpoint: "ldap://localhost:389" # Use "ldap://noop" for local non-failing validation
+    bind_dn: "cn=readonly,dc=example,dc=com"
+    bind_password: "${LDAP_BIND_PASSWORD}"
+    base_dn: "dc=example,dc=com"
+    pool_size: 8
+    timeout: "10s"
+    no_tls_verify: false
+    starttls: false
+```
+
+CAUTION: Never enable `no_tls_verify: true` outside isolated local proxy or container testing, because it disables TLS certificate verification.
+
+*   **Precedence & Env Fallbacks:** Resolution order per step is step (`endpoint` / `connection` / `ldap.*`) -> `config.ldap.*` -> environment variables (`LDAP_URL`, `LDAP_BIND_DN`, `LDAP_BIND_PASSWORD`, `LDAP_BASE_DN`, `LDAP_POOL_SIZE`, `LDAP_TIMEOUT_SECS`, `LDAP_TLS_NO_VERIFY`, `LDAP_STARTTLS`).
+*   **No-op Target:** Setting `endpoint` to `noop`, `ldap://noop`, `ldaps://noop`, or `noop://ldap` executes the LDAP step locally without opening a socket, returning `status_code: 0`.
+
 ## 4. Data Sources and Generation
 
 Robust enterprise testing requires realistic data distributions, spanning synthetic mock data and genuine subsets of production data. 
@@ -725,6 +747,69 @@ Contracts are defined using `request_schema` and `response_schema` fields within
 
 The engine MUST validate mock responses against `response_schema` at parse time (static validation) and MAY validate real responses at runtime when `mock_strategy` is `disabled`.
 
+
+### 7.7 LDAP / LDAPS (`protocol: ldap` / `ldaps`)
+
+Generic async LDAP/LDAPS client powered by `simple-ldap` and `deadpool` service-account connection pooling. Supports schema-agnostic JSON search results, isolated bind authentication, StartTLS, self-signed TLS bypass for local proxies, and local `ldap://noop` execution.
+
+*   `protocol`: `ldap` or `ldaps` (normalized to `ldap`; scheme in `endpoint` selects `ldap://` vs `ldaps://`).
+*   `endpoint` / `connection`: LDAP URL (e.g., `ldap://localhost:389`, `ldaps://proxy.local:636`, or `ldap://noop`). Inherits `config.ldap.endpoint` / `LDAP_URL`.
+*   `ldap.operation` (optional, default `search`; also falls back to `step.method`): `search`, `authenticate`, `bind`, `ping`, or `noop`.
+*   **Search options:** `ldap.base_dn` (fallback `config.ldap.base_dn` / `LDAP_BASE_DN`), `ldap.scope` (`base`, `onelevel`, `subtree`), `ldap.filter` (RFC 4515 filter string, e.g., `"(uid=${$context.uid})"`), `ldap.attributes` (list of attribute names), `ldap.page_size` (server-side paging).
+    *   Returns `{ "entries": [ { "dn": "...", "<attr>": "..." | ["..."] } ], "count": N, "result_code": 0 }`. Single-valued attributes deserialize as strings; multi-valued attributes deserialize as arrays.
+*   **Authenticate / Bind options:** `ldap.user_dn` (direct DN bind) OR `ldap.filter` (+ optional `ldap.dn_attribute`) to look up the DN via the service-account pool first, plus `ldap.password`.
+    *   User credential verification always opens an isolated bind connection and unbinds cleanly rather than mutating the pooled service-account connection state.
+    *   Returns `{ "authenticated": true | false, "user_dn": "...", "result_code": N }`.
+*   **TLS & Pool overrides:** `ldap.bind_dn`, `ldap.bind_password`, `ldap.no_tls_verify`, and `ldap.starttls` override `config.ldap.*`.
+*   **LDAP Result Codes & Redaction:** `response.status` equals the numeric LDAP result code (`0` = `Success`, `32` = `NoSuchObject`, `49` = `InvalidCredentials`, `50` = `InsufficientAccessRights`, etc.). Non-zero codes fail unless `expected_status`, `fail_on_http_error: false`, or a `response.status` `validate` rule accepts them. `password` and `bind_password` are always stored as `"[REDACTED]"` in `StepRequestTrace` and never emitted in `tracing` spans.
+
+```yaml
+config:
+  ldap:
+    endpoint: ldap://localhost:389
+    bind_dn: "cn=readonly,dc=example,dc=com"
+    bind_password: "${LDAP_BIND_PASSWORD}"
+    base_dn: "dc=example,dc=com"
+    pool_size: 8
+    timeout: "10s"
+
+scenario:
+  - name: search_user
+    protocol: ldap
+    ldap:
+      operation: search
+      scope: subtree
+      filter: "(uid=jdoe)"
+      attributes: ["uid", "cn", "mail", "memberOf"]
+    extract:
+      userDn: json.entries[0].dn
+    validate:
+      - response.status == 0
+      - json.count == 1
+
+  - name: verify_login
+    protocol: ldap
+    ldap:
+      operation: authenticate
+      user_dn: "${$context.userDn}"
+      password: "${USER_PASSWORD}"
+    validate:
+      - response.status == 0
+      - json.authenticated == true
+
+  - name: invalid_password_check
+    protocol: ldap
+    ldap:
+      operation: authenticate
+      user_dn: "${$context.userDn}"
+      password: "wrong-password"
+    expected_status: 49
+    validate:
+      - response.status == 49
+      - json.authenticated == false
+```
+
+`[PLANNED / NOT YET IMPLEMENTED]`: LDAP directory write operations (`add`, `create`, `modify`, `update`, `delete` fail explicitly with `"LDAP write operation '<op>' is not yet implemented"`).
 
 ## 8. Validation and Assertions
 

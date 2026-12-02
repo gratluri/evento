@@ -47,6 +47,7 @@ pub struct GrpcExecutor;
 
 #[async_trait]
 impl ProtocolExecutor for GrpcExecutor {
+    #[tracing::instrument(level = "debug", name = "evento.protocol.grpc", skip_all, fields(step_name = %step.name))]
     async fn execute(&self, step: &Step, ctx: &mut VuContext) -> Result<ProtocolResponse> {
         let grpc_defaults = ctx.grpc_defaults.clone();
         let raw_endpoint = step
@@ -113,6 +114,9 @@ impl ProtocolExecutor for GrpcExecutor {
             .map_err(|e| anyhow!("Failed to encode gRPC request message: {}", e))?;
 
         let mut merged_meta: HashMap<String, String> = HashMap::new();
+        for (k, v) in crate::telemetry::current_trace_headers() {
+            merged_meta.insert(k.to_ascii_lowercase(), v);
+        }
         if let Some(default_meta) = grpc_defaults.as_ref().and_then(|g| g.metadata.as_ref()) {
             for (k, v) in default_meta {
                 merged_meta.insert(k.trim().to_ascii_lowercase(), ctx.interpolate(v));

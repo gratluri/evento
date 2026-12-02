@@ -156,6 +156,10 @@ pub struct Config {
     /// Default settings applied to all `grpc` steps unless overridden on the step (§3.6).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub grpc: Option<GrpcDefaults>,
+
+    /// Default settings applied to all `ldap`/`ldaps` steps unless overridden on the step (§3.7).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ldap: Option<LdapDefaults>,
 }
 
 /// Ramp-up strategy (§3.2).
@@ -323,6 +327,11 @@ pub struct Step {
     /// Optional TLS/mTLS configuration for this gRPC step (§7.3).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tls: Option<GrpcTlsConfig>,
+
+    // --- LDAP / LDAPS Fields (§7.7) ---
+    /// Step-level LDAP operation configuration (`search`, `authenticate`, `bind`, `ping`, `noop`) (§7.7).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ldap: Option<LdapStepConfig>,
 
     // --- Database Fields (§7.4) ---
     /// Database connection URI (§7.4).
@@ -530,6 +539,98 @@ pub struct GrpcDefaults {
     pub tls: Option<GrpcTlsConfig>,
 }
 
+/// Shared default settings for `ldap` / `ldaps` steps configured under `config.ldap` (§3.7).
+#[derive(Debug, Deserialize, Serialize, Clone, Default, PartialEq, Eq)]
+pub struct LdapDefaults {
+    /// Default LDAP server URL (`ldap://localhost:389`, `ldaps://...`, or `ldap://noop`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+
+    /// Default bind Distinguished Name (service account).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bind_dn: Option<String>,
+
+    /// Default bind password (supports `${VAR}` / `${$context.*}` interpolation; redacted in traces).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bind_password: Option<String>,
+
+    /// Default base Distinguished Name for LDAP searches.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_dn: Option<String>,
+
+    /// Connection pool size for `deadpool` (default: 8 or `LDAP_POOL_SIZE`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pool_size: Option<usize>,
+
+    /// Connection and operation timeout string (e.g., `"10s"`, default from `LDAP_TIMEOUT_SECS`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<String>,
+
+    /// Disable TLS certificate verification (for self-signed local proxies only; default: false).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub no_tls_verify: Option<bool>,
+
+    /// Upgrade a plain `ldap://` connection via StartTLS.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub starttls: Option<bool>,
+}
+
+/// Per-step LDAP / LDAPS operation configuration (§7.7).
+#[derive(Debug, Deserialize, Serialize, Clone, Default, PartialEq, Eq)]
+pub struct LdapStepConfig {
+    /// LDAP operation: `search` (default), `authenticate`, `bind`, `ping`, or `noop`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub operation: Option<String>,
+
+    /// Base Distinguished Name for searches (overrides `config.ldap.base_dn`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_dn: Option<String>,
+
+    /// Search scope: `base`, `onelevel`, or `subtree` (default).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+
+    /// RFC 4515 LDAP search filter (e.g., `"(uid=jdoe)"`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub filter: Option<String>,
+
+    /// Optional list of attribute names to fetch during search.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attributes: Option<Vec<String>>,
+
+    /// User Distinguished Name for direct `authenticate` / `bind` checks.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_dn: Option<String>,
+
+    /// Password for `authenticate` / `bind` checks (redacted in traces).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
+
+    /// Optional service-account bind DN override for this step.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bind_dn: Option<String>,
+
+    /// Optional service-account bind password override for this step (redacted in traces).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bind_password: Option<String>,
+
+    /// Optional DN attribute name to read when `authenticate` uses a `filter` lookup.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dn_attribute: Option<String>,
+
+    /// Optional LDAP server-side paging page size.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub page_size: Option<u16>,
+
+    /// Override `config.ldap.no_tls_verify` for this step.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub no_tls_verify: Option<bool>,
+
+    /// Override `config.ldap.starttls` for this step.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub starttls: Option<bool>,
+}
+
 /// Represents expected HTTP status code(s) on a step (single code or list of codes).
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
 #[serde(untagged)]
@@ -593,6 +694,8 @@ pub struct InlineStepBody {
     pub descriptor_set: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tls: Option<GrpcTlsConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ldap: Option<LdapStepConfig>,
 }
 
 // =============================================================================

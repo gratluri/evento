@@ -46,6 +46,13 @@ enum Commands {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    let _telemetry_guard = evento::telemetry::init_telemetry(evento::telemetry::TelemetryConfig {
+        service_name: std::env::var("OTEL_SERVICE_NAME")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "evento-client".to_string()),
+        ..Default::default()
+    })?;
     let client = Client::new();
 
     match cli.command {

@@ -24,6 +24,8 @@ pub struct VuContext {
     pub variables: HashMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grpc_defaults: Option<crate::dsl::dsl_parser::GrpcDefaults>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ldap_defaults: Option<crate::dsl::dsl_parser::LdapDefaults>,
     #[serde(skip)]
     pub clients: ProtocolClients,
 }
@@ -152,6 +154,7 @@ impl VuContext {
             run_id,
             variables: HashMap::new(),
             grpc_defaults: None,
+            ldap_defaults: None,
             clients: ProtocolClients::default(),
         }
     }

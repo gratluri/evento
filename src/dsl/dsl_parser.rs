@@ -3,7 +3,11 @@
 // Covers all features specified in DSL_SPECIFICATION.md
 // =============================================================================
 
-use anyhow::{Context, Result};
+use crate::dsl::schema_check::{
+    find_unknown_module_keys_in_value, find_unknown_test_plan_keys_in_value,
+    parse_merged_yaml_value,
+};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
@@ -76,8 +80,15 @@ impl TestPlan {
     }
 
     pub fn from_yaml_str(yaml: &str) -> Result<Self> {
+        let raw =
+            parse_merged_yaml_value(yaml).with_context(|| "Failed to parse YAML test plan")?;
+        let unknown = find_unknown_test_plan_keys_in_value(&raw);
+        if !unknown.is_empty() {
+            let messages: Vec<String> = unknown.iter().map(ToString::to_string).collect();
+            bail!("{}", messages.join("; "));
+        }
         let plan: TestPlan =
-            serde_yaml::from_str(yaml).with_context(|| "Failed to parse YAML test plan")?;
+            serde_yaml::from_value(raw).with_context(|| "Failed to parse YAML test plan")?;
         Ok(plan)
     }
 }
@@ -152,6 +163,10 @@ pub struct Config {
     /// Whether HTTP status >= 400 fails steps by default when no status assertion is set (default: true).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fail_on_http_error: Option<bool>,
+
+    /// Fail steps cleanly if any `${...}` interpolation expression remains unresolved (default: false).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub strict_variables: Option<bool>,
 
     /// Default settings applied to all `grpc` steps unless overridden on the step (§3.6).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -432,6 +447,53 @@ pub struct Step {
     /// when the target service is unavailable or when running in mock mode.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mock: Option<MockConfig>,
+
+    /// Non-blocking sleep step configuration (§5.7).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delay: Option<DelayConfig>,
+
+    /// Bounded conditional polling loop configuration (§5.8).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub poll: Option<PollConfig>,
+}
+
+/// Non-blocking delay configuration (§5.7).
+///
+/// Accepts either a plain duration string (`"250ms"`, `"2s"`, or `"${wait}"`)
+/// or a structured object (`duration` or `min`/`max` + optional `jitter`).
+#[derive(Debug, Deserialize, Serialize, Clone)]
+#[serde(untagged)]
+pub enum DelayConfig {
+    Duration(String),
+    Structured(DelayStructuredConfig),
+}
+
+/// Structured delay parameters supporting uniform ranges and additive jitter.
+#[derive(Debug, Deserialize, Serialize, Clone)]
+pub struct DelayStructuredConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duration: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub jitter: Option<f64>,
+}
+
+/// Bounded conditional polling configuration (§5.8).
+#[derive(Debug, Deserialize, Serialize, Clone)]
+pub struct PollConfig {
+    pub interval: String,
+    pub within: String,
+    pub max_attempts: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backoff: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_interval: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub jitter: Option<f64>,
+    pub until: Vec<String>,
 }
 
 // =============================================================================
@@ -813,6 +875,8 @@ pub struct BusinessRule {
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub threshold: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub operator: Option<String>,
     pub actual: String,
 }
 
@@ -992,8 +1056,14 @@ pub struct ModuleDefinition {
 
 impl ModuleDefinition {
     pub fn from_yaml_str(yaml: &str) -> Result<Self> {
+        let raw = parse_merged_yaml_value(yaml).with_context(|| "Failed to parse module YAML")?;
+        let unknown = find_unknown_module_keys_in_value(&raw);
+        if !unknown.is_empty() {
+            let messages: Vec<String> = unknown.iter().map(ToString::to_string).collect();
+            bail!("{}", messages.join("; "));
+        }
         let module: ModuleDefinition =
-            serde_yaml::from_str(yaml).with_context(|| "Failed to parse module YAML")?;
+            serde_yaml::from_value(raw).with_context(|| "Failed to parse module YAML")?;
         Ok(module)
     }
 }

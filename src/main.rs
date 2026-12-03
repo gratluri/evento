@@ -5,11 +5,11 @@ use dsl::dsl_parser::TestPlan;
 use engine::compiler::Compiler;
 use engine::config::StorageConfig;
 use engine::manager::RunManager;
-use engine::state::{RunState, StepResult};
+use engine::state::{RunOperationalStats, RunState, StepResult};
 use engine::storage::postgres_store::PostgresStore;
 use engine::storage::sled_store::SledStore;
 use mcp::server::{McpBackend, McpServer, McpTransport, validate_dsl_payload};
-use metrics::summarize_results;
+use metrics::summarize_results_with_meta;
 use std::fs;
 use std::process;
 use std::sync::Arc;
@@ -76,9 +76,13 @@ async fn main() -> Result<()> {
             plan,
             format,
             data_dir,
+            strict_vars,
         } => {
             let test_plan = TestPlan::from_file(&plan)?;
-            let exec_plan = Compiler::compile(&test_plan)?;
+            let mut exec_plan = Compiler::compile(&test_plan)?;
+            if strict_vars {
+                exec_plan.config.strict_variables = true;
+            }
             let run_id = exec_plan.run_id.clone();
             let namespace = exec_plan.namespace.clone();
 
@@ -104,15 +108,19 @@ async fn main() -> Result<()> {
                 .unwrap_or_else(|| "\"Unknown\"".to_string());
             let run_state: RunState =
                 serde_json::from_str(&raw_state).unwrap_or(RunState::Failed(raw_state));
+            let meta_opt: Option<RunOperationalStats> = store
+                .get_run_meta(&run_id)?
+                .and_then(|raw| serde_json::from_str(&raw).ok());
             let parsed_results: Vec<StepResult> = store
                 .get_run_results(&run_id)?
                 .into_iter()
                 .filter_map(|r| serde_json::from_str(&r).ok())
                 .collect();
-            let summary = summarize_results(&parsed_results);
+            let summary = summarize_results_with_meta(&parsed_results, meta_opt.as_ref());
 
-            let failed =
-                summary.unrecovered_failures > 0 || matches!(run_state, RunState::Failed(_));
+            let failed = matches!(run_state, RunState::Failed(_))
+                || summary.business_rules.iter().any(|r| !r.passed)
+                || (summary.business_rules.is_empty() && summary.unrecovered_failures > 0);
 
             match format {
                 OutputFormat::Json => {
@@ -120,6 +128,11 @@ async fn main() -> Result<()> {
                         "run_id": run_id,
                         "namespace": namespace,
                         "state": run_state,
+                        "started_at": summary.started_at,
+                        "completed_at": summary.completed_at,
+                        "elapsed_ms": summary.elapsed_ms,
+                        "resources": summary.resources,
+                        "vu_stats": summary.vu_stats,
                         "summary": summary,
                         "results": parsed_results,
                     });
@@ -129,6 +142,13 @@ async fn main() -> Result<()> {
                     println!("Run ID:    {}", run_id);
                     println!("Namespace: {}", namespace);
                     println!("State:     {:?}", run_state);
+                    if let Some(elapsed) = summary.elapsed_ms {
+                        println!(
+                            "Duration:  {}ms (throughput={:.2} steps/sec)",
+                            elapsed,
+                            summary.throughput_steps_per_sec.unwrap_or(0.0)
+                        );
+                    }
                     println!(
                         "Steps:     {} total | {} passed | {} failed ({} unrecovered, {:.1}% attempt error rate)",
                         summary.total_steps,
@@ -146,6 +166,44 @@ async fn main() -> Result<()> {
                         summary.p99_latency_ms,
                         summary.max_latency_ms
                     );
+                    if let Some(res) = &summary.resources {
+                        println!(
+                            "Resources: cpu avg={:.1}% peak={:.1}% | rss avg={:.1}MB peak={:.1}MB | net rx={}B tx={}B",
+                            res.avg_cpu_pct,
+                            res.peak_cpu_pct,
+                            res.avg_rss_mb,
+                            res.peak_rss_mb,
+                            res.net_rx_bytes,
+                            res.net_tx_bytes
+                        );
+                    }
+                    if !summary.custom_metrics.is_empty() {
+                        println!("Custom Metrics:");
+                        for cm in &summary.custom_metrics {
+                            println!(
+                                "  - {}: count={} sum={:.2} avg={:.4} min={:.2} max={:.2}",
+                                cm.name, cm.count, cm.sum, cm.avg, cm.min, cm.max
+                            );
+                        }
+                    }
+                    if !summary.business_rules.is_empty() {
+                        println!("Business Rules:");
+                        for br in &summary.business_rules {
+                            let status = if br.passed { "PASS" } else { "FAIL" };
+                            println!(
+                                "  - [{}] {} (actual={:?}, op={:?}, threshold={:?}{})",
+                                status,
+                                br.name,
+                                br.actual_value,
+                                br.operator,
+                                br.threshold,
+                                br.error
+                                    .as_deref()
+                                    .map(|e| format!(", error={e}"))
+                                    .unwrap_or_default()
+                            );
+                        }
+                    }
                     if !summary.failures.is_empty() {
                         println!("Failures:");
                         for f in &summary.failures {

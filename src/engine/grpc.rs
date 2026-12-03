@@ -105,7 +105,7 @@ impl ProtocolExecutor for GrpcExecutor {
             Some(msg_yaml) => {
                 let raw_json = serde_json::to_value(msg_yaml)
                     .context("Failed to convert gRPC message YAML to JSON")?;
-                interpolate_json(&raw_json, ctx)
+                ctx.interpolate_json_value(&raw_json, &HashMap::new())
             }
             None => serde_json::json!({}),
         };
@@ -348,23 +348,6 @@ fn extract_metadata_headers(meta: &tonic::metadata::MetadataMap) -> HashMap<Stri
         }
     }
     map
-}
-
-fn interpolate_json(val: &serde_json::Value, ctx: &VuContext) -> serde_json::Value {
-    match val {
-        serde_json::Value::String(s) => serde_json::Value::String(ctx.interpolate(s)),
-        serde_json::Value::Array(arr) => {
-            serde_json::Value::Array(arr.iter().map(|v| interpolate_json(v, ctx)).collect())
-        }
-        serde_json::Value::Object(obj) => {
-            let mut out = serde_json::Map::new();
-            for (k, v) in obj {
-                out.insert(k.clone(), interpolate_json(v, ctx));
-            }
-            serde_json::Value::Object(out)
-        }
-        other => other.clone(),
-    }
 }
 
 async fn resolve_descriptor_pool(

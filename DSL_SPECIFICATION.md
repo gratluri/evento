@@ -59,15 +59,19 @@ An eDSL document is structured around several distinct top-level keys. A complet
 *   `validation` (object, OPTIONAL): Global business rule assertions evaluated at the end of the scenario.
 *   `outputs` (list of objects, OPTIONAL): Result formatting and export destinations.
 
-### 2.3 Metadata and Annotations
+### 2.3 Metadata, Strict Schema Keys, and Extensions
 
-Metadata provides contextual information without affecting the execution semantics. 
+Metadata provides contextual information without affecting the execution semantics.
 
 *   `author`: The human or agent creator.
 *   `created`: An ISO-8601 timestamp.
 *   `tags`: A list of strings used for filtering test executions.
 
-Implementations MUST ignore unrecognized top-level keys, allowing for custom tooling extensions without breaking test execution.
+**Strict Schema Key Validation & Extension Keys:**
+
+1. All eDSL schema objects (`TestPlan`, `config`, `ramp_up`, `metadata`, `data_sources`, `functions`, `scenario` steps, `do`, `parallel`, `loop`, `retry`, `within`, `track_metric`, `transform`, `grpc`, `tls`, `ldap`, `mock`, `validation`, `outputs`, and `ModuleDefinition`) MUST reject unrecognized schema keys with spelling suggestions (`did you mean '...'?`) during `validate`, `validate_dsl`, `TestPlan::from_yaml_str`, and execution entrypoints (`evento run`, `POST /api/v1/tests/run`, `run_test`).
+2. Custom extension keys prefixed with `x-` (e.g., `x-owner`, `x-jira`, `x-common-headers`) and YAML merge keys (`<<: *anchor`) are allowed at any schema object level and ignored by schema key validation (though merged anchors are still validated where merged into schema objects).
+3. Application data maps accept arbitrary keys without restriction: `headers`, `params`/`query_params`, `body`, `message`, `expect`, `extract`, `with`, `metadata` on steps and `config.grpc.metadata`, `data_sources[].fields`, `track_metric.dimensions`, `transform[].params`, `mock.response.{headers,body,message,rows}`, `mock.request_schema`, and `mock.response_schema`.
 
 ---
 
@@ -104,11 +108,18 @@ config:
 
 For load and stress testing, the framework spawns isolated execution contexts known as Virtual Users (VUs).
 
-*   `virtual_users` (integer, default: 1): The maximum number of concurrent executions.
-*   `ramp_up` (object or duration string): The strategy for spinning up VUs to the target number.
+*   `virtual_users` (integer, default: 1, must be `>= 1`): The maximum number of concurrent executions.
+*   `ramp_up` (object or duration string): The strategy for staggering VU startup before steady-state load.
     *   If specified as a string (e.g., `"30s"`), a default `linear` strategy is used over that duration.
-    *   If specified as an object, it supports different pluggable strategies: `linear`, `step`, `normal_distribution`, and custom plugins.
-*   `duration` (duration string): The total time the test will run. If omitted, the scenario executes exactly once per VU.
+    *   If specified as an object `{ strategy, duration, steps? }`, supported strategies are:
+        *   `linear`: Evenly spaces VU launches across `[0, ramp_up.duration]` (`vu_0` starts at `t=0`, last VU at `ramp_up.duration`).
+        *   `step`: Groups VUs into `steps` batches (default `min(virtual_users, 5)`) evenly spaced across `[0, ramp_up.duration]`.
+        *   `normal_distribution`: Spaces VU launches densely around the midpoint of `ramp_up.duration` using symmetric inverse-normal quantiles across `[0, ramp_up.duration]`.
+        *   Custom plugin strategies: `[PLANNED / NOT YET IMPLEMENTED]`.
+*   `duration` (duration string): Steady-state load duration starting *after* `ramp_up` completes (`steady_state_deadline = t0 + ramp_up + duration`).
+    *   If omitted, each VU executes the scenario once (`iteration: 0`) and exits.
+    *   If set, each VU loops the scenario until `steady_state_deadline` expires, stopping immediately at `steady_state_deadline` even if an iteration is in progress (cancelling any in-flight step and pending async tasks cleanly and marking the VU `Completed`), and resets `VuContext.variables`, HTTP cookies, and per-VU mock call counters between iterations while keeping HTTP/gRPC/DB/Kafka connection pools warm.
+    *   During a `duration` run, an unrecovered step failure (no `on_failure` transition after retries) records the failure, aborts the current iteration, resets context, and continues looping until `steady_state_deadline`; the VU and run are marked `Failed` at completion if any unrecovered failures occurred.
 
 ```yaml
 config:
@@ -124,15 +135,24 @@ config:
 
 Global safety rails MUST be defined to prevent runaway processes.
 
-*   `timeout` (duration string, default: "1m"): The maximum allowed time for the entire scenario to complete. If a scenario exceeds this duration, the Manager MUST terminate it and mark the execution as a failure (Timeout).
+*   `timeout` (duration string): The hard wall-clock ceiling for the run (`default: "1m"` for single-shot runs).
+    *   When `duration` or `ramp_up` is configured and `timeout` is omitted, `timeout` auto-extends to `ramp_up + duration + max(2 * step_timeout, 30s)` so the steady-state window runs cleanly inside the safety ceiling.
+    *   If an explicit `timeout` is shorter than `ramp_up + duration`, compilation rejects the plan loudly.
+    *   If a VU exceeds `timeout` (either during ramp-up wait or mid-iteration), the Manager terminates that VU and marks it `TimedOut` (`RunState::Failed`).
 *   `step_timeout` (duration string, default: "10s"): The default timeout for individual steps if not explicitly defined within the step itself.
 
-### 3.5 HTTP Error Handling & Tracing Controls
+### 3.5 HTTP Error Handling, Variable Strictness & Tracing Controls
 
 *   `fail_on_http_error` (boolean, default: `true`): When `true`, HTTP status codes `>= 400` fail the step unless the step defines `expected_status`, `fail_on_http_error: false`, or a `response.status` rule in `validate`.
+*   `strict_variables` (boolean, default: `false`): When `true`, fails steps cleanly before any wire request is sent (and fails `data_sources` loading prior to VU launch) if any `${...}` interpolation expression remains unresolved, cannot evaluate its generator, or is empty (`${}`).
+    *   Can also be enabled or overridden per execution via CLI (`evento run --strict-vars`), REST `POST /api/v1/tests/run` (`strict_variables: true`/`false`), or MCP `run_test` (`strict_variables: true`/`false`).
+    *   Validates request/protocol fields (`endpoint`, `method`, `connection`, `topic`, `service`, `query`, `params` keys and values, `headers`, `metadata`, `body`, `message`, `proto`, `proto_includes`, `descriptor_set`, `tls`, `ldap`), inherited `config.grpc`/`config.ldap` defaults, `mock` latency/headers/body/message/rows, `loop.from`/`loop.count`, `data_sources`, and post-extraction `validate` and `track_metric` expressions. Raw Rhai `script` blocks are excluded because Rhai uses `${...}` natively inside backtick strings.
+    *   Use `$${literal}` to emit a literal `${literal}` string without triggering an unresolved-variable error.
+    *   Defined context variables or JSON fields whose value is `""` (empty string) or `null` count as resolved and do not trigger an error.
+    *   Strict unresolved-variable step failures fail fast without consuming `retry` attempts while still honoring `on_failure` branching.
 *   `trace_mode` (enum): Controls per-step `request`/`response` payload capture in results.
-    *   `full` (default when `virtual_users <= 5`): Captures redacted request/response headers and full bodies on all steps.
-    *   `failures_only` (default when `virtual_users > 5`): Captures request/response payloads only on failed steps.
+    *   `full` (default when `virtual_users <= 5` and `config.duration` is omitted): Captures redacted request/response headers and bodies (masking sensitive JSON keys as `"[REDACTED]"`).
+    *   `failures_only` (default when `virtual_users > 5` or `config.duration` is set): Captures request/response payloads only on failed steps.
     *   `off`: Omits request/response payloads from step results.
 
 ### 3.6 gRPC Defaults (`config.grpc`)
@@ -194,7 +214,7 @@ eDSL integrates deeply with a faker library for generating synthetic data. In an
 
 ### 4.2 Database and External File Feeds
 
-eDSL supports extracting data feeds directly from databases, CSVs, and JSON files prior to execution. These feeds are globally accessible across all VUs.
+eDSL supports loading data feeds from Postgres databases, RFC-4180 CSV files, and JSON files (arrays of objects, single objects, or NDJSON) prior to VU launch. If any file is missing/empty or a database is unreachable, the run fails loudly (`RunState::Failed`) before spawning VUs.
 
 ```yaml
 data_sources:
@@ -207,13 +227,14 @@ data_sources:
 ```
 
 *   `source` (enum): Specifies the feed type (`database`, `csv`, `json`).
-*   `connection`: URI string pointing to the data source.
-*   `query` or `path`: The query string or file path to fetch the data.
-*   `sampling`: Determines how records are handed out to VUs.
+*   `connection`: URI string pointing to the Postgres data source (supports `${ENV_VAR}` interpolation).
+*   `query` or `path`: SQL query string or file path (supports `${ENV_VAR}` interpolation).
+*   `sampling`: Determines how records are handed out per VU iteration (`sequential` default, `random`, or `shuffle`; `sequential` and `shuffle` wrap around cleanly on dataset exhaustion, re-shuffling each cycle).
+*   **Namespaced Variable Seeding & Redaction:** Each VU draws a fresh row on iteration `0` and at every subsequent iteration boundary into namespaced context variables `<name>.<column>` and `<name>` (full JSON row string). Both namespaced sensitive keys (e.g., `customers.password`) and nested sensitive JSON keys inside `<name>` are automatically redacted as `"[REDACTED]"` in traces and `context_before`/`context_after` snapshots (which power the Admin UI `Initial VU Variables` panel).
 
 ### 4.3 Referential Integrity across Data Sources
 
-To simulate accurate transactional behavior, synthetic generated data MAY reference external data sources to maintain referential integrity.
+To simulate accurate transactional behavior, synthetic `faker` sources MAY reference previously declared data sources to maintain referential integrity within the same VU iteration.
 
 ```yaml
 data_sources:
@@ -224,7 +245,7 @@ data_sources:
       customerEmail: from_source(customers.email)
       amount: decimal(10, 1000)
 ```
-In the example above, `fake_orders.customerEmail` is constrained to draw only from the `email` column fetched by the `customers` data source.
+In the example above, `fake_orders.customerEmail` draws directly from the `email` field sampled for `customers` in that iteration (`${$fake_orders.customerEmail}`). Shorthand generators (`uuid`, `username`, `email`, `name`, `iso8601`, `int(min, max)`, `decimal(min, max)`) and `${$faker.*}` / `${$random.*}` expressions are supported.
 
 ---
 
@@ -326,29 +347,47 @@ retry:
 
 *   `retry_on` (list of integers, OPTIONAL): Restricts HTTP retries to the specified status codes (transport/timeout errors always retry). When omitted, any failed attempt is retried up to `max_attempts`.
 
-### 5.7 Delays and Conditional Polling (`delay`, `poll`) `[PLANNED / NOT YET IMPLEMENTED]`
+### 5.7 Non-Blocking Delay Steps (`delay`)
 
-For asynchronous workflows (such as waiting for a Temporal workflow state transition before sending a signal), eDSL plans non-blocking async timers via `delay` and conditional `poll` blocks. Both constructs yield the Tokio task via `tokio::time::sleep` without holding OS threads.
+Steps MAY pause non-blockingly using Tokio async timers (`tokio::time::sleep`) without occupying OS threads.
 
-> **CAUTION:** Never poll without a `within` timeout and `max_attempts` cap, or stuck workflows will exhaust Sled storage, target connections, and `RunLimiter` VU permits.
+*   **Fixed / Templated String:** `delay: 250ms` or `delay: "${wait_ms}"`.
+*   **Structured Range / Jitter:** Specify either `duration` OR `min` and `max` (uniformly sampled), with optional additive `jitter` (`0.0` to `1.0`).
+
+```yaml
+- name: pause_before_check
+  delay:
+    min: 100ms
+    max: 250ms
+    jitter: 0.25
+```
+
+### 5.8 Conditional Polling (`poll` / `until`)
+
+For asynchronous state-machine workflows (such as waiting for a Temporal workflow state transition before sending a signal), steps MAY define a bounded `poll` block. Polling executes non-blocking async sleeps between attempts and evaluates `poll.until` expressions after extraction.
+
+> **CAUTION:** `poll` enforces a mandatory `interval >= 100ms` floor, a non-zero `within` ceiling, and a `max_attempts >= 1` hard cap so stalled workflows cannot exhaust Sled storage, target connections, or `RunLimiter` VU permits.
 
 ```yaml
 - name: wait_for_payment_completed
   poll:
-    interval: 500ms # Minimum recommended floor: 100ms (with optional jitter/backoff)
-    within: 30s # Bounded by config.timeout
-    max_attempts: 60 # Hard cap on poll iterations
+    interval: 150ms        # Required, >= 100ms floor
+    within: 30s            # Required hard time ceiling
+    max_attempts: 40       # Required hard attempt cap
+    backoff: exponential   # Optional: 'constant' (default), 'linear', or 'exponential'
+    max_interval: 2s       # Optional backoff cap (default: 30s)
+    jitter: 0.2            # Optional additive jitter factor (0.0 ..= 1.0)
     until:
-      - json.status == "PAYMENT_COMPLETED"
+      - response.status == 200 && json.status == "PAYMENT_COMPLETED"
   protocol: http
   endpoint: "http://localhost:8081/api/orders/${$context.workflowId}/status"
   method: GET
+  extract:
+    paymentTxId: json.txId
 ```
 
-Implementation guardrails for `poll`:
-*   Enforce a minimum `interval` floor (e.g., `50ms`–`100ms`) and bound `within` by `config.timeout`.
-*   Persist only the final `poll` `StepResult` (with total attempt count) to Sled instead of every intermediate poll attempt.
-*   Support optional exponential backoff and jitter on `interval` for high-VU load runs.
+*   **Transient Poll Continuation:** Non-2xx HTTP statuses and transient transport errors continue polling until `poll.until` is satisfied or `within` / `max_attempts` expires. Deterministic strict-variable or `poll.until` expression/regex errors fail fast immediately.
+*   **Final-Result-Only Sled Persistence:** Only the final `StepResult` (either the winning satisfied attempt or the exhausted final attempt, with `retry_attempt` set to the total attempts executed and `latency_ms` equal to total elapsed poll duration) is written to Sled. Both `poll` and `delay` honor cancellation and `config.duration` deadlines promptly.
 
 ## 6. State and Context Management
 
@@ -390,7 +429,7 @@ Supported extraction paths:
 
 In the current runtime, `VuContext` stores context entries as strings; Rhai arrays and maps assigned to `context.*` are serialized as JSON strings so `loop` (`over`/`from`) and nested `${$item.field}` interpolation work seamlessly. Inside Rhai scripts, extracted statuses and numbers are strings (for example, `context.httpStatus != "404"`).
 
-To inject variables into URLs, `params`, headers, and bodies, eDSL supports `${$context.var}`, `${$var}`, `${var}`, and nested JSON paths like `${$selected_product.id}`.
+To inject variables into URLs, `params`, headers, and bodies, eDSL supports `${$context.var}`, `${$var}`, `${var}`, and nested JSON paths like `${$selected_product.id}`. Use `$${literal}` to emit a literal `${literal}` token; enable `config.strict_variables: true` (or `--strict-vars`) to fail fast whenever any `${...}` placeholder cannot be resolved (§3.5).
 
 ```yaml
 headers:
@@ -817,18 +856,25 @@ Assertions verify that the system under test behaves correctly. eDSL allows asse
 
 ### 8.1 Protocol-Level Validation
 
-Every step MAY contain a `validate` list containing boolean expressions. Supported operators: `==`, `!=`, `>=`, `<=`, `>`, `<`, `contains`, `in [...]`, and `exists`.
+Every step MAY contain a `validate` list containing boolean expressions evaluated left-to-right with standard precedence (`||` lowest, then `&&`, unary `!`, and parentheses `(...)`).
+
+*   **Supported Atomic Operators:** `==`, `!=`, `>=`, `<=`, `>`, `<`, `contains`, `!contains`, `in [...]`, `!in [...]`, `exists`, `!exists`, `=~`, `!~`, and bare boolean paths (`json.approved`, `!json.blocked`).
+
+CAUTION: Quote any `validate` string that begins with `!` in YAML (for example, `"- '!(json.status == \"failed\")'"` or `"- '!json.blocked'"`), because YAML treats an unquoted leading `!` as a custom YAML tag.
+*   **Regex Matching (`=~` / `!~`):** Accepts quoted regex strings (`"^ORD-[0-9]+$"`) or `/pattern/flags` literals (`/^ord-\d+$/i`, supporting `i`, `m`, `s`, `u`, `x` flags and `\/` escapes) using the linear-time `regex` engine.
+*   **Explicit `null` vs Key Presence:** Unquoted `null` matches both explicit JSON `null` and omitted JSON keys for `== null`, `!= null`, and `in [null, ...]` (quoted `"null"` matches only the literal string `"null"`). Use `exists` / `!exists` when asserting explicit key presence regardless of value (`{"k": null}` satisfies `exists`, `{}` does not).
+*   **Compile-Time & Fail-Loud Validation:** Syntax errors and static regex patterns are validated during compilation (`Compiler::compile` / `evento validate`), and dynamic expression/regex errors fail the step loudly without inverting under `!`.
 
 ```yaml
 validate:
-  - response.status == 200
-  - response.status in [400, 404]
-  - response.time < 500ms
-  - header['X-Idempotency-Key'] exists
-  - json.errorCode in ["ERR_NOT_FOUND", "ERR_GONE"]
+  - response.status == 200 || response.status == 201
+  - (response.status == 404 || response.status == 410) && json.transactionId == null
+  - response.time < 500ms && !(json.status == "failed")
+  - header['X-Idempotency-Key'] exists && json.traceId =~ /^tr-[a-f0-9]{8}$/i
+  - json.errorCode !in ["FATAL", "CORRUPT"] && json.message !contains "exception"
 ```
 
-When a step includes a `response.status` (or `response.status_code`) rule in `validate`, HTTP `4xx`/`5xx` responses are evaluated against `validate` instead of failing automatically with `Protocol Error`. If any expression in the `validate` list evaluates to `false`, the step is marked as failed.
+When any `validate` rule references `response.status` (or `response.status_code`) outside string/regex literals — including inside compound expressions — HTTP `4xx`/`5xx` responses are evaluated against `validate` instead of failing automatically with `Protocol Error`. If any expression in the `validate` list evaluates to `false` or raises a syntax/regex error, the step is marked as failed.
 
 ### 8.2 Business Rule Validation
 
@@ -840,15 +886,24 @@ validate:
   - json.amount == "${$context.expectedAmount}"
 ```
 
-`[PLANNED / NOT YET IMPLEMENTED]`: Inline `json.parse(response.body)` calls inside `validate` and top-level `validation.business_rules` evaluation at scenario completion.
+`[PLANNED / NOT YET IMPLEMENTED]`: Inline `json.parse(response.body)` calls inside `validate` (use `json.<path>` instead).
+
+Top-level `validation.business_rules` are evaluated via a sandboxed Rhai expression engine upon run completion against built-in telemetry and custom `track_metric` aggregates:
 
 ```yaml
 validation:
   business_rules:
     - name: order_completion_rate
+      operator: ">=" # Optional: >= (default), <=, >, <, ==, !=
       threshold: 0.95
       actual: "${$metrics.completed_orders / metrics.total_orders}"
+    - name: latency_sla
+      actual: "metrics.avg_latency_ms <= 500.0" # Boolean form when threshold is omitted
 ```
+
+*   **Built-in `metrics.*` fields:** `total_steps`, `passed_steps`, `failed_steps`, `unrecovered_failures`, `error_rate`, `success_rate`, `min_latency_ms`, `avg_latency_ms`, `p50_latency_ms`, `p95_latency_ms`, `p99_latency_ms`, `max_latency_ms`, `elapsed_ms`, `throughput_steps_per_sec` (all exposed as floats so division never truncates).
+*   **Custom `metrics.<name>` fields:** Boolean `track_metric` rules default bare `metrics.<name>` to `avg` (`0.0..1.0` approval rate); numeric `track_metric` rules default bare `metrics.<name>` to `sum`. Every tracked metric also exposes `<name>_count`, `<name>_sum`, `<name>_avg`, `<name>_rate`, `<name>_min`, and `<name>_max`.
+*   **Duration Load Test SLA Gate:** When a `config.duration` test defines `validation.business_rules`, passing all `business_rules` (along with no hard VU timeouts/panics) determines `RunState::Completed` vs `RunState::Failed`. When `business_rules` are omitted, any unrecovered step failure marks the run `Failed`.
 
 ### 8.3 Temporal Assertions
 
@@ -893,7 +948,12 @@ For complex decision-making, data seeding, or custom assertions, eDSL executes s
     }
 ```
 
-The Rhai runtime executes within strict sandbox limits (`max_operations: 100_000`, `max_call_levels: 32`, `max_string_size: 1_048_576`, `max_array_size: 10_000`, `max_map_size: 10_000`) and passes `context` as a map of string values.
+The Rhai runtime executes within strict sandbox limits (`max_operations: 100_000`, `max_call_levels: 32`, `max_string_size: 1_048_576`, `max_array_size: 10_000`, `max_map_size: 10_000`) and exposes two synchronized context maps plus built-in type helpers:
+
+*   `context`: Backward-compatible map of stringified values (`context.responseStatus == "404"`). Writing numbers, booleans, arrays, or maps into `context` preserves their lossless JSON types underneath.
+*   `typed`: Native-typed map backed by lossless `serde_json::Value` storage from `extract`, `data_sources`, `loop` items, and `script` assignments (`typed.responseStatus == 404`, `typed.item.amount == 1000.01`, `typed.accounts.len() == 3`), while preserving leading-zero strings (e.g., `"00123"`).
+*   **Type Helpers:** `as_int(v)`, `as_float(v)`, `as_bool(v)`, `as_str(v)`, and `as_json(v)` convert values explicitly across strings and native Rhai types; `parse_int(n)` and `parse_float(f)` also accept numeric arguments idempotently.
+*   **Lossless JSON / gRPC Body Interpolation:** Standalone placeholders (`amount: "${$item.amount}"`, `active: "${$item.active}"`) emit the stored JSON type without string quoting, whereas embedded templates (`"Order ${$item.id}: ${$item.note}"`) stringify and properly escape JSON strings.
 
 `[PLANNED / NOT YET IMPLEMENTED]`: External `runtime: python` and `wasm` script runtimes.
 
@@ -956,7 +1016,8 @@ track_metric:
     customer_tier: context.customer.tier
 ```
 
-This enables the aggregation of business success rates sliced by dynamic dimensions.
+*   `value` supports boolean comparison expressions (e.g., `json.parse(response.body).status == "approved"` or `response.status == 200`, recorded as `1.0`/`0.0` boolean samples), numeric response/request/context paths (`json.amount`, `response.latency_ms`, `context.order_total`, literals), or `${...}` templates.
+*   `dimensions` resolves `request.body.<path>`, `request.headers.<name>`, `json.<path>`, `context.<var>` / `$context.<var>`, `${...}` templates, and literals per step, redacting sensitive dimension keys before persistence. `RunSummary.custom_metrics` aggregates overall counts/sums/averages/min/max plus per-dimension slices (`by_dimension`).
 
 ### 10.3 Metric Exporting
 

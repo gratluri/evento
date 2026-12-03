@@ -1,10 +1,20 @@
-use crate::engine::state::{ExecutionPlan, RunState, StepResult};
+use crate::engine::data_source::DataSourceRegistry;
+use crate::engine::state::{
+    CompiledRampUp, ExecutionPlan, RampUpStrategy, ResourceUsageStats, RunOperationalStats,
+    RunState, StepResult, StepStatus, VuStats,
+};
 use crate::engine::storage::AnalyticsStore;
 use crate::engine::storage::postgres_store::PostgresStore;
 use crate::engine::storage::sled_store::SledStore;
 use crate::engine::worker::VuWorker;
+use crate::metrics::{evaluate_business_rules, summarize_results_with_meta};
 use anyhow::Result;
+use chrono::{DateTime, Utc};
+use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
+use sysinfo::{Networks, Pid, System, get_current_pid};
+use tokio::sync::watch;
 use tokio::task;
 use tracing::{Instrument as _, info, warn};
 use uuid::Uuid;
@@ -13,6 +23,191 @@ pub struct RunManager {
     pub plan: Arc<ExecutionPlan>,
     pub store: Arc<SledStore>,
     pub postgres: Option<Arc<PostgresStore>>,
+}
+
+struct VuRunOutcome {
+    vu_id: u32,
+    state: String,
+    started_at: DateTime<Utc>,
+    completed_at: DateTime<Utc>,
+    elapsed_ms: u64,
+    error_msg: Option<String>,
+    is_hard_error: bool,
+}
+
+struct ResourceSamplerHandle {
+    stop_tx: watch::Sender<bool>,
+    join_handle: task::JoinHandle<ResourceUsageStats>,
+}
+
+impl ResourceSamplerHandle {
+    fn start(sample_interval: Duration) -> Self {
+        let (stop_tx, mut stop_rx) = watch::channel(false);
+        let join_handle = task::spawn(async move {
+            let pid = get_current_pid().ok();
+            let mut sys = System::new();
+            let mut networks = Networks::new_with_refreshed_list();
+            let mut acc = ResourceAccumulator::default();
+
+            // Capture baseline resource reading at run start without pre-run network totals.
+            acc.record(&mut sys, pid, None);
+
+            let mut ticker = tokio::time::interval(sample_interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            // Consume initial immediate tick so the next tick occurs after `sample_interval`.
+            ticker.tick().await;
+
+            loop {
+                tokio::select! {
+                    changed = stop_rx.changed() => {
+                        if changed.is_err() || *stop_rx.borrow() {
+                            acc.record(&mut sys, pid, Some(&mut networks));
+                            break;
+                        }
+                    }
+                    _ = ticker.tick() => {
+                        acc.record(&mut sys, pid, Some(&mut networks));
+                    }
+                }
+            }
+
+            acc.finish()
+        });
+
+        Self {
+            stop_tx,
+            join_handle,
+        }
+    }
+
+    async fn stop(self) -> ResourceUsageStats {
+        let _ = self.stop_tx.send(true);
+        self.join_handle.await.unwrap_or_default()
+    }
+}
+
+#[derive(Default)]
+struct ResourceAccumulator {
+    cpu_sum: f64,
+    peak_cpu_pct: f64,
+    rss_sum_mb: f64,
+    peak_rss_mb: f64,
+    net_rx_bytes: u64,
+    net_tx_bytes: u64,
+    samples: usize,
+}
+
+impl ResourceAccumulator {
+    fn record(&mut self, sys: &mut System, pid: Option<Pid>, networks: Option<&mut Networks>) {
+        sys.refresh_cpu_usage();
+        sys.refresh_memory();
+
+        let (cpu_pct, rss_mb) = if let Some(p) = pid
+            && sys.refresh_process(p)
+            && let Some(proc_info) = sys.process(p)
+        {
+            let cpu = f64::from(proc_info.cpu_usage());
+            let rss = proc_info.memory() as f64 / (1024.0 * 1024.0);
+            (cpu, rss)
+        } else {
+            let cpu = f64::from(sys.global_cpu_info().cpu_usage());
+            let rss = sys.used_memory() as f64 / (1024.0 * 1024.0);
+            (cpu, rss)
+        };
+
+        let safe_cpu = if cpu_pct.is_finite() && cpu_pct >= 0.0 {
+            cpu_pct
+        } else {
+            0.0
+        };
+        let safe_rss = if rss_mb.is_finite() && rss_mb >= 0.0 {
+            rss_mb
+        } else {
+            0.0
+        };
+
+        self.cpu_sum += safe_cpu;
+        self.peak_cpu_pct = self.peak_cpu_pct.max(safe_cpu);
+        self.rss_sum_mb += safe_rss;
+        self.peak_rss_mb = self.peak_rss_mb.max(safe_rss);
+        self.samples += 1;
+
+        if let Some(nets) = networks {
+            nets.refresh();
+            for data in nets.values() {
+                self.net_rx_bytes = self.net_rx_bytes.saturating_add(data.received());
+                self.net_tx_bytes = self.net_tx_bytes.saturating_add(data.transmitted());
+            }
+        }
+    }
+
+    fn finish(self) -> ResourceUsageStats {
+        let denom = self.samples.max(1) as f64;
+        ResourceUsageStats {
+            avg_cpu_pct: self.cpu_sum / denom,
+            peak_cpu_pct: self.peak_cpu_pct,
+            avg_rss_mb: self.rss_sum_mb / denom,
+            peak_rss_mb: self.peak_rss_mb,
+            net_rx_bytes: self.net_rx_bytes,
+            net_tx_bytes: self.net_tx_bytes,
+            samples: self.samples,
+        }
+    }
+}
+
+fn configured_sample_interval() -> Duration {
+    let ms = std::env::var("EVENTO_RESOURCE_SAMPLE_MS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .map(|v| v.max(50))
+        .unwrap_or(1000);
+    Duration::from_millis(ms)
+}
+
+fn build_vu_stats(
+    outcomes: Vec<VuRunOutcome>,
+    results: &[StepResult],
+    is_cancelled: bool,
+) -> Vec<VuStats> {
+    let mut step_agg: HashMap<u32, (usize, usize, u128)> = HashMap::new();
+    for res in results {
+        let entry = step_agg.entry(res.vu_id).or_insert((0, 0, 0));
+        match &res.status {
+            StepStatus::Success => entry.0 += 1,
+            StepStatus::Failed(_) => entry.1 += 1,
+        }
+        entry.2 += u128::from(res.latency_ms);
+    }
+
+    let mut stats: Vec<VuStats> = outcomes
+        .into_iter()
+        .map(|o| {
+            let (passed, failed, lat_sum) = step_agg.get(&o.vu_id).copied().unwrap_or((0, 0, 0));
+            let total = passed + failed;
+            let avg_latency_ms = if total == 0 {
+                0.0
+            } else {
+                lat_sum as f64 / total as f64
+            };
+            let state = if is_cancelled && o.state == "Completed" {
+                "Cancelled".to_string()
+            } else {
+                o.state
+            };
+            VuStats {
+                vu_id: o.vu_id,
+                state,
+                started_at: o.started_at,
+                completed_at: Some(o.completed_at),
+                elapsed_ms: o.elapsed_ms,
+                steps_passed: passed,
+                steps_failed: failed,
+                avg_latency_ms,
+            }
+        })
+        .collect();
+    stats.sort_by_key(|v| v.vu_id);
+    stats
 }
 
 impl RunManager {
@@ -49,15 +244,55 @@ impl RunManager {
     pub async fn execute(&self) -> Result<()> {
         let run_id = self.plan.run_id.clone();
         let parsed_run_uuid = Uuid::parse_str(&run_id).ok();
+        let run_started_at = Utc::now();
+        let run_instant = Instant::now();
+        let vus = self.plan.config.virtual_users;
 
-        // 1. Mark as Running
+        // 1. Mark as Running and persist initial operational metadata
         let running_state = serde_json::to_string(&RunState::Running)?;
         self.store.set_run_state(&run_id, &running_state)?;
+
+        let initial_vu_stats: Vec<VuStats> = (0..vus)
+            .map(|vu_id| {
+                let delay = compute_vu_start_delay(vu_id, vus, self.plan.config.ramp_up.as_ref());
+                let state = if delay > Duration::ZERO {
+                    "Pending".to_string()
+                } else {
+                    "Running".to_string()
+                };
+                VuStats {
+                    vu_id,
+                    state,
+                    started_at: run_started_at,
+                    completed_at: None,
+                    elapsed_ms: 0,
+                    steps_passed: 0,
+                    steps_failed: 0,
+                    avg_latency_ms: 0.0,
+                }
+            })
+            .collect();
+        let initial_meta = RunOperationalStats {
+            started_at: run_started_at,
+            completed_at: None,
+            elapsed_ms: 0,
+            resources: ResourceUsageStats::default(),
+            vu_stats: initial_vu_stats,
+            business_rules: Vec::new(),
+        };
+        if let Ok(meta_json) = serde_json::to_string(&initial_meta) {
+            let _ = self.store.set_run_meta(&run_id, &meta_json);
+        }
+
+        let sampler = ResourceSamplerHandle::start(configured_sample_interval());
 
         info!(
             run_id = %run_id,
             namespace = %self.plan.namespace,
-            virtual_users = self.plan.config.virtual_users,
+            virtual_users = vus,
+            ramp_up_ms = self.plan.config.ramp_up.as_ref().map_or(0, |r| r.duration_ms),
+            run_duration_ms = self.plan.config.run_duration_ms,
+            timeout_ms = self.plan.config.timeout_ms,
             "starting test run"
         );
 
@@ -71,31 +306,172 @@ impl RunManager {
             );
         }
 
-        // 2. Spawn VU Workers
-        let vus = self.plan.config.virtual_users;
-        let mut handles = Vec::new();
+        // 1b. Load external and synthetic data sources before launching VUs
+        let data_sources = if self.plan.data_sources.is_empty() {
+            None
+        } else {
+            match DataSourceRegistry::load_all_with_strict(
+                &self.plan.data_sources,
+                self.plan.config.strict_variables,
+            )
+            .await
+            {
+                Ok(registry) => Some(Arc::new(registry)),
+                Err(e) => {
+                    let resources = sampler.stop().await;
+                    let reason = format!("Failed to load data sources: {:#}", e);
+                    let failed_state = serde_json::to_string(&RunState::Failed(reason.clone()))?;
+                    self.store.set_run_state(&run_id, &failed_state)?;
+
+                    let run_completed_at = Utc::now();
+                    let run_elapsed_ms = run_instant.elapsed().as_millis() as u64;
+                    let vu_stats = (0..vus)
+                        .map(|vu_id| VuStats {
+                            vu_id,
+                            state: "Failed".to_string(),
+                            started_at: run_started_at,
+                            completed_at: Some(run_completed_at),
+                            elapsed_ms: run_elapsed_ms,
+                            steps_passed: 0,
+                            steps_failed: 0,
+                            avg_latency_ms: 0.0,
+                        })
+                        .collect();
+                    let final_meta = RunOperationalStats {
+                        started_at: run_started_at,
+                        completed_at: Some(run_completed_at),
+                        elapsed_ms: run_elapsed_ms,
+                        resources,
+                        vu_stats,
+                        business_rules: Vec::new(),
+                    };
+                    if let Ok(meta_json) = serde_json::to_string(&final_meta) {
+                        let _ = self.store.set_run_meta(&run_id, &meta_json);
+                    }
+                    if let (Some(pg), Some(uid)) = (&self.postgres, parsed_run_uuid) {
+                        let _ = pg
+                            .update_run_status(uid, &format!("Failed: {}", reason))
+                            .await;
+                    }
+                    return Ok(());
+                }
+            }
+        };
+
+        // 2. Spawn VU Workers with ramp-up pacing and steady-state run deadline
+        let run_tokio_start = tokio::time::Instant::now();
+        let ramp_up_ms = self
+            .plan
+            .config
+            .ramp_up
+            .as_ref()
+            .map_or(0, |r| r.duration_ms);
+        let run_deadline = self
+            .plan
+            .config
+            .run_duration_ms
+            .map(|d| run_tokio_start + Duration::from_millis(ramp_up_ms.saturating_add(d)));
+        let hard_timeout_deadline =
+            run_tokio_start + Duration::from_millis(self.plan.config.timeout_ms);
+
+        let mut handles = Vec::with_capacity(vus as usize);
 
         for vu_id in 0..vus {
             let plan_clone = self.plan.clone();
             let store_clone = self.store.clone();
+            let data_sources_clone = data_sources.clone();
             let parent_span = tracing::Span::current();
+            let start_delay =
+                compute_vu_start_delay(vu_id, vus, plan_clone.config.ramp_up.as_ref());
 
             let handle = task::spawn(
                 async move {
-                    let mut worker = VuWorker::new(vu_id, plan_clone, store_clone);
+                    if start_delay > Duration::ZERO {
+                        let launch_at = run_tokio_start + start_delay;
+                        let exit_state = wait_until_vu_launch(
+                            &store_clone,
+                            &plan_clone.run_id,
+                            launch_at,
+                            hard_timeout_deadline,
+                        )
+                        .await;
+                        if let Some(early_state) = exit_state {
+                            let now = Utc::now();
+                            let msg = if early_state == "TimedOut" {
+                                Some(format!(
+                                    "VU {} timed out during ramp-up after {:?}",
+                                    vu_id,
+                                    Duration::from_millis(plan_clone.config.timeout_ms)
+                                ))
+                            } else {
+                                None
+                            };
+                            return VuRunOutcome {
+                                vu_id,
+                                state: early_state.clone(),
+                                started_at: now,
+                                completed_at: now,
+                                elapsed_ms: 0,
+                                is_hard_error: early_state == "TimedOut",
+                                error_msg: msg,
+                            };
+                        }
+                    }
 
-                    let timeout_duration =
-                        std::time::Duration::from_millis(worker.plan.config.duration_ms);
+                    let vu_started_at = Utc::now();
+                    let vu_instant = Instant::now();
+                    let mut worker =
+                        VuWorker::with_deadline(vu_id, plan_clone, store_clone, run_deadline)
+                            .with_data_sources(data_sources_clone);
 
+                    let timeout_duration = hard_timeout_deadline
+                        .saturating_duration_since(tokio::time::Instant::now());
                     let run_future = worker.run();
-                    match tokio::time::timeout(timeout_duration, run_future).await {
-                        Ok(Ok(None)) => Ok(()),
-                        Ok(Ok(Some(failure_msg))) => Err(failure_msg),
-                        Ok(Err(e)) => Err(format!("VU {} failed: {:?}", vu_id, e)),
-                        Err(_) => Err(format!(
-                            "VU {} timed out after {:?}",
-                            vu_id, timeout_duration
-                        )),
+                    let outcome = tokio::time::timeout(timeout_duration, run_future).await;
+                    let vu_completed_at = Utc::now();
+                    let vu_elapsed_ms = vu_instant.elapsed().as_millis() as u64;
+
+                    match outcome {
+                        Ok(Ok(None)) => VuRunOutcome {
+                            vu_id,
+                            state: "Completed".to_string(),
+                            started_at: vu_started_at,
+                            completed_at: vu_completed_at,
+                            elapsed_ms: vu_elapsed_ms,
+                            error_msg: None,
+                            is_hard_error: false,
+                        },
+                        Ok(Ok(Some(failure_msg))) => VuRunOutcome {
+                            vu_id,
+                            state: "Failed".to_string(),
+                            started_at: vu_started_at,
+                            completed_at: vu_completed_at,
+                            elapsed_ms: vu_elapsed_ms,
+                            error_msg: Some(failure_msg),
+                            is_hard_error: false,
+                        },
+                        Ok(Err(e)) => VuRunOutcome {
+                            vu_id,
+                            state: "Failed".to_string(),
+                            started_at: vu_started_at,
+                            completed_at: vu_completed_at,
+                            elapsed_ms: vu_elapsed_ms,
+                            error_msg: Some(format!("VU {} failed: {:?}", vu_id, e)),
+                            is_hard_error: true,
+                        },
+                        Err(_) => VuRunOutcome {
+                            vu_id,
+                            state: "TimedOut".to_string(),
+                            started_at: vu_started_at,
+                            completed_at: vu_completed_at,
+                            elapsed_ms: vu_elapsed_ms,
+                            error_msg: Some(format!(
+                                "VU {} timed out after {:?}",
+                                vu_id,
+                                Duration::from_millis(worker.plan.config.timeout_ms)
+                            )),
+                            is_hard_error: true,
+                        },
                     }
                 }
                 .instrument(parent_span),
@@ -103,27 +479,113 @@ impl RunManager {
             handles.push(handle);
         }
 
-        // 3. Wait for all VUs to complete and collect fatal worker errors
+        // 3. Wait for all VUs to complete and collect worker errors
+        let mut outcomes = Vec::with_capacity(handles.len());
         let mut fatal_errors = Vec::new();
-        for handle in handles {
+        let mut hard_errors = Vec::new();
+        for (idx, handle) in handles.into_iter().enumerate() {
+            let fallback_vu_id = idx as u32;
             match handle.await {
-                Ok(Ok(())) => {}
-                Ok(Err(msg)) => fatal_errors.push(msg),
-                Err(join_err) => fatal_errors.push(format!("VU task panicked: {}", join_err)),
+                Ok(vu_outcome) => {
+                    if let Some(msg) = &vu_outcome.error_msg {
+                        fatal_errors.push(msg.clone());
+                        if vu_outcome.is_hard_error {
+                            hard_errors.push(msg.clone());
+                        }
+                    }
+                    outcomes.push(vu_outcome);
+                }
+                Err(join_err) => {
+                    let msg = format!("VU task panicked: {}", join_err);
+                    fatal_errors.push(msg.clone());
+                    hard_errors.push(msg.clone());
+                    outcomes.push(VuRunOutcome {
+                        vu_id: fallback_vu_id,
+                        state: "Failed".to_string(),
+                        started_at: run_started_at,
+                        completed_at: Utc::now(),
+                        elapsed_ms: run_instant.elapsed().as_millis() as u64,
+                        error_msg: Some(msg),
+                        is_hard_error: true,
+                    });
+                }
             }
         }
 
-        // 4. Determine terminal state (preserving Cancelled if already cancelled)
+        let resources = sampler.stop().await;
+
+        // 4. Aggregate step results & evaluate end-of-run business rules
         let current_state = self.store.get_run_state(&run_id)?;
         let is_cancelled = current_state
             .as_deref()
             .map(|s| s.contains("Cancelled"))
             .unwrap_or(false);
 
+        let raw_results = self.store.get_run_results(&run_id)?;
+        let parsed_results: Vec<StepResult> = raw_results
+            .iter()
+            .filter_map(|r| serde_json::from_str(r).ok())
+            .collect();
+
+        let run_completed_at = Utc::now();
+        let run_elapsed_ms = run_instant.elapsed().as_millis() as u64;
+        let vu_stats = build_vu_stats(outcomes, &parsed_results, is_cancelled);
+
+        let interim_meta = RunOperationalStats {
+            started_at: run_started_at,
+            completed_at: Some(run_completed_at),
+            elapsed_ms: run_elapsed_ms,
+            resources: resources.clone(),
+            vu_stats,
+            business_rules: Vec::new(),
+        };
+
+        let summary_for_rules = summarize_results_with_meta(&parsed_results, Some(&interim_meta));
+        let business_rules = if !is_cancelled
+            && let Some(rules) = self
+                .plan
+                .validation
+                .as_ref()
+                .and_then(|v| v.business_rules.as_ref())
+        {
+            evaluate_business_rules(rules, &summary_for_rules)
+        } else {
+            Vec::new()
+        };
+
+        let failed_rule_msgs: Vec<String> = business_rules
+            .iter()
+            .filter(|r| !r.passed)
+            .map(|r| {
+                if let Some(err) = &r.error {
+                    format!("Business rule '{}' failed: {}", r.name, err)
+                } else {
+                    format!(
+                        "Business rule '{}' failed: actual={} {} threshold={}",
+                        r.name,
+                        r.actual_value
+                            .map_or_else(|| "none".to_string(), |v| format!("{v:.4}")),
+                        r.operator.as_deref().unwrap_or("bool"),
+                        r.threshold
+                            .map_or_else(|| "true".to_string(), |t| format!("{t:.4}"))
+                    )
+                }
+            })
+            .collect();
+
+        let sla_gates_duration =
+            self.plan.config.run_duration_ms.is_some() && !business_rules.is_empty();
+        let mut combined_errors = if sla_gates_duration {
+            hard_errors
+        } else {
+            fatal_errors.clone()
+        };
+        combined_errors.extend(failed_rule_msgs);
+
         let terminal_status_str = if is_cancelled {
             "Cancelled".to_string()
-        } else if !fatal_errors.is_empty() {
-            let reason = fatal_errors.join("; ");
+        } else if !combined_errors.is_empty() {
+            let reason = combined_errors.join("; ");
             let failed_state = serde_json::to_string(&RunState::Failed(reason.clone()))?;
             self.store.set_run_state(&run_id, &failed_state)?;
             format!("Failed: {}", reason)
@@ -133,11 +595,22 @@ impl RunManager {
             "Completed".to_string()
         };
 
+        let final_meta = RunOperationalStats {
+            business_rules,
+            ..interim_meta
+        };
+        if let Ok(meta_json) = serde_json::to_string(&final_meta) {
+            self.store.set_run_meta(&run_id, &meta_json)?;
+        }
+
         // 5. Export metrics and status to optional Postgres analytics sink
         info!(
             run_id = %run_id,
             status = %terminal_status_str,
             fatal_vu_errors = fatal_errors.len(),
+            elapsed_ms = run_elapsed_ms,
+            peak_cpu_pct = resources.peak_cpu_pct,
+            peak_rss_mb = resources.peak_rss_mb,
             "test run finished"
         );
 
@@ -148,30 +621,268 @@ impl RunManager {
                     error = %format!("{e:#}"),
                     "postgres update_run_status failed; sled remains authoritative"
                 );
-            } else if let Ok(raw_results) = self.store.get_run_results(&run_id) {
-                for raw in raw_results {
-                    if let Ok(step_res) = serde_json::from_str::<StepResult>(&raw) {
-                        let name = if step_res.step_name.is_empty() {
-                            step_res.task_id.as_str()
-                        } else {
-                            step_res.step_name.as_str()
-                        };
-                        if let Err(e) = pg
-                            .insert_metric(uid, name, "latency_ms", step_res.latency_ms as f64)
-                            .await
-                        {
-                            warn!(
-                                run_id = %run_id,
-                                error = %format!("{e:#}"),
-                                "postgres insert_metric failed"
-                            );
-                            break;
-                        }
+            } else {
+                for step_res in &parsed_results {
+                    let name = if step_res.step_name.is_empty() {
+                        step_res.task_id.as_str()
+                    } else {
+                        step_res.step_name.as_str()
+                    };
+                    if let Err(e) = pg
+                        .insert_metric(uid, name, "latency_ms", step_res.latency_ms as f64)
+                        .await
+                    {
+                        warn!(
+                            run_id = %run_id,
+                            error = %format!("{e:#}"),
+                            "postgres insert_metric failed"
+                        );
+                        break;
+                    }
+                }
+                for cm in &summary_for_rules.custom_metrics {
+                    let metric_val = if cm.is_boolean { cm.avg } else { cm.sum };
+                    let metric_type = if cm.is_boolean {
+                        "custom_metric_rate"
+                    } else {
+                        "custom_metric_sum"
+                    };
+                    if let Err(e) = pg
+                        .insert_metric(uid, &cm.name, metric_type, metric_val)
+                        .await
+                    {
+                        warn!(
+                            run_id = %run_id,
+                            error = %format!("{e:#}"),
+                            "postgres custom metric insert failed"
+                        );
+                        break;
                     }
                 }
             }
         }
 
         Ok(())
+    }
+}
+
+/// Computes the startup delay for a virtual user under the configured ramp-up strategy.
+#[must_use]
+pub fn compute_vu_start_delay(
+    vu_id: u32,
+    total_vus: u32,
+    ramp_up: Option<&CompiledRampUp>,
+) -> Duration {
+    let Some(ramp) = ramp_up else {
+        return Duration::ZERO;
+    };
+    if total_vus <= 1 || ramp.duration_ms == 0 || vu_id == 0 {
+        return Duration::ZERO;
+    }
+
+    let vu = vu_id.min(total_vus - 1);
+    let delay_ms = match ramp.strategy {
+        RampUpStrategy::Linear => {
+            ((u128::from(ramp.duration_ms) * u128::from(vu)) / u128::from(total_vus - 1)) as u64
+        }
+        RampUpStrategy::Step => {
+            let num_steps = ramp
+                .steps
+                .unwrap_or_else(|| total_vus.clamp(1, 5))
+                .clamp(1, total_vus);
+            if num_steps <= 1 {
+                0
+            } else {
+                let bucket = (u128::from(vu) * u128::from(num_steps)) / u128::from(total_vus);
+                ((u128::from(ramp.duration_ms) * bucket) / u128::from(num_steps - 1)) as u64
+            }
+        }
+        RampUpStrategy::NormalDistribution => {
+            let p = (f64::from(vu) + 0.5) / f64::from(total_vus);
+            let z = standard_normal_inv_cdf(p);
+            let z_max = standard_normal_inv_cdf(1.0 - 0.5 / f64::from(total_vus));
+            let norm = if z_max <= f64::EPSILON {
+                0.0
+            } else {
+                ((z + z_max) / (2.0 * z_max)).clamp(0.0, 1.0)
+            };
+            (norm * ramp.duration_ms as f64).round() as u64
+        }
+    };
+
+    Duration::from_millis(delay_ms)
+}
+
+async fn wait_until_vu_launch(
+    store: &SledStore,
+    run_id: &str,
+    launch_at: tokio::time::Instant,
+    hard_timeout_deadline: tokio::time::Instant,
+) -> Option<String> {
+    loop {
+        if let Ok(Some(state_json)) = store.get_run_state(run_id)
+            && state_json.contains("Cancelled")
+        {
+            return Some("Cancelled".to_string());
+        }
+        let now = tokio::time::Instant::now();
+        if now >= hard_timeout_deadline {
+            return Some("TimedOut".to_string());
+        }
+        if now >= launch_at {
+            return None;
+        }
+        let next_wake = launch_at
+            .min(hard_timeout_deadline)
+            .min(now + Duration::from_millis(50));
+        tokio::time::sleep_until(next_wake).await;
+    }
+}
+
+/// Rational approximation of the standard normal inverse CDF (Acklam's algorithm, error < 1.15e-9).
+fn standard_normal_inv_cdf(p: f64) -> f64 {
+    const A: [f64; 6] = [
+        -3.969_683_028_665_376e1,
+        2.209_460_984_245_205e2,
+        -2.759_285_104_469_687e2,
+        1.383_577_518_672_69e2,
+        -3.066_479_806_614_716e1,
+        2.506_628_277_459_239,
+    ];
+    const B: [f64; 5] = [
+        -5.447_609_879_822_406e1,
+        1.615_858_368_580_409e2,
+        -1.556_989_798_598_866e2,
+        6.680_131_188_771_972e1,
+        -1.328_068_155_288_572e1,
+    ];
+    const C: [f64; 6] = [
+        -7.784_894_002_430_293e-3,
+        -3.223_964_580_411_365e-1,
+        -2.400_758_277_161_838,
+        -2.549_732_539_343_734,
+        4.374_664_141_464_968,
+        2.938_163_982_698_783,
+    ];
+    const D: [f64; 4] = [
+        7.784_695_709_041_462e-3,
+        3.224_671_290_700_398e-1,
+        2.445_134_137_142_996,
+        3.754_408_661_907_416,
+    ];
+    const P_LOW: f64 = 0.02425;
+    const P_HIGH: f64 = 1.0 - P_LOW;
+
+    if p <= 0.0 {
+        return f64::NEG_INFINITY;
+    }
+    if p >= 1.0 {
+        return f64::INFINITY;
+    }
+
+    if p < P_LOW {
+        let q = (-2.0 * p.ln()).sqrt();
+        (((((C[0] * q + C[1]) * q + C[2]) * q + C[3]) * q + C[4]) * q + C[5])
+            / ((((D[0] * q + D[1]) * q + D[2]) * q + D[3]) * q + 1.0)
+    } else if p <= P_HIGH {
+        let q = p - 0.5;
+        let r = q * q;
+        (((((A[0] * r + A[1]) * r + A[2]) * r + A[3]) * r + A[4]) * r + A[5]) * q
+            / (((((B[0] * r + B[1]) * r + B[2]) * r + B[3]) * r + B[4]) * r + 1.0)
+    } else {
+        let q = (-2.0 * (1.0 - p).ln()).sqrt();
+        -(((((C[0] * q + C[1]) * q + C[2]) * q + C[3]) * q + C[4]) * q + C[5])
+            / ((((D[0] * q + D[1]) * q + D[2]) * q + D[3]) * q + 1.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_compute_vu_start_delay_linear_and_single_vu() {
+        let linear = CompiledRampUp {
+            strategy: RampUpStrategy::Linear,
+            duration_ms: 10_000,
+            steps: None,
+        };
+        assert_eq!(compute_vu_start_delay(0, 1, Some(&linear)), Duration::ZERO);
+        assert_eq!(compute_vu_start_delay(0, 5, None), Duration::ZERO);
+
+        let delays: Vec<u128> = (0..5)
+            .map(|id| compute_vu_start_delay(id, 5, Some(&linear)).as_millis())
+            .collect();
+        assert_eq!(delays, vec![0, 2_500, 5_000, 7_500, 10_000]);
+    }
+
+    #[test]
+    fn test_compute_vu_start_delay_step_variants() {
+        let step_explicit = CompiledRampUp {
+            strategy: RampUpStrategy::Step,
+            duration_ms: 10_000,
+            steps: Some(3),
+        };
+        let delays: Vec<u128> = (0..6)
+            .map(|id| compute_vu_start_delay(id, 6, Some(&step_explicit)).as_millis())
+            .collect();
+        assert_eq!(delays, vec![0, 0, 5_000, 5_000, 10_000, 10_000]);
+
+        // steps > total_vus clamps to total_vus cleanly without exceeding duration_ms
+        let clamped = CompiledRampUp {
+            strategy: RampUpStrategy::Step,
+            duration_ms: 6_000,
+            steps: Some(20),
+        };
+        let clamped_delays: Vec<u128> = (0..4)
+            .map(|id| compute_vu_start_delay(id, 4, Some(&clamped)).as_millis())
+            .collect();
+        assert_eq!(clamped_delays, vec![0, 2_000, 4_000, 6_000]);
+
+        // steps = 1 starts all VUs immediately
+        let single_step = CompiledRampUp {
+            strategy: RampUpStrategy::Step,
+            duration_ms: 5_000,
+            steps: Some(1),
+        };
+        for id in 0..4 {
+            assert_eq!(
+                compute_vu_start_delay(id, 4, Some(&single_step)),
+                Duration::ZERO
+            );
+        }
+    }
+
+    #[test]
+    fn test_compute_vu_start_delay_normal_distribution_and_probit_accuracy() {
+        assert!((standard_normal_inv_cdf(0.5) - 0.0).abs() < 1e-12);
+        assert!((standard_normal_inv_cdf(0.841_344_746) - 1.0).abs() < 1e-6);
+        assert!((standard_normal_inv_cdf(0.975) - 1.959_963_984).abs() < 1e-6);
+        assert!((standard_normal_inv_cdf(0.99) - 2.326_347_874).abs() < 1e-6);
+
+        let normal = CompiledRampUp {
+            strategy: RampUpStrategy::NormalDistribution,
+            duration_ms: 10_000,
+            steps: None,
+        };
+        let total = 20;
+        let delays: Vec<u64> = (0..total)
+            .map(|id| compute_vu_start_delay(id, total, Some(&normal)).as_millis() as u64)
+            .collect();
+
+        assert_eq!(delays[0], 0);
+        assert_eq!(delays[(total - 1) as usize], 10_000);
+        for w in delays.windows(2) {
+            assert!(w[0] <= w[1], "delays must be monotonic: {:?}", delays);
+        }
+        // Normal distribution launches VUs densely near the center (smaller inter-arrival gap at midpoint than tails)
+        let tail_gap = delays[1] - delays[0];
+        let mid_gap = delays[10] - delays[9];
+        assert!(
+            mid_gap < tail_gap,
+            "expected center gap ({}ms) < tail gap ({}ms)",
+            mid_gap,
+            tail_gap
+        );
     }
 }

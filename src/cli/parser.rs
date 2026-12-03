@@ -49,6 +49,10 @@ pub enum Commands {
         /// Persistent data directory (defaults to an ephemeral temp directory per local run)
         #[arg(long, value_name = "DIR")]
         data_dir: Option<PathBuf>,
+
+        /// Fail steps cleanly when any ${...} interpolation variable is unresolved
+        #[arg(long, default_value_t = false)]
+        strict_vars: bool,
     },
     /// Statically parse and compile a YAML test plan without executing it
     Validate {

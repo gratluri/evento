@@ -2,8 +2,8 @@ use crate::admin::server::AppState;
 use crate::dsl::dsl_parser::TestPlan;
 use crate::engine::compiler::Compiler;
 use crate::engine::manager::RunManager;
-use crate::engine::state::{RunState, StepResult};
-use crate::metrics::summarize_results;
+use crate::engine::state::{RunOperationalStats, RunState, StepResult};
+use crate::metrics::summarize_results_with_meta;
 use actix_web::{HttpResponse, Responder, delete, get, post, web};
 use serde::{Deserialize, Serialize};
 use tokio::task;
@@ -12,6 +12,8 @@ use tracing::error;
 #[derive(Deserialize)]
 pub struct RunRequest {
     pub yaml_content: String,
+    #[serde(default)]
+    pub strict_variables: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -30,10 +32,13 @@ async fn submit_run(data: web::Data<AppState>, req: web::Json<RunRequest>) -> im
     };
 
     // 2. Compile to ExecutionPlan
-    let exec_plan = match Compiler::compile(&test_plan) {
+    let mut exec_plan = match Compiler::compile(&test_plan) {
         Ok(plan) => plan,
         Err(e) => return HttpResponse::BadRequest().body(format!("Compilation failed: {}", e)),
     };
+    if let Some(strict) = req.strict_variables {
+        exec_plan.config.strict_variables = strict;
+    }
 
     // 3. Enforce concurrency and active VU limits
     let permit = match data.limiter.try_acquire(exec_plan.config.virtual_users) {
@@ -121,11 +126,34 @@ async fn get_run(data: web::Data<AppState>, path: web::Path<String>) -> impl Res
         Err(_) => "Error".to_string(),
     };
 
-    let response = serde_json::json!({
+    let meta_opt: Option<RunOperationalStats> = data
+        .sled
+        .get_run_meta(&run_id)
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str(&raw).ok());
+
+    let mut response = serde_json::json!({
         "run_id": run_id,
         "plan": serde_json::from_str::<serde_json::Value>(&plan_str).unwrap_or(serde_json::Value::Null),
         "state": serde_json::from_str::<serde_json::Value>(&state_str).unwrap_or(serde_json::Value::String(state_str))
     });
+    if let (Some(meta), Some(obj)) = (meta_opt, response.as_object_mut()) {
+        obj.insert("started_at".to_string(), serde_json::json!(meta.started_at));
+        obj.insert(
+            "completed_at".to_string(),
+            serde_json::json!(meta.completed_at),
+        );
+        obj.insert("elapsed_ms".to_string(), serde_json::json!(meta.elapsed_ms));
+        obj.insert("resources".to_string(), serde_json::json!(meta.resources));
+        obj.insert("vu_stats".to_string(), serde_json::json!(meta.vu_stats));
+        if !meta.business_rules.is_empty() {
+            obj.insert(
+                "business_rules".to_string(),
+                serde_json::json!(meta.business_rules),
+            );
+        }
+    }
 
     HttpResponse::Ok().json(response)
 }
@@ -154,13 +182,20 @@ async fn get_run_summary(data: web::Data<AppState>, path: web::Path<String>) -> 
         Err(e) => return HttpResponse::InternalServerError().body(e.to_string()),
     }
 
+    let meta_opt: Option<RunOperationalStats> = data
+        .sled
+        .get_run_meta(&run_id)
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str(&raw).ok());
+
     match data.sled.get_run_results(&run_id) {
         Ok(raw_results) => {
             let parsed: Vec<StepResult> = raw_results
                 .into_iter()
                 .filter_map(|r| serde_json::from_str(&r).ok())
                 .collect();
-            let summary = summarize_results(&parsed);
+            let summary = summarize_results_with_meta(&parsed, meta_opt.as_ref());
             HttpResponse::Ok().json(summary)
         }
         Err(e) => HttpResponse::InternalServerError().body(e.to_string()),

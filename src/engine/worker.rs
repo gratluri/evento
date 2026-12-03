@@ -1,6 +1,11 @@
-use crate::dsl::dsl_parser::{DoBlock, MockLatency, MockResponse, Step};
+use crate::dsl::dsl_parser::{
+    DelayConfig, DoBlock, MockLatency, MockResponse, PollConfig, Step, TrackMetric,
+};
 use crate::engine::config::parse_duration;
-use crate::engine::context::{VuContext, compute_context_diff, redact_map};
+use crate::engine::context::{
+    VuContext, compute_context_diff, redact_json_value, redact_map, traverse_json_path,
+};
+use crate::engine::data_source::DataSourceRegistry;
 use crate::engine::ldap::LdapExecutor;
 use crate::engine::protocol::{
     CassandraExecutor, GrpcExecutor, HttpExecutor, KafkaExecutor, PostgresExecutor,
@@ -8,9 +13,10 @@ use crate::engine::protocol::{
 };
 use crate::engine::state::{
     ExecutionPlan, ExecutionTask, StepRequestTrace, StepResponseTrace, StepResult, StepStatus,
-    ValidationResult,
+    TrackedMetricSample, ValidationResult,
 };
 use crate::engine::storage::sled_store::SledStore;
+use crate::engine::validate_expr::{is_boolean_metric_expr, rule_mentions_response_status};
 use anyhow::{Result, anyhow};
 use chrono::Utc;
 use std::collections::HashMap;
@@ -20,21 +26,143 @@ use tokio::time::{Duration, sleep};
 
 pub struct VuWorker {
     pub vu_id: u32,
+    pub iteration: u64,
+    pub run_deadline: Option<tokio::time::Instant>,
     pub plan: Arc<ExecutionPlan>,
     pub store: Arc<SledStore>,
+    pub data_sources: Option<Arc<DataSourceRegistry>>,
     pub async_tasks: HashMap<String, tokio::task::JoinHandle<()>>,
     pub mock_call_counts: HashMap<String, usize>,
 }
 
 impl VuWorker {
     pub fn new(vu_id: u32, plan: Arc<ExecutionPlan>, store: Arc<SledStore>) -> Self {
+        Self::with_deadline(vu_id, plan, store, None)
+    }
+
+    pub fn with_deadline(
+        vu_id: u32,
+        plan: Arc<ExecutionPlan>,
+        store: Arc<SledStore>,
+        run_deadline: Option<tokio::time::Instant>,
+    ) -> Self {
         Self {
             vu_id,
+            iteration: 0,
+            run_deadline,
             plan,
             store,
+            data_sources: None,
             async_tasks: HashMap::new(),
             mock_call_counts: HashMap::new(),
         }
+    }
+
+    /// Attaches loaded runtime data sources so every iteration draws a fresh input row.
+    #[must_use]
+    pub fn with_data_sources(mut self, data_sources: Option<Arc<DataSourceRegistry>>) -> Self {
+        self.data_sources = data_sources;
+        self
+    }
+
+    fn result_storage_key(&self, task_id: &str, attempt: u32) -> String {
+        format!(
+            "run:{}:vu:{}:iter:{}:task:{}:attempt:{}",
+            self.plan.run_id, self.vu_id, self.iteration, task_id, attempt
+        )
+    }
+
+    fn record_synthetic_step_failure(
+        &self,
+        task: &ExecutionTask,
+        ctx: &VuContext,
+        reason: String,
+    ) -> Result<StepStatus> {
+        let status = StepStatus::Failed(reason);
+        let vars = ctx.redacted_variables();
+        let result = StepResult {
+            run_id: self.plan.run_id.clone(),
+            vu_id: self.vu_id,
+            iteration: self.iteration,
+            task_id: task.task_id.clone(),
+            step_name: task.step_name.clone(),
+            retry_attempt: 1,
+            status: status.clone(),
+            latency_ms: 0,
+            executed_at: Utc::now(),
+            request: None,
+            response: None,
+            context_diff: HashMap::new(),
+            validations: Vec::new(),
+            tracked_metric: None,
+            context_before: vars.clone(),
+            context_after: vars,
+        };
+        let key = self.result_storage_key(&task.task_id, 1);
+        self.store.set_vu_context(
+            &self.plan.run_id,
+            self.vu_id,
+            &key,
+            &serde_json::to_string(&result)?,
+        )?;
+        Ok(status)
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.store
+            .get_run_state(&self.plan.run_id)
+            .ok()
+            .flatten()
+            .is_some_and(|s| s.contains("Cancelled"))
+    }
+
+    fn deadline_expired(&self) -> bool {
+        self.run_deadline
+            .is_some_and(|d| tokio::time::Instant::now() >= d)
+    }
+
+    /// Sleeps non-blockingly in short slices, returning `true` if cancelled or deadline expired.
+    async fn sleep_cancellable(&self, duration: Duration) -> bool {
+        let mut remaining = duration;
+        while !remaining.is_zero() {
+            if self.is_cancelled() || self.deadline_expired() {
+                return true;
+            }
+            let slice = remaining.min(Duration::from_millis(100));
+            sleep(slice).await;
+            remaining = remaining.saturating_sub(slice);
+        }
+        self.is_cancelled() || self.deadline_expired()
+    }
+
+    fn abort_async_tasks(&mut self) {
+        for (_, handle) in self.async_tasks.drain() {
+            handle.abort();
+        }
+    }
+
+    /// Awaits pending async tasks, returning `true` if `run_deadline` expired before completion.
+    async fn drain_async_tasks(&mut self) -> bool {
+        let handles: Vec<_> = self.async_tasks.drain().map(|(_, h)| h).collect();
+        let mut iter = handles.into_iter();
+        while let Some(mut handle) = iter.next() {
+            if let Some(deadline) = self.run_deadline {
+                tokio::select! {
+                    biased;
+                    _ = tokio::time::sleep_until(deadline) => {
+                        handle.abort();
+                        for remaining in iter {
+                            remaining.abort();
+                        }
+                        return true;
+                    }
+                    _ = &mut handle => {}
+                }
+            } else {
+                let _ = handle.await;
+            }
+        }
+        false
     }
 
     #[tracing::instrument(
@@ -47,74 +175,162 @@ impl VuWorker {
         context.grpc_defaults = self.plan.config.grpc.clone();
         context.ldap_defaults = self.plan.config.ldap.clone();
 
-        let mut current_idx = 0;
         let num_tasks = self.plan.tasks.len();
+        let mut unrecovered_failures: u64 = 0;
+        let mut last_failure: Option<String> = None;
+        let mut completed_iterations: u64 = 0;
 
-        while current_idx < num_tasks {
-            // Check if cancelled
-            if let Ok(Some(state_json)) = self.store.get_run_state(&self.plan.run_id)
-                && state_json.contains("Cancelled")
-            {
-                break;
+        loop {
+            if self.iteration > 0 {
+                if self.is_cancelled() || self.deadline_expired() {
+                    break;
+                }
+                context.reset_for_next_iteration();
+                self.mock_call_counts.clear();
             }
 
-            let task = self.plan.tasks[current_idx].clone();
+            if let Some(ds) = &self.data_sources {
+                ds.seed_context(&mut context)?;
+            }
 
-            // Handle wait_for barrier
-            if let Some(wait_list) = &task.step_definition.wait_for {
-                for wait_step in wait_list {
-                    if let Some(handle) = self.async_tasks.remove(wait_step) {
-                        let _ = handle.await;
+            let mut current_idx = 0;
+            let mut cancelled = false;
+            let mut deadline_hit = false;
+
+            while current_idx < num_tasks {
+                if self.is_cancelled() {
+                    cancelled = true;
+                    break;
+                }
+                if self.deadline_expired() {
+                    deadline_hit = true;
+                    break;
+                }
+
+                let task = self.plan.tasks[current_idx].clone();
+
+                // Handle wait_for barrier
+                if let Some(wait_list) = &task.step_definition.wait_for {
+                    for wait_step in wait_list {
+                        if let Some(mut handle) = self.async_tasks.remove(wait_step) {
+                            if let Some(deadline) = self.run_deadline {
+                                tokio::select! {
+                                    biased;
+                                    _ = tokio::time::sleep_until(deadline) => {
+                                        handle.abort();
+                                        deadline_hit = true;
+                                        break;
+                                    }
+                                    _ = &mut handle => {}
+                                }
+                            } else {
+                                let _ = handle.await;
+                            }
+                        }
+                    }
+                    if deadline_hit {
+                        break;
                     }
                 }
-            }
 
-            // Handle async execution (fire-and-forget)
-            if task.step_definition.r#async.unwrap_or(false) {
-                let mut ctx_clone = context.clone();
-                let mut worker_clone =
-                    VuWorker::new(self.vu_id, self.plan.clone(), self.store.clone());
+                // Handle async execution (fire-and-forget)
+                if task.step_definition.r#async.unwrap_or(false) {
+                    let mut ctx_clone = context.clone();
+                    let mut worker_clone =
+                        VuWorker::new(self.vu_id, self.plan.clone(), self.store.clone());
+                    worker_clone.iteration = self.iteration;
 
-                let handle = tokio::spawn(async move {
-                    let _ = worker_clone.execute_task(&task, &mut ctx_clone).await;
-                });
+                    let handle = tokio::spawn(async move {
+                        let _ = worker_clone.execute_task(&task, &mut ctx_clone).await;
+                    });
 
-                self.async_tasks
-                    .insert(self.plan.tasks[current_idx].step_name.clone(), handle);
-                current_idx += 1;
-                continue;
-            }
+                    self.async_tasks
+                        .insert(self.plan.tasks[current_idx].step_name.clone(), handle);
+                    current_idx += 1;
+                    continue;
+                }
 
-            // Execute the step sequentially
-            let status = self.execute_task(&task, &mut context).await?;
+                // Execute the step sequentially (stopping immediately if run_deadline expires)
+                let status = if let Some(deadline) = self.run_deadline {
+                    let step_outcome = tokio::select! {
+                        biased;
+                        _ = tokio::time::sleep_until(deadline) => {
+                            deadline_hit = true;
+                            None
+                        }
+                        res = self.execute_task(&task, &mut context) => Some(res?),
+                    };
+                    let Some(status) = step_outcome else {
+                        break;
+                    };
+                    status
+                } else {
+                    self.execute_task(&task, &mut context).await?
+                };
 
-            if let StepStatus::Failed(reason) = status {
-                if let Some(on_failure) = &task.step_definition.on_failure
+                if let StepStatus::Failed(reason) = status {
+                    if let Some(on_failure) = &task.step_definition.on_failure
+                        && let Some(idx) = self
+                            .plan
+                            .tasks
+                            .iter()
+                            .position(|t| t.step_name == *on_failure)
+                    {
+                        current_idx = idx;
+                        continue;
+                    }
+                    if self.run_deadline.is_some() {
+                        unrecovered_failures += 1;
+                        last_failure = Some(format!(
+                            "VU {} iter {} step '{}' failed: {}",
+                            self.vu_id, self.iteration, task.step_name, reason
+                        ));
+                        break;
+                    }
+                    let _ = self.drain_async_tasks().await;
+                    return Ok(Some(format!(
+                        "VU {} step '{}' failed: {}",
+                        self.vu_id, task.step_name, reason
+                    )));
+                } else if let Some(on_success) = &task.step_definition.on_success
                     && let Some(idx) = self
                         .plan
                         .tasks
                         .iter()
-                        .position(|t| t.step_name == *on_failure)
+                        .position(|t| t.step_name == *on_success)
                 {
                     current_idx = idx;
                     continue;
                 }
-                return Ok(Some(format!(
-                    "VU {} step '{}' failed: {}",
-                    self.vu_id, task.step_name, reason
-                )));
-            } else if let Some(on_success) = &task.step_definition.on_success
-                && let Some(idx) = self
-                    .plan
-                    .tasks
-                    .iter()
-                    .position(|t| t.step_name == *on_success)
-            {
-                current_idx = idx;
-                continue;
+
+                current_idx += 1;
             }
 
-            current_idx += 1;
+            if cancelled || deadline_hit {
+                self.abort_async_tasks();
+                break;
+            }
+
+            if self.drain_async_tasks().await {
+                break;
+            }
+            completed_iterations += 1;
+
+            if self.run_deadline.is_none() || self.deadline_expired() {
+                break;
+            }
+            self.iteration += 1;
+            tokio::task::yield_now().await;
+        }
+
+        if unrecovered_failures > 0 {
+            return Ok(Some(format!(
+                "VU {} recorded {} unrecovered step failure(s) across {} iteration(s); last: {}",
+                self.vu_id,
+                unrecovered_failures,
+                completed_iterations,
+                last_failure.unwrap_or_default()
+            )));
         }
 
         Ok(None)
@@ -146,7 +362,31 @@ impl VuWorker {
 
         // Handle Loop Execution (§5.4)
         if let Some(loop_config) = &step_def.loop_config {
+            let empty_extras = HashMap::new();
+            if self.plan.config.strict_variables
+                && let Some(serde_yaml::Value::String(s)) = &loop_config.count
+            {
+                let missing = ctx.find_unresolved_in_str(s, &empty_extras);
+                if !missing.is_empty() {
+                    let reason = format!(
+                        "Unresolved variable(s) in strict mode: loop.count ({})",
+                        missing.join(", ")
+                    );
+                    return self.record_synthetic_step_failure(task, ctx, reason);
+                }
+            }
+
             if let (Some(over_var), Some(from_expr)) = (&loop_config.over, &loop_config.from) {
+                if self.plan.config.strict_variables {
+                    let missing = ctx.find_unresolved_in_str(from_expr, &empty_extras);
+                    if !missing.is_empty() {
+                        let reason = format!(
+                            "Unresolved variable(s) in strict mode: loop.from ({})",
+                            missing.join(", ")
+                        );
+                        return self.record_synthetic_step_failure(task, ctx, reason);
+                    }
+                }
                 let resolved_from = ctx.interpolate(from_expr);
                 match serde_json::from_str::<serde_json::Value>(&resolved_from) {
                     Ok(serde_json::Value::Array(items)) => {
@@ -163,11 +403,7 @@ impl VuWorker {
                         };
 
                         for (iter, item) in iter_items.into_iter().enumerate() {
-                            let item_str = match item {
-                                serde_json::Value::String(s) => s.clone(),
-                                other => other.to_string(),
-                            };
-                            ctx.set(over_var.clone(), item_str);
+                            ctx.set_typed(over_var.clone(), item.clone());
 
                             if let Some(do_block) = &step_def.do_steps {
                                 let inner_status = self
@@ -184,35 +420,7 @@ impl VuWorker {
                             "Loop 'from' expression '{}' did not resolve to a JSON array (got: '{}')",
                             from_expr, resolved_from
                         );
-                        let status = StepStatus::Failed(reason);
-                        let vars = ctx.redacted_variables();
-                        let result = StepResult {
-                            run_id: self.plan.run_id.clone(),
-                            vu_id: self.vu_id,
-                            task_id: task.task_id.clone(),
-                            step_name: task.step_name.clone(),
-                            retry_attempt: 1,
-                            status: status.clone(),
-                            latency_ms: 0,
-                            executed_at: Utc::now(),
-                            request: None,
-                            response: None,
-                            context_diff: HashMap::new(),
-                            validations: Vec::new(),
-                            context_before: vars.clone(),
-                            context_after: vars,
-                        };
-                        let key = format!(
-                            "run:{}:vu:{}:task:{}:attempt:1",
-                            self.plan.run_id, self.vu_id, task.task_id
-                        );
-                        self.store.set_vu_context(
-                            &self.plan.run_id,
-                            self.vu_id,
-                            &key,
-                            &serde_json::to_string(&result)?,
-                        )?;
-                        return Ok(status);
+                        return self.record_synthetic_step_failure(task, ctx, reason);
                     }
                 }
             } else {
@@ -237,6 +445,16 @@ impl VuWorker {
                 }
             }
             return Ok(StepStatus::Success);
+        }
+
+        // Handle Non-Blocking Delay Steps (§5.7)
+        if let Some(delay_cfg) = &step_def.delay {
+            return self.execute_delay_step(task, delay_cfg, ctx).await;
+        }
+
+        // Handle Bounded Conditional Poll Steps (§5.8)
+        if let Some(poll_cfg) = &step_def.poll {
+            return self.execute_poll_step(task, poll_cfg, ctx).await;
         }
 
         // Handle Retry and Within Logic
@@ -292,6 +510,7 @@ impl VuWorker {
             let result = StepResult {
                 run_id: self.plan.run_id.clone(),
                 vu_id: self.vu_id,
+                iteration: self.iteration,
                 task_id: task.task_id.clone(),
                 step_name: task.step_name.clone(),
                 retry_attempt: attempt,
@@ -310,15 +529,13 @@ impl VuWorker {
                 },
                 context_diff,
                 validations: outcome.validations,
+                tracked_metric: outcome.tracked_metric,
                 context_before,
                 context_after,
             };
 
             let result_json = serde_json::to_string(&result)?;
-            let key = format!(
-                "run:{}:vu:{}:task:{}:attempt:{}",
-                self.plan.run_id, self.vu_id, task.task_id, attempt
-            );
+            let key = self.result_storage_key(&task.task_id, attempt);
             self.store
                 .set_vu_context(&self.plan.run_id, self.vu_id, &key, &result_json)?;
 
@@ -328,13 +545,14 @@ impl VuWorker {
                 break;
             }
 
-            let retry_allowed = match step_def.retry.as_ref().and_then(|r| r.retry_on.as_ref()) {
-                Some(codes) => {
-                    outcome.is_transport_error
-                        || outcome.http_status.is_some_and(|s| codes.contains(&s))
-                }
-                None => true,
-            };
+            let retry_allowed = !outcome.non_retryable
+                && match step_def.retry.as_ref().and_then(|r| r.retry_on.as_ref()) {
+                    Some(codes) => {
+                        outcome.is_transport_error
+                            || outcome.http_status.is_some_and(|s| codes.contains(&s))
+                    }
+                    None => true,
+                };
             if !retry_allowed {
                 break;
             }
@@ -360,6 +578,502 @@ impl VuWorker {
         Ok(final_status)
     }
 
+    async fn dispatch_step_attempt<'a>(
+        &mut self,
+        step_def: &'a Step,
+        step_timeout: Duration,
+        ctx: &mut VuContext,
+    ) -> std::result::Result<(&'a str, bool, Result<ProtocolResponse>), Box<AttemptOutcome>> {
+        let mock_strategy = self.plan.config.mock_strategy.as_str();
+        let has_protocol = step_def.protocol.is_some();
+        let has_script = step_def.script.is_some();
+        let is_script_protocol = step_def.protocol.as_deref() == Some("script");
+        let is_script_only = (!has_protocol && has_script) || is_script_protocol;
+
+        if is_script_only {
+            let res =
+                match tokio::time::timeout(step_timeout, ScriptExecutor.execute(step_def, ctx))
+                    .await
+                {
+                    Ok(res) => res,
+                    Err(_) => Err(anyhow!("Step timeout of {:?} exceeded", step_timeout)),
+                };
+            return Ok(("script", false, res));
+        }
+
+        let use_mock = match mock_strategy {
+            "required" => {
+                if step_def.mock.is_none() {
+                    let mut req_trace = build_request_trace(
+                        step_def,
+                        step_def.protocol.as_deref().unwrap_or("unknown"),
+                        false,
+                        ctx,
+                    );
+                    if let Some(b) = req_trace.body.as_mut() {
+                        redact_json_value(b);
+                    }
+                    return Err(Box::new(AttemptOutcome {
+                        status: StepStatus::Failed(
+                            "Mock strategy is 'required', but no mock configuration found for step"
+                                .to_string(),
+                        ),
+                        request: Some(req_trace),
+                        response: None,
+                        validations: Vec::new(),
+                        tracked_metric: None,
+                        http_status: None,
+                        is_transport_error: false,
+                        non_retryable: false,
+                    }));
+                }
+                true
+            }
+            "auto" => step_def.mock.is_some(),
+            "disabled" => false,
+            _ => false,
+        };
+
+        let raw_protocol = step_def.protocol.as_deref().unwrap_or("unknown");
+        let resolved_protocol = resolve_protocol_name(raw_protocol, step_def);
+
+        if !use_mock && step_def.protocol.is_none() {
+            return Err(Box::new(AttemptOutcome {
+                status: StepStatus::Failed("No mock or protocol configuration found".to_string()),
+                request: None,
+                response: None,
+                validations: Vec::new(),
+                tracked_metric: None,
+                http_status: None,
+                is_transport_error: false,
+                non_retryable: false,
+            }));
+        }
+
+        if self.plan.config.strict_variables
+            && let Err(strict_err) =
+                validate_step_strict_variables(step_def, resolved_protocol, ctx)
+        {
+            let mut request_trace = build_request_trace(step_def, resolved_protocol, use_mock, ctx);
+            if let Some(req_body) = request_trace.body.as_mut() {
+                redact_json_value(req_body);
+            }
+            tracing::Span::current().record("protocol", resolved_protocol);
+            return Err(Box::new(AttemptOutcome {
+                status: StepStatus::Failed(strict_err),
+                request: Some(request_trace),
+                response: None,
+                validations: Vec::new(),
+                tracked_metric: None,
+                http_status: None,
+                is_transport_error: false,
+                non_retryable: true,
+            }));
+        }
+
+        if use_mock {
+            let res =
+                match tokio::time::timeout(step_timeout, self.execute_mock(step_def, ctx)).await {
+                    Ok(res) => res,
+                    Err(_) => Err(anyhow!("Step timeout of {:?} exceeded", step_timeout)),
+                };
+            Ok((resolved_protocol, true, res))
+        } else {
+            let fut = async {
+                match resolved_protocol {
+                    "http" | "https" => HttpExecutor.execute(step_def, ctx).await,
+                    "grpc" => GrpcExecutor.execute(step_def, ctx).await,
+                    "ldap" => LdapExecutor.execute(step_def, ctx).await,
+                    "postgres" => PostgresExecutor.execute(step_def, ctx).await,
+                    "cassandra" => CassandraExecutor.execute(step_def, ctx).await,
+                    "kafka" | "eventhub" => KafkaExecutor.execute(step_def, ctx).await,
+                    "script" => ScriptExecutor.execute(step_def, ctx).await,
+                    other => Err(anyhow!("Unsupported protocol: {}", other)),
+                }
+            };
+            let res = match tokio::time::timeout(step_timeout, fut).await {
+                Ok(res) => res,
+                Err(_) => Err(anyhow!("Step timeout of {:?} exceeded", step_timeout)),
+            };
+            Ok((resolved_protocol, false, res))
+        }
+    }
+
+    async fn execute_delay_step(
+        &self,
+        task: &ExecutionTask,
+        delay_cfg: &DelayConfig,
+        ctx: &VuContext,
+    ) -> Result<StepStatus> {
+        let context_before = ctx.redacted_variables();
+        let dur = match resolve_delay_duration(delay_cfg, ctx, self.plan.config.strict_variables) {
+            Ok(d) => d,
+            Err(e) => return self.record_synthetic_step_failure(task, ctx, e.to_string()),
+        };
+
+        let start = std::time::Instant::now();
+        let _interrupted = self.sleep_cancellable(dur).await;
+        let latency_ms = start.elapsed().as_millis() as u64;
+        let context_after = ctx.redacted_variables();
+
+        let request_trace = StepRequestTrace {
+            protocol: "delay".to_string(),
+            mocked: false,
+            method: None,
+            target: Some(format!("{}ms", dur.as_millis())),
+            headers: HashMap::new(),
+            body: None,
+        };
+        let status = StepStatus::Success;
+        self.persist_step_result(
+            task,
+            1,
+            status.clone(),
+            latency_ms,
+            Some(request_trace),
+            None,
+            Vec::new(),
+            None,
+            context_before,
+            context_after,
+        )?;
+        Ok(status)
+    }
+
+    async fn execute_poll_step(
+        &mut self,
+        task: &ExecutionTask,
+        poll_cfg: &PollConfig,
+        ctx: &mut VuContext,
+    ) -> Result<StepStatus> {
+        let step_def = &task.step_definition;
+        let base_interval = parse_duration(poll_cfg.interval.trim())
+            .ok_or_else(|| anyhow!("Invalid poll.interval '{}'", poll_cfg.interval))?;
+        let within_limit = parse_duration(poll_cfg.within.trim())
+            .ok_or_else(|| anyhow!("Invalid poll.within '{}'", poll_cfg.within))?;
+        let max_attempts = poll_cfg.max_attempts.max(1);
+        let backoff = poll_cfg.backoff.as_deref().unwrap_or("constant");
+        let max_interval = poll_cfg
+            .max_interval
+            .as_deref()
+            .and_then(|s| parse_duration(s.trim()))
+            .unwrap_or_else(|| Duration::from_secs(30));
+        let jitter = poll_cfg.jitter.unwrap_or(0.0);
+
+        let default_step_timeout = Duration::from_millis(self.plan.config.step_timeout_ms);
+        let step_timeout = step_def
+            .timeout
+            .as_deref()
+            .and_then(parse_duration)
+            .unwrap_or(default_step_timeout);
+
+        let poll_start = std::time::Instant::now();
+        let initial_context_before = ctx.redacted_variables();
+
+        let mut last_request: Option<StepRequestTrace> = None;
+        let mut last_response: Option<StepResponseTrace> = None;
+        let mut last_validations: Vec<ValidationResult> = Vec::new();
+        let mut last_error: Option<String> = None;
+        let mut attempts_run: u32 = 0;
+
+        for attempt in 1..=max_attempts {
+            if self.is_cancelled() {
+                last_error = Some("Poll cancelled before attempt".to_string());
+                break;
+            }
+            if self.deadline_expired() {
+                last_error = Some("Run deadline expired during poll".to_string());
+                break;
+            }
+            let Some(remaining) = within_limit.checked_sub(poll_start.elapsed()) else {
+                break;
+            };
+            if remaining.is_zero() {
+                break;
+            }
+
+            attempts_run = attempt;
+            let effective_timeout = step_timeout.min(remaining);
+
+            let (resolved_protocol_label, use_mock, exec_outcome) = match self
+                .dispatch_step_attempt(step_def, effective_timeout, ctx)
+                .await
+            {
+                Ok(ok) => ok,
+                Err(early) => {
+                    let latency_ms = poll_start.elapsed().as_millis() as u64;
+                    let context_after = ctx.redacted_variables();
+                    self.persist_step_result(
+                        task,
+                        attempt,
+                        early.status.clone(),
+                        latency_ms,
+                        early.request,
+                        early.response,
+                        early.validations,
+                        early.tracked_metric,
+                        initial_context_before,
+                        context_after,
+                    )?;
+                    return Ok(early.status);
+                }
+            };
+
+            let mut request_trace =
+                build_request_trace(step_def, resolved_protocol_label, use_mock, ctx);
+            if let Some(req_body) = request_trace.body.as_mut() {
+                redact_json_value(req_body);
+            }
+
+            match exec_outcome {
+                Err(e) => {
+                    let msg = e.to_string();
+                    if msg.starts_with(STRICT_UNRESOLVED_PREFIX) {
+                        let latency_ms = poll_start.elapsed().as_millis() as u64;
+                        let status = StepStatus::Failed(msg);
+                        let context_after = ctx.redacted_variables();
+                        self.persist_step_result(
+                            task,
+                            attempt,
+                            status.clone(),
+                            latency_ms,
+                            Some(request_trace),
+                            None,
+                            Vec::new(),
+                            None,
+                            initial_context_before,
+                            context_after,
+                        )?;
+                        return Ok(status);
+                    }
+                    last_request = Some(request_trace);
+                    last_response = None;
+                    last_validations = Vec::new();
+                    last_error = Some(msg);
+                }
+                Ok(response) => {
+                    if let Some(extract_map) = &step_def.extract {
+                        for (var_name, extract_path) in extract_map {
+                            if let Some(extracted_val) = response.extract_value(extract_path) {
+                                ctx.set_typed(var_name.clone(), extracted_val);
+                            }
+                        }
+                    }
+
+                    let mut response_trace = StepResponseTrace {
+                        status_code: response.status_code,
+                        headers: redact_map(&response.headers),
+                        body: response
+                            .body_json
+                            .clone()
+                            .or_else(|| response.body_text.clone().map(serde_json::Value::String)),
+                    };
+                    if let Some(resp_body) = response_trace.body.as_mut() {
+                        redact_json_value(resp_body);
+                    }
+
+                    let until_eval = evaluate_validation_rules(
+                        &poll_cfg.until,
+                        &response,
+                        ctx,
+                        self.plan.config.strict_variables,
+                        "poll.until",
+                    );
+
+                    if let Some(fatal) = until_eval.first_fatal_error {
+                        let latency_ms = poll_start.elapsed().as_millis() as u64;
+                        let status = StepStatus::Failed(fatal);
+                        let context_after = ctx.redacted_variables();
+                        self.persist_step_result(
+                            task,
+                            attempt,
+                            status.clone(),
+                            latency_ms,
+                            Some(request_trace),
+                            Some(response_trace),
+                            until_eval.validations,
+                            None,
+                            initial_context_before,
+                            context_after,
+                        )?;
+                        return Ok(status);
+                    }
+
+                    if until_eval.first_failed_rule.is_none() {
+                        let mut validations = until_eval.validations;
+                        let mut has_status_validation = until_eval.has_status_validation;
+                        let mut first_failed_rule = None;
+                        let mut first_fatal = None;
+
+                        if let Some(step_rules) = &step_def.validate {
+                            let step_eval = evaluate_validation_rules(
+                                step_rules,
+                                &response,
+                                ctx,
+                                self.plan.config.strict_variables,
+                                "validate",
+                            );
+                            has_status_validation |= step_eval.has_status_validation;
+                            first_failed_rule = step_eval.first_failed_rule;
+                            first_fatal = step_eval.first_fatal_error;
+                            validations.extend(step_eval.validations);
+                        }
+
+                        let status_error = compute_status_error(
+                            step_def,
+                            self.plan.config.fail_on_http_error,
+                            resolved_protocol_label,
+                            response.status_code,
+                            has_status_validation,
+                        );
+
+                        let mut status = if let Some(err) = first_fatal {
+                            StepStatus::Failed(err)
+                        } else if let Some(err) = status_error {
+                            StepStatus::Failed(err)
+                        } else if let Some(rule) = first_failed_rule {
+                            StepStatus::Failed(format!("Validation failed: {}", rule))
+                        } else {
+                            StepStatus::Success
+                        };
+
+                        let tracked_metric = if let Some(tm) = &step_def.track_metric {
+                            let step_ok = matches!(status, StepStatus::Success);
+                            match evaluate_track_metric(
+                                tm,
+                                &response,
+                                &request_trace,
+                                ctx,
+                                step_ok,
+                                self.plan.config.strict_variables,
+                            ) {
+                                Ok(sample) => sample,
+                                Err(e) => {
+                                    if step_ok {
+                                        status = StepStatus::Failed(e.to_string());
+                                    }
+                                    None
+                                }
+                            }
+                        } else {
+                            None
+                        };
+
+                        let latency_ms = poll_start.elapsed().as_millis() as u64;
+                        let context_after = ctx.redacted_variables();
+                        self.persist_step_result(
+                            task,
+                            attempt,
+                            status.clone(),
+                            latency_ms,
+                            Some(request_trace),
+                            Some(response_trace),
+                            validations,
+                            tracked_metric,
+                            initial_context_before,
+                            context_after,
+                        )?;
+                        return Ok(status);
+                    }
+
+                    last_error = Some(format!(
+                        "Poll until condition not satisfied: {}",
+                        until_eval.first_failed_rule.unwrap_or_default()
+                    ));
+                    last_request = Some(request_trace);
+                    last_response = Some(response_trace);
+                    last_validations = until_eval.validations;
+                }
+            }
+
+            if attempt >= max_attempts {
+                break;
+            }
+            let Some(remaining_after) = within_limit.checked_sub(poll_start.elapsed()) else {
+                break;
+            };
+            if remaining_after.is_zero() {
+                break;
+            }
+            let wait_dur =
+                compute_poll_sleep(base_interval, attempt, backoff, max_interval, jitter)
+                    .min(remaining_after);
+            if self.sleep_cancellable(wait_dur).await {
+                break;
+            }
+        }
+
+        let latency_ms = poll_start.elapsed().as_millis() as u64;
+        let detail = last_error.unwrap_or_else(|| "within timeout exceeded".to_string());
+        let final_reason = format!(
+            "Poll exhausted after {} attempt(s) in {}ms (within {}, max_attempts={}): {}",
+            attempts_run, latency_ms, poll_cfg.within, max_attempts, detail
+        );
+        let status = StepStatus::Failed(final_reason);
+        let context_after = ctx.redacted_variables();
+        self.persist_step_result(
+            task,
+            attempts_run.max(1),
+            status.clone(),
+            latency_ms,
+            last_request,
+            last_response,
+            last_validations,
+            None,
+            initial_context_before,
+            context_after,
+        )?;
+        Ok(status)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn persist_step_result(
+        &self,
+        task: &ExecutionTask,
+        retry_attempt: u32,
+        status: StepStatus,
+        latency_ms: u64,
+        request: Option<StepRequestTrace>,
+        response: Option<StepResponseTrace>,
+        validations: Vec<ValidationResult>,
+        tracked_metric: Option<TrackedMetricSample>,
+        context_before: HashMap<String, String>,
+        context_after: HashMap<String, String>,
+    ) -> Result<()> {
+        let context_diff = compute_context_diff(&context_before, &context_after);
+        let include_payloads = match self.plan.config.trace_mode.as_str() {
+            "full" => true,
+            "failures_only" => matches!(status, StepStatus::Failed(_)),
+            _ => false,
+        };
+        let result = StepResult {
+            run_id: self.plan.run_id.clone(),
+            vu_id: self.vu_id,
+            iteration: self.iteration,
+            task_id: task.task_id.clone(),
+            step_name: task.step_name.clone(),
+            retry_attempt,
+            status,
+            latency_ms,
+            executed_at: Utc::now(),
+            request: if include_payloads { request } else { None },
+            response: if include_payloads { response } else { None },
+            context_diff,
+            validations,
+            tracked_metric,
+            context_before,
+            context_after,
+        };
+        let key = self.result_storage_key(&task.task_id, retry_attempt);
+        self.store.set_vu_context(
+            &self.plan.run_id,
+            self.vu_id,
+            &key,
+            &serde_json::to_string(&result)?,
+        )?;
+        Ok(())
+    }
+
     #[tracing::instrument(
         level = "debug",
         name = "evento.step",
@@ -377,97 +1091,16 @@ impl VuWorker {
         step_timeout: Duration,
         ctx: &mut VuContext,
     ) -> AttemptOutcome {
-        let mock_strategy = self.plan.config.mock_strategy.as_str();
-        let has_protocol = step_def.protocol.is_some();
-        let has_script = step_def.script.is_some();
-        let is_script_protocol = step_def.protocol.as_deref() == Some("script");
-        let is_script_only = (!has_protocol && has_script) || is_script_protocol;
-
-        let (resolved_protocol_label, use_mock, exec_outcome): (
-            &str,
-            bool,
-            Result<ProtocolResponse>,
-        ) = if is_script_only {
-            let res =
-                match tokio::time::timeout(step_timeout, ScriptExecutor.execute(step_def, ctx))
-                    .await
-                {
-                    Ok(res) => res,
-                    Err(_) => Err(anyhow!("Step timeout of {:?} exceeded", step_timeout)),
-                };
-            ("script", false, res)
-        } else {
-            let use_mock = match mock_strategy {
-                "required" => {
-                    if step_def.mock.is_none() {
-                        return AttemptOutcome {
-                                status: StepStatus::Failed(
-                                    "Mock strategy is 'required', but no mock configuration found for step"
-                                        .to_string(),
-                                ),
-                                request: Some(build_request_trace(
-                                    step_def,
-                                    step_def.protocol.as_deref().unwrap_or("unknown"),
-                                    false,
-                                    ctx,
-                                )),
-                                response: None,
-                                validations: Vec::new(),
-                                http_status: None,
-                                is_transport_error: false,
-                            };
-                    }
-                    true
-                }
-                "auto" => step_def.mock.is_some(),
-                "disabled" => false,
-                _ => false,
-            };
-
-            let raw_protocol = step_def.protocol.as_deref().unwrap_or("unknown");
-            let resolved_protocol = resolve_protocol_name(raw_protocol, step_def);
-
-            if use_mock {
-                let res = match tokio::time::timeout(step_timeout, self.execute_mock(step_def, ctx))
-                    .await
-                {
-                    Ok(res) => res,
-                    Err(_) => Err(anyhow!("Step timeout of {:?} exceeded", step_timeout)),
-                };
-                (resolved_protocol, true, res)
-            } else if step_def.protocol.is_none() {
-                return AttemptOutcome {
-                    status: StepStatus::Failed(
-                        "No mock or protocol configuration found".to_string(),
-                    ),
-                    request: None,
-                    response: None,
-                    validations: Vec::new(),
-                    http_status: None,
-                    is_transport_error: false,
-                };
-            } else {
-                let fut = async {
-                    match resolved_protocol {
-                        "http" | "https" => HttpExecutor.execute(step_def, ctx).await,
-                        "grpc" => GrpcExecutor.execute(step_def, ctx).await,
-                        "ldap" => LdapExecutor.execute(step_def, ctx).await,
-                        "postgres" => PostgresExecutor.execute(step_def, ctx).await,
-                        "cassandra" => CassandraExecutor.execute(step_def, ctx).await,
-                        "kafka" | "eventhub" => KafkaExecutor.execute(step_def, ctx).await,
-                        "script" => ScriptExecutor.execute(step_def, ctx).await,
-                        other => Err(anyhow!("Unsupported protocol: {}", other)),
-                    }
-                };
-                let res = match tokio::time::timeout(step_timeout, fut).await {
-                    Ok(res) => res,
-                    Err(_) => Err(anyhow!("Step timeout of {:?} exceeded", step_timeout)),
-                };
-                (resolved_protocol, false, res)
-            }
+        let (resolved_protocol_label, use_mock, exec_outcome) = match self
+            .dispatch_step_attempt(step_def, step_timeout, ctx)
+            .await
+        {
+            Ok(ok) => ok,
+            Err(early) => return *early,
         };
 
-        let request_trace = build_request_trace(step_def, resolved_protocol_label, use_mock, ctx);
+        let mut request_trace =
+            build_request_trace(step_def, resolved_protocol_label, use_mock, ctx);
         tracing::Span::current().record("protocol", resolved_protocol_label);
 
         match exec_outcome {
@@ -480,7 +1113,7 @@ impl VuWorker {
                     mocked = use_mock,
                     "step attempt finished"
                 );
-                let response_trace = StepResponseTrace {
+                let mut response_trace = StepResponseTrace {
                     status_code: response.status_code,
                     headers: redact_map(&response.headers),
                     body: response
@@ -491,79 +1124,95 @@ impl VuWorker {
 
                 if let Some(extract_map) = &step_def.extract {
                     for (var_name, extract_path) in extract_map {
-                        if let Some(extracted_val) = response.extract(extract_path) {
-                            ctx.set(var_name.clone(), extracted_val);
+                        if let Some(extracted_val) = response.extract_value(extract_path) {
+                            ctx.set_typed(var_name.clone(), extracted_val);
                         }
                     }
                 }
 
-                let mut validations = Vec::new();
-                let mut first_failed_rule: Option<String> = None;
-                let mut has_status_validation = false;
-                if let Some(rules) = &step_def.validate {
-                    for rule in rules {
-                        if rule.trim_start().starts_with("response.status") {
-                            has_status_validation = true;
-                        }
-                        let passed = ctx.evaluate_boolean_rule(rule, &response);
-                        if !passed && first_failed_rule.is_none() {
-                            first_failed_rule = Some(rule.clone());
-                        }
-                        validations.push(ValidationResult {
-                            rule: rule.clone(),
-                            passed,
-                        });
-                    }
-                }
-
-                let status_error = if let Some(expected) = &step_def.expected_status {
-                    if !expected.contains(response.status_code) {
-                        Some(format!(
-                            "Unexpected status {}: expected {}",
-                            response.status_code, expected
-                        ))
-                    } else {
-                        None
-                    }
+                let rule_eval = if let Some(rules) = &step_def.validate {
+                    evaluate_validation_rules(
+                        rules,
+                        &response,
+                        ctx,
+                        self.plan.config.strict_variables,
+                        "validate",
+                    )
                 } else {
-                    let fail_on_http_error = step_def
-                        .fail_on_http_error
-                        .unwrap_or(self.plan.config.fail_on_http_error);
-                    if fail_on_http_error && !has_status_validation {
-                        if resolved_protocol_label == "grpc" && response.status_code != 0 {
-                            Some(format!("gRPC Error {}", response.status_code))
-                        } else if resolved_protocol_label == "ldap" && response.status_code != 0 {
-                            Some(format!("LDAP Error {}", response.status_code))
-                        } else if !matches!(resolved_protocol_label, "grpc" | "ldap")
-                            && response.status_code >= 400
-                        {
-                            Some(format!("Protocol Error {}", response.status_code))
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
+                    RuleEvalSummary::default()
                 };
 
-                let status = if let Some(err) = status_error {
+                let status_error = compute_status_error(
+                    step_def,
+                    self.plan.config.fail_on_http_error,
+                    resolved_protocol_label,
+                    response.status_code,
+                    rule_eval.has_status_validation,
+                );
+
+                let mut non_retryable = rule_eval.first_fatal_error.is_some();
+                let mut status = if let Some(err) = rule_eval.first_fatal_error {
                     StepStatus::Failed(err)
-                } else if let Some(rule) = first_failed_rule {
+                } else if let Some(err) = status_error {
+                    StepStatus::Failed(err)
+                } else if let Some(rule) = rule_eval.first_failed_rule {
                     StepStatus::Failed(format!("Validation failed: {}", rule))
                 } else {
                     StepStatus::Success
                 };
 
+                let tracked_metric = if let Some(tm) = &step_def.track_metric {
+                    let step_ok = matches!(status, StepStatus::Success);
+                    match evaluate_track_metric(
+                        tm,
+                        &response,
+                        &request_trace,
+                        ctx,
+                        step_ok,
+                        self.plan.config.strict_variables,
+                    ) {
+                        Ok(sample) => sample,
+                        Err(e) => {
+                            let msg = e.to_string();
+                            if msg.starts_with(STRICT_UNRESOLVED_PREFIX)
+                                || msg.contains("invalid expression")
+                            {
+                                non_retryable = true;
+                            }
+                            if step_ok {
+                                status = StepStatus::Failed(msg);
+                            }
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+
+                if let Some(req_body) = request_trace.body.as_mut() {
+                    redact_json_value(req_body);
+                }
+                if let Some(resp_body) = response_trace.body.as_mut() {
+                    redact_json_value(resp_body);
+                }
+
                 AttemptOutcome {
                     status,
                     request: Some(request_trace),
                     response: Some(response_trace),
-                    validations,
+                    validations: rule_eval.validations,
+                    tracked_metric,
                     http_status: Some(response.status_code),
                     is_transport_error: false,
+                    non_retryable,
                 }
             }
             Err(e) => {
+                if let Some(req_body) = request_trace.body.as_mut() {
+                    redact_json_value(req_body);
+                }
+                let err_msg = e.to_string();
+                let is_strict = err_msg.starts_with(STRICT_UNRESOLVED_PREFIX);
                 tracing::warn!(
                     step_name = %step_def.name,
                     protocol = resolved_protocol_label,
@@ -571,12 +1220,14 @@ impl VuWorker {
                     "step attempt transport error"
                 );
                 AttemptOutcome {
-                    status: StepStatus::Failed(e.to_string()),
+                    status: StepStatus::Failed(err_msg),
                     request: Some(request_trace),
                     response: None,
                     validations: Vec::new(),
+                    tracked_metric: None,
                     http_status: None,
-                    is_transport_error: true,
+                    is_transport_error: !is_strict,
+                    non_retryable: is_strict,
                 }
             }
         }
@@ -600,7 +1251,7 @@ impl VuWorker {
         if let Some(body_yaml) = &step_def.body
             && let Ok(body_json) = serde_json::to_value(body_yaml)
         {
-            let interpolated_req = interpolate_json_value(&body_json, ctx, &extras);
+            let interpolated_req = ctx.interpolate_json_value(&body_json, &extras);
             flatten_json_into_extras("$request.body", &interpolated_req, &mut extras);
         }
 
@@ -608,6 +1259,18 @@ impl VuWorker {
 
         if let Some(behavior) = &mock.behavior {
             if let Some(latency) = &behavior.latency {
+                if self.plan.config.strict_variables
+                    && let MockLatency::Fixed(fixed_str) = latency
+                {
+                    let missing = ctx.find_unresolved_in_str(fixed_str, &extras);
+                    if !missing.is_empty() {
+                        return Err(anyhow!(
+                            "{}mock.behavior.latency ({})",
+                            STRICT_UNRESOLVED_PREFIX,
+                            missing.join(", ")
+                        ));
+                    }
+                }
                 let dur = sample_mock_latency(latency, ctx, &extras);
                 if !dur.is_zero() {
                     sleep(dur).await;
@@ -624,6 +1287,14 @@ impl VuWorker {
                 && rand::random::<f64>() < error_rate
             {
                 if let Some(err_resp) = &behavior.error_response {
+                    if self.plan.config.strict_variables {
+                        validate_mock_response_strict(
+                            err_resp,
+                            "mock.behavior.error_response",
+                            ctx,
+                            &extras,
+                        )?;
+                    }
                     let mut resp = build_mock_protocol_response(
                         err_resp,
                         ctx,
@@ -683,6 +1354,10 @@ impl VuWorker {
             });
         };
 
+        if self.plan.config.strict_variables {
+            validate_mock_response_strict(resp_def, "mock.response", ctx, &extras)?;
+        }
+
         if let Some(lat_str) = resp_def.latency.as_deref().or(resp_def.delay.as_deref()) {
             let resolved_lat = ctx.interpolate_with_extras(lat_str, &extras);
             if let Some(dur) = parse_duration(&resolved_lat)
@@ -708,6 +1383,7 @@ impl VuWorker {
         for (branch_idx, branch_steps) in branches.iter().enumerate() {
             let mut branch_worker =
                 VuWorker::new(self.vu_id, self.plan.clone(), self.store.clone());
+            branch_worker.iteration = self.iteration;
             let mut branch_ctx = ctx.clone();
             let steps_owned = branch_steps.clone();
             let parent_id = task.task_id.clone();
@@ -724,19 +1400,32 @@ impl VuWorker {
                         .execute_task_boxed(&sub_task, &mut branch_ctx)
                         .await?;
                     if let StepStatus::Failed(reason) = status {
-                        return Ok((StepStatus::Failed(reason), branch_ctx.variables));
+                        return Ok((
+                            StepStatus::Failed(reason),
+                            branch_ctx.variables,
+                            branch_ctx.typed_values,
+                        ));
                     }
                 }
-                Ok::<_, anyhow::Error>((StepStatus::Success, branch_ctx.variables))
+                Ok::<_, anyhow::Error>((
+                    StepStatus::Success,
+                    branch_ctx.variables,
+                    branch_ctx.typed_values,
+                ))
             });
         }
 
         let mut overall_status = StepStatus::Success;
         while let Some(res) = join_set.join_next().await {
             match res {
-                Ok(Ok((status, branch_vars))) => {
+                Ok(Ok((status, branch_vars, branch_typed))) => {
                     for (k, v) in branch_vars {
-                        ctx.set(k, v);
+                        if !branch_typed.contains_key(&k) {
+                            ctx.set(k, v);
+                        }
+                    }
+                    for (k, v) in branch_typed {
+                        ctx.set_typed(k, v);
                     }
                     if let StepStatus::Failed(_) = status
                         && matches!(overall_status, StepStatus::Success)
@@ -759,6 +1448,7 @@ impl VuWorker {
         let result = StepResult {
             run_id: self.plan.run_id.clone(),
             vu_id: self.vu_id,
+            iteration: self.iteration,
             task_id: task.task_id.clone(),
             step_name: task.step_name.clone(),
             retry_attempt: 1,
@@ -769,13 +1459,11 @@ impl VuWorker {
             response: None,
             context_diff,
             validations: Vec::new(),
+            tracked_metric: None,
             context_before,
             context_after,
         };
-        let key = format!(
-            "run:{}:vu:{}:task:{}:attempt:1",
-            self.plan.run_id, self.vu_id, task.task_id
-        );
+        let key = self.result_storage_key(&task.task_id, 1);
         self.store.set_vu_context(
             &self.plan.run_id,
             self.vu_id,
@@ -864,6 +1552,8 @@ impl VuWorker {
                     with: None,
                     outputs_to: None,
                     mock: None,
+                    delay: None,
+                    poll: None,
                 };
                 let task = ExecutionTask {
                     task_id: format!("{}_iter_{}_inline", parent_task_id, iter),
@@ -877,13 +1567,549 @@ impl VuWorker {
     }
 }
 
+const STRICT_UNRESOLVED_PREFIX: &str = "Unresolved variable(s) in strict mode: ";
+
 struct AttemptOutcome {
     status: StepStatus,
     request: Option<StepRequestTrace>,
     response: Option<StepResponseTrace>,
     validations: Vec<ValidationResult>,
+    tracked_metric: Option<TrackedMetricSample>,
     http_status: Option<u16>,
     is_transport_error: bool,
+    non_retryable: bool,
+}
+
+fn push_str_findings(
+    ctx: &VuContext,
+    field: impl Into<String>,
+    raw: &str,
+    extras: &HashMap<String, String>,
+    findings: &mut Vec<(String, Vec<String>)>,
+) {
+    let missing = ctx.find_unresolved_in_str(raw, extras);
+    if !missing.is_empty() {
+        findings.push((field.into(), missing));
+    }
+}
+
+fn push_sorted_map_findings(
+    ctx: &VuContext,
+    prefix: &str,
+    map: &HashMap<String, String>,
+    extras: &HashMap<String, String>,
+    check_keys: bool,
+    findings: &mut Vec<(String, Vec<String>)>,
+) {
+    let mut keys: Vec<&String> = map.keys().collect();
+    keys.sort();
+    for k in keys {
+        if check_keys {
+            push_str_findings(ctx, format!("{prefix}[{k}] (key)"), k, extras, findings);
+        }
+        if let Some(v) = map.get(k) {
+            push_str_findings(ctx, format!("{prefix}.{k}"), v, extras, findings);
+        }
+    }
+}
+
+fn format_unresolved_findings(findings: &[(String, Vec<String>)]) -> String {
+    let parts: Vec<String> = findings
+        .iter()
+        .map(|(field, tokens)| format!("{field} ({})", tokens.join(", ")))
+        .collect();
+    format!("{STRICT_UNRESOLVED_PREFIX}{}", parts.join(", "))
+}
+
+fn validate_step_strict_variables(
+    step_def: &Step,
+    resolved_protocol: &str,
+    ctx: &VuContext,
+) -> std::result::Result<(), String> {
+    let empty_extras = HashMap::new();
+    let mut findings = Vec::new();
+
+    for (field, opt) in [
+        ("endpoint", step_def.endpoint.as_deref()),
+        ("method", step_def.method.as_deref()),
+        ("connection", step_def.connection.as_deref()),
+        ("topic", step_def.topic.as_deref()),
+        ("service", step_def.service.as_deref()),
+        ("query", step_def.query.as_deref()),
+        ("descriptor_set", step_def.descriptor_set.as_deref()),
+    ] {
+        if let Some(val) = opt {
+            push_str_findings(ctx, field, val, &empty_extras, &mut findings);
+        }
+    }
+
+    if let Some(headers) = &step_def.headers {
+        push_sorted_map_findings(ctx, "headers", headers, &empty_extras, false, &mut findings);
+    }
+    if let Some(params) = &step_def.params {
+        push_sorted_map_findings(ctx, "params", params, &empty_extras, true, &mut findings);
+    }
+    if let Some(metadata) = &step_def.metadata {
+        push_sorted_map_findings(
+            ctx,
+            "metadata",
+            metadata,
+            &empty_extras,
+            false,
+            &mut findings,
+        );
+    }
+
+    if let Some(body_yaml) = &step_def.body
+        && let Ok(body_json) = serde_json::to_value(body_yaml)
+    {
+        findings.extend(ctx.find_unresolved_in_json(&body_json, "body", &empty_extras));
+    }
+    if let Some(msg_yaml) = &step_def.message
+        && let Ok(msg_json) = serde_json::to_value(msg_yaml)
+    {
+        findings.extend(ctx.find_unresolved_in_json(&msg_json, "message", &empty_extras));
+    }
+
+    if let Some(proto_files) = &step_def.proto {
+        for (idx, path) in proto_files.as_vec().iter().enumerate() {
+            push_str_findings(
+                ctx,
+                format!("proto[{idx}]"),
+                path,
+                &empty_extras,
+                &mut findings,
+            );
+        }
+    }
+    if let Some(includes) = &step_def.proto_includes {
+        for (idx, dir) in includes.iter().enumerate() {
+            push_str_findings(
+                ctx,
+                format!("proto_includes[{idx}]"),
+                dir,
+                &empty_extras,
+                &mut findings,
+            );
+        }
+    }
+
+    if let Some(tls) = &step_def.tls {
+        for (field, opt) in [
+            ("tls.ca_cert", tls.ca_cert.as_deref()),
+            ("tls.client_cert", tls.client_cert.as_deref()),
+            ("tls.client_key", tls.client_key.as_deref()),
+            ("tls.domain_name", tls.domain_name.as_deref()),
+        ] {
+            if let Some(val) = opt {
+                push_str_findings(ctx, field, val, &empty_extras, &mut findings);
+            }
+        }
+    }
+
+    if let Some(ldap_cfg) = &step_def.ldap {
+        for (field, opt) in [
+            ("ldap.operation", ldap_cfg.operation.as_deref()),
+            ("ldap.base_dn", ldap_cfg.base_dn.as_deref()),
+            ("ldap.scope", ldap_cfg.scope.as_deref()),
+            ("ldap.filter", ldap_cfg.filter.as_deref()),
+            ("ldap.user_dn", ldap_cfg.user_dn.as_deref()),
+            ("ldap.password", ldap_cfg.password.as_deref()),
+            ("ldap.bind_dn", ldap_cfg.bind_dn.as_deref()),
+            ("ldap.bind_password", ldap_cfg.bind_password.as_deref()),
+            ("ldap.dn_attribute", ldap_cfg.dn_attribute.as_deref()),
+        ] {
+            if let Some(val) = opt {
+                push_str_findings(ctx, field, val, &empty_extras, &mut findings);
+            }
+        }
+        if let Some(attrs) = &ldap_cfg.attributes {
+            for (idx, attr) in attrs.iter().enumerate() {
+                push_str_findings(
+                    ctx,
+                    format!("ldap.attributes[{idx}]"),
+                    attr,
+                    &empty_extras,
+                    &mut findings,
+                );
+            }
+        }
+    }
+
+    if resolved_protocol == "grpc"
+        && let Some(defaults) = &ctx.grpc_defaults
+    {
+        if step_def.endpoint.is_none()
+            && step_def.connection.is_none()
+            && let Some(ep) = defaults.endpoint.as_deref()
+        {
+            push_str_findings(
+                ctx,
+                "config.grpc.endpoint",
+                ep,
+                &empty_extras,
+                &mut findings,
+            );
+        }
+        if step_def.proto.is_none()
+            && let Some(proto_files) = &defaults.proto
+        {
+            for (idx, path) in proto_files.as_vec().iter().enumerate() {
+                push_str_findings(
+                    ctx,
+                    format!("config.grpc.proto[{idx}]"),
+                    path,
+                    &empty_extras,
+                    &mut findings,
+                );
+            }
+        }
+        if step_def.proto_includes.is_none()
+            && let Some(includes) = &defaults.proto_includes
+        {
+            for (idx, dir) in includes.iter().enumerate() {
+                push_str_findings(
+                    ctx,
+                    format!("config.grpc.proto_includes[{idx}]"),
+                    dir,
+                    &empty_extras,
+                    &mut findings,
+                );
+            }
+        }
+        if step_def.descriptor_set.is_none()
+            && let Some(ds) = defaults.descriptor_set.as_deref()
+        {
+            push_str_findings(
+                ctx,
+                "config.grpc.descriptor_set",
+                ds,
+                &empty_extras,
+                &mut findings,
+            );
+        }
+        if let Some(meta) = &defaults.metadata {
+            let mut keys: Vec<&String> = meta.keys().collect();
+            keys.sort();
+            for k in keys {
+                let norm = k.trim().to_ascii_lowercase();
+                let overridden = step_def
+                    .metadata
+                    .as_ref()
+                    .is_some_and(|m| m.keys().any(|sk| sk.trim().to_ascii_lowercase() == norm))
+                    || step_def
+                        .headers
+                        .as_ref()
+                        .is_some_and(|h| h.keys().any(|sk| sk.trim().to_ascii_lowercase() == norm));
+                if !overridden && let Some(v) = meta.get(k) {
+                    push_str_findings(
+                        ctx,
+                        format!("config.grpc.metadata.{k}"),
+                        v,
+                        &empty_extras,
+                        &mut findings,
+                    );
+                }
+            }
+        }
+        if step_def.tls.is_none()
+            && let Some(tls) = &defaults.tls
+        {
+            for (field, opt) in [
+                ("config.grpc.tls.ca_cert", tls.ca_cert.as_deref()),
+                ("config.grpc.tls.client_cert", tls.client_cert.as_deref()),
+                ("config.grpc.tls.client_key", tls.client_key.as_deref()),
+                ("config.grpc.tls.domain_name", tls.domain_name.as_deref()),
+            ] {
+                if let Some(val) = opt {
+                    push_str_findings(ctx, field, val, &empty_extras, &mut findings);
+                }
+            }
+        }
+    }
+
+    if resolved_protocol == "ldap"
+        && let Some(defaults) = &ctx.ldap_defaults
+    {
+        if step_def.endpoint.is_none()
+            && step_def.connection.is_none()
+            && let Some(ep) = defaults.endpoint.as_deref()
+        {
+            push_str_findings(
+                ctx,
+                "config.ldap.endpoint",
+                ep,
+                &empty_extras,
+                &mut findings,
+            );
+        }
+        if step_def
+            .ldap
+            .as_ref()
+            .and_then(|l| l.bind_dn.as_ref())
+            .is_none()
+            && let Some(bd) = defaults.bind_dn.as_deref()
+        {
+            push_str_findings(ctx, "config.ldap.bind_dn", bd, &empty_extras, &mut findings);
+        }
+        if step_def
+            .ldap
+            .as_ref()
+            .and_then(|l| l.bind_password.as_ref())
+            .is_none()
+            && let Some(bp) = defaults.bind_password.as_deref()
+        {
+            push_str_findings(
+                ctx,
+                "config.ldap.bind_password",
+                bp,
+                &empty_extras,
+                &mut findings,
+            );
+        }
+        if step_def
+            .ldap
+            .as_ref()
+            .and_then(|l| l.base_dn.as_ref())
+            .is_none()
+            && let Some(base) = defaults.base_dn.as_deref()
+        {
+            push_str_findings(
+                ctx,
+                "config.ldap.base_dn",
+                base,
+                &empty_extras,
+                &mut findings,
+            );
+        }
+    }
+
+    if findings.is_empty() {
+        Ok(())
+    } else {
+        Err(format_unresolved_findings(&findings))
+    }
+}
+
+fn validate_mock_response_strict(
+    resp: &MockResponse,
+    prefix: &str,
+    ctx: &VuContext,
+    extras: &HashMap<String, String>,
+) -> Result<()> {
+    let mut findings = Vec::new();
+    if let Some(lat) = resp.latency.as_deref() {
+        push_str_findings(ctx, format!("{prefix}.latency"), lat, extras, &mut findings);
+    }
+    if let Some(delay) = resp.delay.as_deref() {
+        push_str_findings(ctx, format!("{prefix}.delay"), delay, extras, &mut findings);
+    }
+    if let Some(hdrs) = &resp.headers {
+        push_sorted_map_findings(
+            ctx,
+            &format!("{prefix}.headers"),
+            hdrs,
+            extras,
+            false,
+            &mut findings,
+        );
+    }
+    if let Some(body_yaml) = &resp.body
+        && let Ok(body_json) = serde_json::to_value(body_yaml)
+    {
+        findings.extend(ctx.find_unresolved_in_json(&body_json, &format!("{prefix}.body"), extras));
+    }
+    if let Some(msg_yaml) = &resp.message
+        && let Ok(msg_json) = serde_json::to_value(msg_yaml)
+    {
+        findings.extend(ctx.find_unresolved_in_json(
+            &msg_json,
+            &format!("{prefix}.message"),
+            extras,
+        ));
+    }
+    if let Some(rows_yaml) = &resp.rows {
+        for (idx, row) in rows_yaml.iter().enumerate() {
+            if let Ok(row_json) = serde_json::to_value(row) {
+                findings.extend(ctx.find_unresolved_in_json(
+                    &row_json,
+                    &format!("{prefix}.rows[{idx}]"),
+                    extras,
+                ));
+            }
+        }
+    }
+    if findings.is_empty() {
+        Ok(())
+    } else {
+        Err(anyhow!("{}", format_unresolved_findings(&findings)))
+    }
+}
+
+fn evaluate_track_metric(
+    tm: &TrackMetric,
+    response: &ProtocolResponse,
+    request: &StepRequestTrace,
+    ctx: &VuContext,
+    step_succeeded: bool,
+    strict_variables: bool,
+) -> Result<Option<TrackedMetricSample>> {
+    if strict_variables {
+        let empty_extras = HashMap::new();
+        let mut findings = Vec::new();
+        push_str_findings(
+            ctx,
+            "track_metric.value",
+            &tm.value,
+            &empty_extras,
+            &mut findings,
+        );
+        if let Some(dim_map) = &tm.dimensions {
+            push_sorted_map_findings(
+                ctx,
+                "track_metric.dimensions",
+                dim_map,
+                &empty_extras,
+                false,
+                &mut findings,
+            );
+        }
+        if !findings.is_empty() {
+            return Err(anyhow!("{}", format_unresolved_findings(&findings)));
+        }
+    }
+    let raw_expr = tm.value.trim();
+    let normalized = raw_expr
+        .replace("json.parse(response.body).", "json.")
+        .replace("json.parse(response.body)", "response.body");
+
+    let (value, is_boolean) = if is_boolean_metric_expr(&normalized) {
+        let matched = ctx
+            .try_evaluate_boolean_rule(&normalized, response)
+            .map_err(|e| {
+                anyhow!(
+                    "track_metric '{}' invalid expression '{}': {}",
+                    tm.name,
+                    tm.value,
+                    e
+                )
+            })?;
+        (if matched { 1.0 } else { 0.0 }, true)
+    } else {
+        let resolved_opt = resolve_metric_expr(&normalized, response, request, ctx);
+        let Some(resolved) = resolved_opt else {
+            if step_succeeded {
+                return Err(anyhow!(
+                    "track_metric '{}' value '{}' did not resolve",
+                    tm.name,
+                    tm.value
+                ));
+            }
+            return Ok(None);
+        };
+
+        let trimmed = resolved.trim();
+        if trimmed.eq_ignore_ascii_case("true") {
+            (1.0, true)
+        } else if trimmed.eq_ignore_ascii_case("false") {
+            (0.0, true)
+        } else if let Ok(num) = trimmed.parse::<f64>()
+            && num.is_finite()
+        {
+            (num, false)
+        } else {
+            if step_succeeded {
+                return Err(anyhow!(
+                    "track_metric '{}' value '{}' resolved to non-numeric '{}'",
+                    tm.name,
+                    tm.value,
+                    trimmed
+                ));
+            }
+            return Ok(None);
+        }
+    };
+
+    let mut dims = HashMap::new();
+    if let Some(dim_map) = &tm.dimensions {
+        for (dim_k, dim_expr) in dim_map {
+            let resolved_dim =
+                resolve_metric_expr(dim_expr, response, request, ctx).unwrap_or_default();
+            dims.insert(dim_k.clone(), resolved_dim);
+        }
+    }
+    let dims = redact_map(&dims);
+
+    Ok(Some(TrackedMetricSample {
+        name: tm.name.trim().to_string(),
+        value,
+        is_boolean,
+        dimensions: dims,
+    }))
+}
+
+fn resolve_metric_expr(
+    expr: &str,
+    response: &ProtocolResponse,
+    request: &StepRequestTrace,
+    ctx: &VuContext,
+) -> Option<String> {
+    let trimmed = expr.trim();
+    if trimmed.contains("${") || trimmed.contains("$${") {
+        let empty = HashMap::new();
+        let (interpolated, unresolved) = ctx.interpolate_checked(trimmed, &empty);
+        return unresolved.is_empty().then_some(interpolated);
+    }
+
+    if trimmed == "response.latency_ms" || trimmed == "response.time" {
+        return Some(response.latency_ms.to_string());
+    }
+    if trimmed == "response.status"
+        || trimmed == "response.status_code"
+        || trimmed == "response.body"
+        || trimmed.starts_with("json.")
+        || trimmed.starts_with("response.body.")
+        || trimmed.starts_with("result.")
+        || trimmed.starts_with("message.")
+        || trimmed.starts_with("header.")
+        || trimmed.starts_with("header[")
+    {
+        return response.extract(trimmed);
+    }
+    if let Some(req_path) = trimmed.strip_prefix("request.body.") {
+        return request
+            .body
+            .as_ref()
+            .and_then(|b| traverse_json_path(b, req_path));
+    }
+    if let Some(req_hdr) = trimmed.strip_prefix("request.headers.") {
+        let target = req_hdr.to_ascii_lowercase();
+        return request
+            .headers
+            .iter()
+            .find(|(k, _)| k.to_ascii_lowercase() == target)
+            .map(|(_, v)| v.clone());
+    }
+    if let Some(ctx_path) = trimmed
+        .strip_prefix("$context.")
+        .or_else(|| trimmed.strip_prefix("context."))
+    {
+        if let Some(direct) = ctx.variables.get(ctx_path) {
+            return Some(direct.clone());
+        }
+        if let Some((root_key, sub_path)) = ctx_path.split_once('.')
+            && let Some(raw_json) = ctx.variables.get(root_key)
+            && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(raw_json)
+        {
+            return traverse_json_path(&parsed, sub_path);
+        }
+        return None;
+    }
+    if let Some(direct) = ctx.variables.get(trimmed) {
+        return Some(direct.clone());
+    }
+
+    Some(trimmed.to_string())
 }
 
 fn build_request_trace(
@@ -1063,7 +2289,7 @@ fn build_request_trace(
     } else if let Some(body_yaml) = &step_def.body {
         serde_json::to_value(body_yaml)
             .ok()
-            .map(|v| interpolate_json_value(&v, ctx, &empty))
+            .map(|v| ctx.interpolate_json_value(&v, &empty))
     } else if let Some(query) = &step_def.query {
         Some(serde_json::Value::String(ctx.interpolate(query)))
     } else if let Some(script) = &step_def.script {
@@ -1071,7 +2297,7 @@ fn build_request_trace(
     } else if let Some(msg_yaml) = &step_def.message {
         serde_json::to_value(msg_yaml)
             .ok()
-            .map(|v| interpolate_json_value(&v, ctx, &empty))
+            .map(|v| ctx.interpolate_json_value(&v, &empty))
     } else {
         None
     };
@@ -1190,15 +2416,15 @@ fn build_mock_protocol_response(
 
     let body_json = if let Some(body_yaml) = &resp.body {
         let json_val = serde_json::to_value(body_yaml)?;
-        Some(interpolate_json_value(&json_val, ctx, extras))
+        Some(ctx.interpolate_json_value(&json_val, extras))
     } else if let Some(msg_yaml) = &resp.message {
         let json_val = serde_json::to_value(msg_yaml)?;
-        Some(interpolate_json_value(&json_val, ctx, extras))
+        Some(ctx.interpolate_json_value(&json_val, extras))
     } else if let Some(rows_yaml) = &resp.rows {
         let mut rows_json = Vec::with_capacity(rows_yaml.len());
         for row in rows_yaml {
             let json_val = serde_json::to_value(row)?;
-            rows_json.push(interpolate_json_value(&json_val, ctx, extras));
+            rows_json.push(ctx.interpolate_json_value(&json_val, extras));
         }
         Some(serde_json::json!({
             "row_count": rows_json.len(),
@@ -1223,31 +2449,6 @@ fn build_mock_protocol_response(
     })
 }
 
-fn interpolate_json_value(
-    val: &serde_json::Value,
-    ctx: &VuContext,
-    extras: &HashMap<String, String>,
-) -> serde_json::Value {
-    match val {
-        serde_json::Value::String(s) => {
-            serde_json::Value::String(ctx.interpolate_with_extras(s, extras))
-        }
-        serde_json::Value::Array(arr) => serde_json::Value::Array(
-            arr.iter()
-                .map(|v| interpolate_json_value(v, ctx, extras))
-                .collect(),
-        ),
-        serde_json::Value::Object(map) => {
-            let mut out = serde_json::Map::new();
-            for (k, v) in map {
-                out.insert(k.clone(), interpolate_json_value(v, ctx, extras));
-            }
-            serde_json::Value::Object(out)
-        }
-        other => other.clone(),
-    }
-}
-
 fn flatten_json_into_extras(
     prefix: &str,
     val: &serde_json::Value,
@@ -1269,9 +2470,233 @@ fn flatten_json_into_extras(
         serde_json::Value::String(s) => {
             extras.insert(prefix.to_string(), s.clone());
         }
-        serde_json::Value::Null => {}
+        serde_json::Value::Null => {
+            extras.insert(prefix.to_string(), String::new());
+        }
         other => {
             extras.insert(prefix.to_string(), other.to_string());
         }
+    }
+}
+
+#[derive(Default)]
+struct RuleEvalSummary {
+    validations: Vec<ValidationResult>,
+    first_failed_rule: Option<String>,
+    first_fatal_error: Option<String>,
+    has_status_validation: bool,
+}
+
+fn evaluate_validation_rules(
+    rules: &[String],
+    response: &ProtocolResponse,
+    ctx: &VuContext,
+    strict_variables: bool,
+    field_label: &str,
+) -> RuleEvalSummary {
+    let mut summary = RuleEvalSummary::default();
+    let empty_extras = HashMap::new();
+
+    for (idx, rule) in rules.iter().enumerate() {
+        if rule_mentions_response_status(rule) {
+            summary.has_status_validation = true;
+        }
+        let passed = if strict_variables {
+            let missing = ctx.find_unresolved_in_str(rule, &empty_extras);
+            if !missing.is_empty() {
+                if summary.first_fatal_error.is_none() {
+                    summary.first_fatal_error = Some(format!(
+                        "Unresolved variable(s) in strict mode: {}[{}] ({})",
+                        field_label,
+                        idx,
+                        missing.join(", ")
+                    ));
+                }
+                false
+            } else {
+                match ctx.try_evaluate_boolean_rule(rule, response) {
+                    Ok(matched) => matched,
+                    Err(err) => {
+                        if summary.first_fatal_error.is_none() {
+                            summary.first_fatal_error =
+                                Some(format!("Invalid validation expression '{}': {}", rule, err));
+                        }
+                        false
+                    }
+                }
+            }
+        } else {
+            match ctx.try_evaluate_boolean_rule(rule, response) {
+                Ok(matched) => matched,
+                Err(err) => {
+                    if summary.first_fatal_error.is_none() {
+                        summary.first_fatal_error =
+                            Some(format!("Invalid validation expression '{}': {}", rule, err));
+                    }
+                    false
+                }
+            }
+        };
+        if !passed && summary.first_failed_rule.is_none() {
+            summary.first_failed_rule = Some(rule.clone());
+        }
+        summary.validations.push(ValidationResult {
+            rule: rule.clone(),
+            passed,
+        });
+    }
+
+    summary
+}
+
+fn compute_status_error(
+    step_def: &Step,
+    default_fail_on_http_error: bool,
+    resolved_protocol_label: &str,
+    status_code: u16,
+    has_status_validation: bool,
+) -> Option<String> {
+    if let Some(expected) = &step_def.expected_status {
+        if !expected.contains(status_code) {
+            return Some(format!(
+                "Unexpected status {}: expected {}",
+                status_code, expected
+            ));
+        }
+        return None;
+    }
+
+    let fail_on_http_error = step_def
+        .fail_on_http_error
+        .unwrap_or(default_fail_on_http_error);
+    if fail_on_http_error && !has_status_validation {
+        if resolved_protocol_label == "grpc" && status_code != 0 {
+            return Some(format!("gRPC Error {}", status_code));
+        }
+        if resolved_protocol_label == "ldap" && status_code != 0 {
+            return Some(format!("LDAP Error {}", status_code));
+        }
+        if !matches!(resolved_protocol_label, "grpc" | "ldap") && status_code >= 400 {
+            return Some(format!("Protocol Error {}", status_code));
+        }
+    }
+    None
+}
+
+fn parse_positive_duration_field(
+    raw: &str,
+    field: &str,
+    ctx: &VuContext,
+    strict_variables: bool,
+) -> Result<Duration> {
+    let resolved = if strict_variables {
+        ctx.try_interpolate(raw)
+            .map_err(|e| anyhow!("Unresolved variable(s) in strict mode: {field} ({e})"))?
+    } else {
+        ctx.interpolate(raw)
+    };
+    let trimmed = resolved.trim();
+    match parse_duration(trimmed) {
+        Some(d) if !d.is_zero() => Ok(d),
+        Some(_) => Err(anyhow!("{field} duration '{trimmed}' must be > 0")),
+        None => Err(anyhow!("Invalid {field} duration '{trimmed}'")),
+    }
+}
+
+fn resolve_delay_duration(
+    delay_cfg: &DelayConfig,
+    ctx: &VuContext,
+    strict_variables: bool,
+) -> Result<Duration> {
+    match delay_cfg {
+        DelayConfig::Duration(raw) => {
+            parse_positive_duration_field(raw, "delay", ctx, strict_variables)
+        }
+        DelayConfig::Structured(cfg) => {
+            let base = match (&cfg.duration, &cfg.min, &cfg.max) {
+                (Some(raw), None, None) => {
+                    parse_positive_duration_field(raw, "delay.duration", ctx, strict_variables)?
+                }
+                (None, Some(min_raw), Some(max_raw)) => {
+                    let lo =
+                        parse_positive_duration_field(min_raw, "delay.min", ctx, strict_variables)?;
+                    let hi =
+                        parse_positive_duration_field(max_raw, "delay.max", ctx, strict_variables)?;
+                    if hi < lo {
+                        return Err(anyhow!(
+                            "delay.max ({:?}) must be >= delay.min ({:?})",
+                            hi,
+                            lo
+                        ));
+                    }
+                    let lo_ms = lo.as_millis() as f64;
+                    let hi_ms = hi.as_millis() as f64;
+                    let sampled = lo_ms + rand::random::<f64>() * (hi_ms - lo_ms);
+                    Duration::from_millis(sampled.round() as u64)
+                }
+                _ => return Err(anyhow!("Invalid structured delay configuration")),
+            };
+
+            if let Some(jitter) = cfg.jitter
+                && jitter > 0.0
+            {
+                let factor = 1.0 + rand::random::<f64>() * jitter.clamp(0.0, 1.0);
+                return Ok(Duration::from_millis(
+                    ((base.as_millis() as f64) * factor).round() as u64,
+                ));
+            }
+            Ok(base)
+        }
+    }
+}
+
+pub(crate) fn compute_poll_sleep(
+    base: Duration,
+    attempt: u32,
+    backoff: &str,
+    max_interval: Duration,
+    jitter: f64,
+) -> Duration {
+    let scaled = match backoff.trim().to_ascii_lowercase().as_str() {
+        "linear" => base.saturating_mul(attempt.max(1)),
+        "exponential" => {
+            let mult = 2u32.saturating_pow(attempt.saturating_sub(1).min(10));
+            base.saturating_mul(mult)
+        }
+        _ => base,
+    };
+    let capped = scaled.min(max_interval);
+    if jitter > 0.0 && jitter.is_finite() {
+        let factor = 1.0 + rand::random::<f64>() * jitter.clamp(0.0, 1.0);
+        let with_jitter = Duration::from_millis(((capped.as_millis() as f64) * factor) as u64);
+        with_jitter.min(max_interval)
+    } else {
+        capped
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_compute_poll_sleep_backoff_cap_and_jitter() {
+        let base = Duration::from_millis(100);
+        let cap = Duration::from_millis(500);
+
+        assert_eq!(
+            compute_poll_sleep(base, 3, "constant", cap, 0.0),
+            Duration::from_millis(100)
+        );
+        assert_eq!(
+            compute_poll_sleep(base, 3, "linear", cap, 0.0),
+            Duration::from_millis(300)
+        );
+        assert_eq!(
+            compute_poll_sleep(base, 4, "exponential", cap, 0.0),
+            Duration::from_millis(500)
+        );
+        let with_jitter = compute_poll_sleep(Duration::from_millis(200), 1, "constant", cap, 0.5);
+        assert!(with_jitter >= Duration::from_millis(200) && with_jitter <= cap);
     }
 }

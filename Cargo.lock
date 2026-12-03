@@ -1278,7 +1278,7 @@ dependencies = [
 
 [[package]]
 name = "evento"
-version = "0.2.6"
+version = "0.3.0"
 dependencies = [
  "actix-web",
  "anyhow",
@@ -1296,6 +1296,7 @@ dependencies = [
  "prost-reflect",
  "protox",
  "rand 0.10.2",
+ "regex",
  "reqwest 0.11.27",
  "rhai",
  "rskafka",

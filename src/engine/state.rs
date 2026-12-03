@@ -2,6 +2,10 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+fn default_timeout_ms() -> u64 {
+    60_000
+}
+
 fn default_step_timeout_ms() -> u64 {
     10_000
 }
@@ -14,6 +18,24 @@ fn default_fail_on_http_error() -> bool {
     true
 }
 
+/// Strategy used to stagger virtual user startup across the ramp-up window.
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RampUpStrategy {
+    Linear,
+    Step,
+    NormalDistribution,
+}
+
+/// Compiled ramp-up schedule validated from `config.ramp_up`.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+pub struct CompiledRampUp {
+    pub strategy: RampUpStrategy,
+    pub duration_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steps: Option<u32>,
+}
+
 /// The overall execution plan for a given TestPlan
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct ExecutionPlan {
@@ -23,13 +45,20 @@ pub struct ExecutionPlan {
     #[serde(default)]
     pub data_sources: Vec<crate::dsl::dsl_parser::DataSource>,
     pub tasks: Vec<ExecutionTask>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub validation: Option<crate::dsl::dsl_parser::ValidationBlock>,
     pub metadata: PlanMetadata,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct ExecutionConfig {
     pub virtual_users: u32,
-    pub duration_ms: u64,
+    #[serde(default = "default_timeout_ms", alias = "duration_ms")]
+    pub timeout_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ramp_up: Option<CompiledRampUp>,
     #[serde(default = "default_step_timeout_ms")]
     pub step_timeout_ms: u64,
     pub mock_strategy: String,
@@ -37,6 +66,8 @@ pub struct ExecutionConfig {
     pub trace_mode: String,
     #[serde(default = "default_fail_on_http_error")]
     pub fail_on_http_error: bool,
+    #[serde(default)]
+    pub strict_variables: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grpc: Option<crate::dsl::dsl_parser::GrpcDefaults>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -123,6 +154,8 @@ pub struct StepResponseTrace {
 pub struct StepResult {
     pub run_id: String,
     pub vu_id: u32,
+    #[serde(default)]
+    pub iteration: u64,
     pub task_id: String,
     #[serde(default)]
     pub step_name: String,
@@ -138,12 +171,109 @@ pub struct StepResult {
     pub context_diff: HashMap<String, ContextChange>,
     #[serde(default)]
     pub validations: Vec<ValidationResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tracked_metric: Option<TrackedMetricSample>,
     pub context_before: HashMap<String, String>,
     pub context_after: HashMap<String, String>,
+}
+
+/// Custom business metric sample captured for a single step execution (§10.2).
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
+pub struct TrackedMetricSample {
+    pub name: String,
+    pub value: f64,
+    pub is_boolean: bool,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub dimensions: HashMap<String, String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
 pub enum StepStatus {
     Success,
     Failed(String),
+}
+
+/// Process and host resource utilization aggregated over a test run window.
+#[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq)]
+pub struct ResourceUsageStats {
+    pub avg_cpu_pct: f64,
+    pub peak_cpu_pct: f64,
+    pub avg_rss_mb: f64,
+    pub peak_rss_mb: f64,
+    pub net_rx_bytes: u64,
+    pub net_tx_bytes: u64,
+    pub samples: usize,
+}
+
+/// Per-Virtual-User lifecycle timing and step pass/fail statistics.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
+pub struct VuStats {
+    pub vu_id: u32,
+    pub state: String,
+    pub started_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_at: Option<DateTime<Utc>>,
+    pub elapsed_ms: u64,
+    pub steps_passed: usize,
+    pub steps_failed: usize,
+    pub avg_latency_ms: f64,
+}
+
+/// Aggregated custom business metric breakdown for one unique dimension set.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
+pub struct CustomMetricDimensionSummary {
+    pub dimensions: HashMap<String, String>,
+    pub count: usize,
+    pub sum: f64,
+    pub avg: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate: Option<f64>,
+    pub min: f64,
+    pub max: f64,
+}
+
+/// Run-level aggregate for a custom metric recorded via step `track_metric`.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
+pub struct CustomMetricSummary {
+    pub name: String,
+    pub is_boolean: bool,
+    pub count: usize,
+    pub sum: f64,
+    pub avg: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate: Option<f64>,
+    pub min: f64,
+    pub max: f64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub by_dimension: Vec<CustomMetricDimensionSummary>,
+}
+
+/// End-of-run evaluation outcome for one entry in `validation.business_rules` (§8.2).
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
+pub struct BusinessRuleResult {
+    pub name: String,
+    pub actual_expr: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actual_value: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub threshold: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operator: Option<String>,
+    pub passed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Run-level lifecycle timestamps, resource telemetry, and per-VU statistics persisted in Sled (`run:<id>:meta`).
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
+pub struct RunOperationalStats {
+    pub started_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_at: Option<DateTime<Utc>>,
+    pub elapsed_ms: u64,
+    pub resources: ResourceUsageStats,
+    #[serde(default)]
+    pub vu_stats: Vec<VuStats>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub business_rules: Vec<BusinessRuleResult>,
 }

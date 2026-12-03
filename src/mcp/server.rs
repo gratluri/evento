@@ -2,10 +2,10 @@ use crate::admin::server::RunLimiter;
 use crate::dsl::dsl_parser::TestPlan;
 use crate::engine::compiler::Compiler;
 use crate::engine::manager::RunManager;
-use crate::engine::state::{RunState, StepResult};
+use crate::engine::state::{RunOperationalStats, RunState, StepResult};
 use crate::engine::storage::postgres_store::PostgresStore;
 use crate::engine::storage::sled_store::SledStore;
-use crate::metrics::summarize_results;
+use crate::metrics::summarize_results_with_meta;
 use anyhow::Result;
 use mcp_core::{
     server::Server,
@@ -122,7 +122,8 @@ impl McpBackend {
                     .to_string();
                 };
                 let wait = args.get("wait").and_then(|v| v.as_bool()).unwrap_or(true);
-                match self.run_test(yaml_str, wait).await {
+                let strict_variables = args.get("strict_variables").and_then(|v| v.as_bool());
+                match self.run_test(yaml_str, wait, strict_variables).await {
                     Ok(val) => val.to_string(),
                     Err(e) => json!({ "error": e.to_string() }).to_string(),
                 }
@@ -155,7 +156,12 @@ impl McpBackend {
         }
     }
 
-    async fn run_test(&self, yaml_content: &str, wait: bool) -> Result<Value> {
+    async fn run_test(
+        &self,
+        yaml_content: &str,
+        wait: bool,
+        strict_variables: Option<bool>,
+    ) -> Result<Value> {
         match self {
             McpBackend::Embedded {
                 sled,
@@ -163,7 +169,10 @@ impl McpBackend {
                 limiter,
             } => {
                 let test_plan = TestPlan::from_yaml_str(yaml_content)?;
-                let exec_plan = Compiler::compile(&test_plan)?;
+                let mut exec_plan = Compiler::compile(&test_plan)?;
+                if let Some(strict) = strict_variables {
+                    exec_plan.config.strict_variables = strict;
+                }
                 let permit = limiter
                     .try_acquire(exec_plan.config.virtual_users)
                     .map_err(|e| anyhow::anyhow!("Concurrency limit exceeded: {}", e))?;
@@ -201,11 +210,13 @@ impl McpBackend {
             McpBackend::Remote { server_url, client } => {
                 let base = server_url.trim_end_matches('/');
                 let submit_url = format!("{}/api/v1/tests/run", base);
-                let resp = client
-                    .post(&submit_url)
-                    .json(&json!({ "yaml_content": yaml_content }))
-                    .send()
-                    .await?;
+                let mut payload = json!({ "yaml_content": yaml_content });
+                if let Some(strict) = strict_variables
+                    && let Some(obj) = payload.as_object_mut()
+                {
+                    obj.insert("strict_variables".to_string(), json!(strict));
+                }
+                let resp = client.post(&submit_url).json(&payload).send().await?;
                 if !resp.status().is_success() {
                     let status = resp.status();
                     let body = resp.text().await.unwrap_or_default();
@@ -269,17 +280,25 @@ impl McpBackend {
                 let state_val: Value =
                     serde_json::from_str(&state_str).unwrap_or(Value::String(state_str));
 
+                let meta_opt: Option<RunOperationalStats> = sled
+                    .get_run_meta(run_id)?
+                    .and_then(|s| serde_json::from_str(&s).ok());
                 let raw_results = sled.get_run_results(run_id)?;
                 let parsed: Vec<StepResult> = raw_results
                     .iter()
                     .filter_map(|r| serde_json::from_str(r).ok())
                     .collect();
-                let summary = summarize_results(&parsed);
+                let summary = summarize_results_with_meta(&parsed, meta_opt.as_ref());
 
                 Ok(json!({
                     "run_id": run_id,
                     "namespace": namespace,
                     "state": state_val,
+                    "started_at": summary.started_at,
+                    "completed_at": summary.completed_at,
+                    "elapsed_ms": summary.elapsed_ms,
+                    "resources": summary.resources,
+                    "vu_stats": summary.vu_stats,
                     "summary": summary,
                     "results": parsed
                 }))
@@ -311,6 +330,11 @@ impl McpBackend {
                     "run_id": run_id,
                     "namespace": run_val.get("plan").and_then(|p| p.get("namespace")).cloned().unwrap_or(Value::Null),
                     "state": run_val.get("state").cloned().unwrap_or(Value::Null),
+                    "started_at": summary_val.get("started_at").or_else(|| run_val.get("started_at")).cloned().unwrap_or(Value::Null),
+                    "completed_at": summary_val.get("completed_at").or_else(|| run_val.get("completed_at")).cloned().unwrap_or(Value::Null),
+                    "elapsed_ms": summary_val.get("elapsed_ms").or_else(|| run_val.get("elapsed_ms")).cloned().unwrap_or(Value::Null),
+                    "resources": summary_val.get("resources").or_else(|| run_val.get("resources")).cloned().unwrap_or(Value::Null),
+                    "vu_stats": summary_val.get("vu_stats").or_else(|| run_val.get("vu_stats")).cloned().unwrap_or_else(|| Value::Array(Vec::new())),
                     "summary": summary_val,
                     "results": results_val
                 }))
@@ -405,9 +429,23 @@ impl McpBackend {
 }
 
 pub fn validate_dsl_payload(yaml_str: &str) -> Value {
-    match TestPlan::from_yaml_str(yaml_str) {
+    let raw = match crate::dsl::schema_check::parse_merged_yaml_value(yaml_str) {
+        Ok(val) => val,
+        Err(e) => {
+            return json!({
+                "valid": false,
+                "errors": [format!("YAML parse error: {}", e)],
+                "unknown_keys": []
+            });
+        }
+    };
+
+    let unknown_keys = crate::dsl::schema_check::find_unknown_test_plan_keys_in_value(&raw);
+    let mut errors: Vec<String> = unknown_keys.iter().map(ToString::to_string).collect();
+
+    match serde_yaml::from_value::<TestPlan>(raw) {
         Ok(plan) => match Compiler::compile(&plan) {
-            Ok(exec) => {
+            Ok(exec) if errors.is_empty() => {
                 let mocked_steps = exec
                     .tasks
                     .iter()
@@ -423,19 +461,34 @@ pub fn validate_dsl_payload(yaml_str: &str) -> Value {
                     "step_count": exec.tasks.len(),
                     "mocked_steps": mocked_steps,
                     "real_steps": real_steps,
-                    "errors": []
+                    "errors": [],
+                    "unknown_keys": []
                 })
             }
-            Err(e) => json!({
+            Ok(_) => json!({
                 "valid": false,
                 "test": plan.test,
-                "errors": [format!("Compilation error: {}", e)]
+                "errors": errors,
+                "unknown_keys": unknown_keys
             }),
+            Err(e) => {
+                errors.push(format!("Compilation error: {}", e));
+                json!({
+                    "valid": false,
+                    "test": plan.test,
+                    "errors": errors,
+                    "unknown_keys": unknown_keys
+                })
+            }
         },
-        Err(e) => json!({
-            "valid": false,
-            "errors": [format!("YAML parse error: {}", e)]
-        }),
+        Err(e) => {
+            errors.push(format!("YAML parse error: {}", e));
+            json!({
+                "valid": false,
+                "errors": errors,
+                "unknown_keys": unknown_keys
+            })
+        }
     }
 }
 
@@ -726,6 +779,10 @@ impl McpServer {
                     "wait": {
                         "type": "boolean",
                         "description": "Whether to wait for completion and return summary/results (default: true)."
+                    },
+                    "strict_variables": {
+                        "type": "boolean",
+                        "description": "Fail steps cleanly when any ${...} interpolation expression is unresolved (overrides config.strict_variables)."
                     }
                 },
                 "required": ["yaml_content"]

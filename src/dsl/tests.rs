@@ -2480,4 +2480,95 @@ scenario:
         let compiled = crate::engine::compiler::Compiler::compile(&plan).unwrap();
         assert_eq!(compiled.config.ldap.as_ref().unwrap().pool_size, Some(12));
     }
+
+    #[test]
+    fn test_65_strict_variables_config_defaults_and_compiles() {
+        let default_yaml = r#"
+test: strict.default_false
+config:
+  virtual_users: 1
+scenario:
+  - name: s1
+    protocol: https
+    endpoint: /ok
+"#;
+        let default_plan = TestPlan::from_yaml_str(default_yaml).unwrap();
+        assert_eq!(default_plan.config.as_ref().unwrap().strict_variables, None);
+        let default_compiled = crate::engine::compiler::Compiler::compile(&default_plan).unwrap();
+        assert!(!default_compiled.config.strict_variables);
+
+        let strict_yaml = r#"
+test: strict.enabled
+config:
+  virtual_users: 1
+  strict_variables: true
+scenario:
+  - name: s1
+    protocol: https
+    endpoint: /ok
+"#;
+        let strict_plan = TestPlan::from_yaml_str(strict_yaml).unwrap();
+        assert_eq!(
+            strict_plan.config.as_ref().unwrap().strict_variables,
+            Some(true)
+        );
+        let strict_compiled = crate::engine::compiler::Compiler::compile(&strict_plan).unwrap();
+        assert!(strict_compiled.config.strict_variables);
+    }
+
+    #[test]
+    fn test_66_delay_and_poll_dsl_parsing_and_schema_validation() {
+        let yaml = r#"
+test: workflow.delay_and_poll
+scenario:
+  - name: wait_fixed
+    delay: 150ms
+  - name: wait_jitter
+    delay:
+      min: 100ms
+      max: 300ms
+      jitter: 0.25
+  - name: poll_payment
+    poll:
+      interval: 100ms
+      within: 5s
+      max_attempts: 10
+      backoff: exponential
+      max_interval: 1s
+      jitter: 0.1
+      until:
+        - response.status == 200 && json.status == "PAYMENT_COMPLETED"
+    protocol: http
+    endpoint: http://localhost:8081/status
+"#;
+        let plan = TestPlan::from_yaml_str(yaml).unwrap();
+        assert!(plan.scenario[0].delay.is_some());
+        assert!(plan.scenario[1].delay.is_some());
+        let poll = plan.scenario[2].poll.as_ref().unwrap();
+        assert_eq!(poll.interval, "100ms");
+        assert_eq!(poll.within, "5s");
+        assert_eq!(poll.max_attempts, 10);
+        assert_eq!(poll.backoff.as_deref(), Some("exponential"));
+        assert_eq!(poll.until.len(), 1);
+
+        let bad_key = r#"
+test: workflow.bad_poll_key
+scenario:
+  - name: p1
+    poll:
+      interval: 100ms
+      within: 5s
+      max_attempts: 5
+      intervall: 200ms
+      until:
+        - response.status == 200
+    protocol: https
+    endpoint: /status
+"#;
+        let err = TestPlan::from_yaml_str(bad_key).unwrap_err().to_string();
+        assert!(
+            err.contains("poll.intervall") && err.contains("interval"),
+            "{err}"
+        );
+    }
 }

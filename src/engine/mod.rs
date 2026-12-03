@@ -1,6 +1,7 @@
 pub mod compiler;
 pub mod config;
 pub mod context;
+pub mod data_source;
 pub mod grpc;
 pub mod ldap;
 pub mod manager;
@@ -8,4 +9,5 @@ pub mod protocol;
 pub mod runner;
 pub mod state;
 pub mod storage;
+pub mod validate_expr;
 pub mod worker;

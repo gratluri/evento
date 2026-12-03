@@ -1,10 +1,17 @@
-use crate::dsl::dsl_parser::TestPlan;
+use crate::dsl::dsl_parser::{
+    DelayConfig, DoBlock, PollConfig, RampUp, Step, TestPlan, ValidationBlock,
+};
 use crate::engine::config::parse_duration;
-use crate::engine::state::{ExecutionConfig, ExecutionPlan, ExecutionTask, PlanMetadata};
+use crate::engine::state::{
+    CompiledRampUp, ExecutionConfig, ExecutionPlan, ExecutionTask, PlanMetadata, RampUpStrategy,
+};
 use anyhow::{Result, bail};
 use chrono::Utc;
 use std::collections::{HashMap, HashSet};
+use std::time::Duration;
 use uuid::Uuid;
+
+const MIN_POLL_INTERVAL_MS: u64 = 100;
 
 pub struct Compiler;
 
@@ -33,32 +40,100 @@ impl Compiler {
             );
         }
 
-        let duration_ms = match plan
-            .config
-            .as_ref()
-            .and_then(|c| c.timeout.as_deref().or(c.duration.as_deref()))
-        {
-            Some(dur_str) => match parse_duration(dur_str) {
-                Some(d) => d.as_millis().max(1) as u64,
-                None => bail!("Invalid timeout/duration value '{}'", dur_str),
-            },
-            None => 60_000,
+        let virtual_users = match plan.config.as_ref().and_then(|c| c.virtual_users) {
+            Some(0) => bail!("Invalid virtual_users '0': must be at least 1"),
+            Some(v) => v,
+            None => 1,
         };
 
         let step_timeout_ms = match plan.config.as_ref().and_then(|c| c.step_timeout.as_deref()) {
             Some(dur_str) => match parse_duration(dur_str) {
-                Some(d) => d.as_millis().max(1) as u64,
+                Some(d) if !d.is_zero() => d.as_millis() as u64,
+                Some(_) => bail!("Invalid step_timeout value '{}': must be > 0", dur_str),
                 None => bail!("Invalid step_timeout value '{}'", dur_str),
             },
             None => 10_000,
         };
 
-        let virtual_users = plan
-            .config
-            .as_ref()
-            .and_then(|c| c.virtual_users)
-            .unwrap_or(1)
-            .max(1);
+        let run_duration_ms = match plan.config.as_ref().and_then(|c| c.duration.as_deref()) {
+            Some(dur_str) => match parse_duration(dur_str) {
+                Some(d) if !d.is_zero() => Some(d.as_millis() as u64),
+                Some(_) => bail!("Invalid duration value '{}': must be > 0", dur_str),
+                None => bail!("Invalid duration value '{}'", dur_str),
+            },
+            None => None,
+        };
+
+        let ramp_up = match plan.config.as_ref().and_then(|c| c.ramp_up.as_ref()) {
+            Some(RampUp::Duration(dur_str)) => match parse_duration(dur_str) {
+                Some(d) if !d.is_zero() => Some(CompiledRampUp {
+                    strategy: RampUpStrategy::Linear,
+                    duration_ms: d.as_millis() as u64,
+                    steps: None,
+                }),
+                Some(_) => bail!("Invalid ramp_up duration '{}': must be > 0", dur_str),
+                None => bail!("Invalid ramp_up duration '{}'", dur_str),
+            },
+            Some(RampUp::Structured(rc)) => {
+                let strategy = match rc.strategy.trim().to_ascii_lowercase().as_str() {
+                    "linear" => RampUpStrategy::Linear,
+                    "step" => RampUpStrategy::Step,
+                    "normal_distribution" => RampUpStrategy::NormalDistribution,
+                    other => bail!(
+                        "Invalid ramp_up.strategy '{}': expected one of 'linear', 'step', or 'normal_distribution'",
+                        other
+                    ),
+                };
+                let duration_ms = match parse_duration(&rc.duration) {
+                    Some(d) if !d.is_zero() => d.as_millis() as u64,
+                    Some(_) => bail!("Invalid ramp_up.duration '{}': must be > 0", rc.duration),
+                    None => bail!("Invalid ramp_up.duration '{}'", rc.duration),
+                };
+                if rc.steps == Some(0) {
+                    bail!("Invalid ramp_up.steps '0': must be at least 1");
+                }
+                let steps = match strategy {
+                    RampUpStrategy::Step => {
+                        Some(rc.steps.unwrap_or_else(|| virtual_users.clamp(1, 5)))
+                    }
+                    _ => rc.steps,
+                };
+                Some(CompiledRampUp {
+                    strategy,
+                    duration_ms,
+                    steps,
+                })
+            }
+            None => None,
+        };
+
+        let ramp_up_ms = ramp_up.as_ref().map_or(0, |r| r.duration_ms);
+        let total_target_ms = ramp_up_ms.saturating_add(run_duration_ms.unwrap_or(0));
+
+        let timeout_ms = match plan.config.as_ref().and_then(|c| c.timeout.as_deref()) {
+            Some(dur_str) => {
+                let t_ms = match parse_duration(dur_str) {
+                    Some(d) if !d.is_zero() => d.as_millis() as u64,
+                    Some(_) => bail!("Invalid timeout value '{}': must be > 0", dur_str),
+                    None => bail!("Invalid timeout value '{}'", dur_str),
+                };
+                if total_target_ms > 0 && t_ms < total_target_ms {
+                    bail!(
+                        "Invalid config.timeout ({}ms): must be >= ramp_up + duration ({}ms)",
+                        t_ms,
+                        total_target_ms
+                    );
+                }
+                t_ms
+            }
+            None => {
+                if run_duration_ms.is_some() || ramp_up.is_some() {
+                    total_target_ms.saturating_add(step_timeout_ms.saturating_mul(2).max(30_000))
+                } else {
+                    60_000
+                }
+            }
+        };
 
         let trace_mode = match plan.config.as_ref().and_then(|c| c.trace_mode.clone()) {
             Some(mode) => {
@@ -71,7 +146,7 @@ impl Compiler {
                 mode
             }
             None => {
-                if virtual_users <= 5 {
+                if virtual_users <= 5 && run_duration_ms.is_none() {
                     "full".to_string()
                 } else {
                     "failures_only".to_string()
@@ -85,16 +160,25 @@ impl Compiler {
             .and_then(|c| c.fail_on_http_error)
             .unwrap_or(true);
 
+        let strict_variables = plan
+            .config
+            .as_ref()
+            .and_then(|c| c.strict_variables)
+            .unwrap_or(false);
+
         let grpc = plan.config.as_ref().and_then(|c| c.grpc.clone());
         let ldap = plan.config.as_ref().and_then(|c| c.ldap.clone());
 
         let config = ExecutionConfig {
             virtual_users,
-            duration_ms,
+            timeout_ms,
+            run_duration_ms,
+            ramp_up,
             step_timeout_ms,
             mock_strategy,
             trace_mode,
             fail_on_http_error,
+            strict_variables,
             grpc,
             ldap,
         };
@@ -165,18 +249,385 @@ impl Compiler {
             previous_task_id = Some(task_id);
         }
 
+        if let Some(ds) = &plan.data_sources {
+            crate::engine::data_source::validate_data_sources(ds)?;
+        }
+
+        for step in &plan.scenario {
+            validate_step_track_metrics(step)?;
+            validate_step_rules(step)?;
+            validate_step_delay_and_poll(step)?;
+        }
+
+        if let Some(validation) = &plan.validation {
+            validate_business_rules_block(validation)?;
+        }
+
         Ok(ExecutionPlan {
             run_id,
             namespace,
             config,
             data_sources: plan.data_sources.clone().unwrap_or_default(),
             tasks,
+            validation: plan.validation.clone(),
             metadata: PlanMetadata {
                 submitted_at: Utc::now(),
                 description: plan.description.clone(),
             },
         })
     }
+}
+
+fn validate_step_delay_and_poll(step: &Step) -> Result<()> {
+    if step.delay.is_some() && step.poll.is_some() {
+        bail!("Step '{}' cannot combine 'delay' and 'poll'", step.name);
+    }
+    if step.delay.is_some() && (step.loop_config.is_some() || step.parallel.is_some()) {
+        bail!(
+            "Step '{}' cannot combine 'delay' with 'loop' or 'parallel'",
+            step.name
+        );
+    }
+    if let Some(delay) = &step.delay {
+        validate_delay_config(&step.name, delay)?;
+    }
+
+    if let Some(poll) = &step.poll {
+        if step.retry.is_some()
+            || step.within.is_some()
+            || step.loop_config.is_some()
+            || step.parallel.is_some()
+        {
+            bail!(
+                "Step '{}' cannot combine 'poll' with 'retry', 'within', 'loop', or 'parallel'",
+                step.name
+            );
+        }
+        if step.protocol.is_none() && step.mock.is_none() && step.script.is_none() {
+            bail!(
+                "Step '{}' with 'poll' requires a 'protocol', 'mock', or 'script'",
+                step.name
+            );
+        }
+        validate_poll_config(&step.name, poll)?;
+    }
+
+    if let Some(branches) = &step.parallel {
+        for branch in branches {
+            for inner in branch {
+                validate_step_delay_and_poll(inner)?;
+            }
+        }
+    }
+    if let Some(do_block) = &step.do_steps {
+        match do_block {
+            DoBlock::Single(inner) => validate_step_delay_and_poll(inner)?,
+            DoBlock::Multiple(steps) => {
+                for inner in steps {
+                    validate_step_delay_and_poll(inner)?;
+                }
+            }
+            DoBlock::Inline(_) => {}
+        }
+    }
+    Ok(())
+}
+
+fn validate_delay_config(step_name: &str, delay: &DelayConfig) -> Result<()> {
+    match delay {
+        DelayConfig::Duration(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                bail!("Step '{}' delay duration must not be empty", step_name);
+            }
+            if !trimmed.contains("${") {
+                match parse_duration(trimmed) {
+                    Some(d) if !d.is_zero() => {}
+                    Some(_) => bail!("Step '{}' delay '{}' must be > 0", step_name, trimmed),
+                    None => bail!("Step '{}' invalid delay duration '{}'", step_name, trimmed),
+                }
+            }
+        }
+        DelayConfig::Structured(cfg) => {
+            if let Some(jitter) = cfg.jitter
+                && (!jitter.is_finite() || !(0.0..=1.0).contains(&jitter))
+            {
+                bail!(
+                    "Step '{}' delay.jitter '{}' must be between 0.0 and 1.0",
+                    step_name,
+                    jitter
+                );
+            }
+            match (&cfg.duration, &cfg.min, &cfg.max) {
+                (Some(raw), None, None) => {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        bail!("Step '{}' delay.duration must not be empty", step_name);
+                    }
+                    if !trimmed.contains("${") {
+                        match parse_duration(trimmed) {
+                            Some(d) if !d.is_zero() => {}
+                            Some(_) => {
+                                bail!(
+                                    "Step '{}' delay.duration '{}' must be > 0",
+                                    step_name,
+                                    trimmed
+                                )
+                            }
+                            None => {
+                                bail!("Step '{}' invalid delay.duration '{}'", step_name, trimmed)
+                            }
+                        }
+                    }
+                }
+                (None, Some(min_raw), Some(max_raw)) => {
+                    let min_trim = min_raw.trim();
+                    let max_trim = max_raw.trim();
+                    if min_trim.is_empty() || max_trim.is_empty() {
+                        bail!(
+                            "Step '{}' delay.min and delay.max must not be empty",
+                            step_name
+                        );
+                    }
+                    let min_d = if min_trim.contains("${") {
+                        None
+                    } else {
+                        match parse_duration(min_trim) {
+                            Some(d) if !d.is_zero() => Some(d),
+                            Some(_) => {
+                                bail!("Step '{}' delay.min '{}' must be > 0", step_name, min_trim)
+                            }
+                            None => bail!("Step '{}' invalid delay.min '{}'", step_name, min_trim),
+                        }
+                    };
+                    let max_d = if max_trim.contains("${") {
+                        None
+                    } else {
+                        match parse_duration(max_trim) {
+                            Some(d) if !d.is_zero() => Some(d),
+                            Some(_) => {
+                                bail!("Step '{}' delay.max '{}' must be > 0", step_name, max_trim)
+                            }
+                            None => bail!("Step '{}' invalid delay.max '{}'", step_name, max_trim),
+                        }
+                    };
+                    if let (Some(lo), Some(hi)) = (min_d, max_d)
+                        && hi < lo
+                    {
+                        bail!(
+                            "Step '{}' delay.max ({}) must be >= delay.min ({})",
+                            step_name,
+                            max_trim,
+                            min_trim
+                        );
+                    }
+                }
+                (Some(_), Some(_), _) | (Some(_), _, Some(_)) => {
+                    bail!(
+                        "Step '{}' structured delay cannot combine 'duration' with 'min'/'max'",
+                        step_name
+                    );
+                }
+                _ => {
+                    bail!(
+                        "Step '{}' structured delay requires either 'duration' or both 'min' and 'max'",
+                        step_name
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_poll_config(step_name: &str, poll: &PollConfig) -> Result<()> {
+    let interval = match parse_duration(poll.interval.trim()) {
+        Some(d) => d,
+        None => bail!(
+            "Step '{}' invalid poll.interval '{}'",
+            step_name,
+            poll.interval
+        ),
+    };
+    if interval < Duration::from_millis(MIN_POLL_INTERVAL_MS) {
+        bail!(
+            "Step '{}' poll.interval '{}' is below minimum floor of {}ms",
+            step_name,
+            poll.interval,
+            MIN_POLL_INTERVAL_MS
+        );
+    }
+
+    match parse_duration(poll.within.trim()) {
+        Some(d) if !d.is_zero() => {}
+        Some(_) => bail!("Step '{}' poll.within must be > 0", step_name),
+        None => bail!("Step '{}' invalid poll.within '{}'", step_name, poll.within),
+    }
+
+    if poll.max_attempts == 0 {
+        bail!("Step '{}' poll.max_attempts must be >= 1", step_name);
+    }
+
+    if let Some(backoff) = &poll.backoff {
+        let norm = backoff.trim().to_ascii_lowercase();
+        if !matches!(norm.as_str(), "constant" | "linear" | "exponential") {
+            bail!(
+                "Step '{}' invalid poll.backoff '{}': expected 'constant', 'linear', or 'exponential'",
+                step_name,
+                backoff
+            );
+        }
+    }
+
+    if let Some(max_iv) = &poll.max_interval {
+        match parse_duration(max_iv.trim()) {
+            Some(d) if d >= interval => {}
+            Some(_) => bail!(
+                "Step '{}' poll.max_interval '{}' must be >= poll.interval '{}'",
+                step_name,
+                max_iv,
+                poll.interval
+            ),
+            None => bail!(
+                "Step '{}' invalid poll.max_interval '{}'",
+                step_name,
+                max_iv
+            ),
+        }
+    }
+
+    if let Some(jitter) = poll.jitter
+        && (!jitter.is_finite() || !(0.0..=1.0).contains(&jitter))
+    {
+        bail!(
+            "Step '{}' poll.jitter '{}' must be between 0.0 and 1.0",
+            step_name,
+            jitter
+        );
+    }
+
+    if poll.until.is_empty() {
+        bail!(
+            "Step '{}' poll.until must contain at least one condition",
+            step_name
+        );
+    }
+    for (idx, rule) in poll.until.iter().enumerate() {
+        if let Err(err) = crate::engine::validate_expr::validate_rule_syntax(rule) {
+            bail!(
+                "Step '{}' poll.until[{}] invalid ({}): {}",
+                step_name,
+                idx,
+                rule,
+                err
+            );
+        }
+    }
+
+    Ok(())
+}
+
+fn validate_step_rules(step: &Step) -> Result<()> {
+    if let Some(rules) = &step.validate {
+        for (idx, rule) in rules.iter().enumerate() {
+            if let Err(err) = crate::engine::validate_expr::validate_rule_syntax(rule) {
+                bail!(
+                    "Step '{}' validate[{}] invalid ({}): {}",
+                    step.name,
+                    idx,
+                    rule,
+                    err
+                );
+            }
+        }
+    }
+    if let Some(branches) = &step.parallel {
+        for branch in branches {
+            for inner in branch {
+                validate_step_rules(inner)?;
+            }
+        }
+    }
+    if let Some(do_block) = &step.do_steps {
+        match do_block {
+            DoBlock::Single(inner) => validate_step_rules(inner)?,
+            DoBlock::Multiple(steps) => {
+                for inner in steps {
+                    validate_step_rules(inner)?;
+                }
+            }
+            DoBlock::Inline(_) => {}
+        }
+    }
+    Ok(())
+}
+
+fn validate_step_track_metrics(step: &Step) -> Result<()> {
+    if let Some(tm) = &step.track_metric {
+        if tm.name.trim().is_empty() {
+            bail!("Step '{}' has track_metric with empty 'name'", step.name);
+        }
+        if tm.value.trim().is_empty() {
+            bail!(
+                "Step '{}' track_metric '{}' requires non-empty 'value'",
+                step.name,
+                tm.name
+            );
+        }
+    }
+    if let Some(branches) = &step.parallel {
+        for branch in branches {
+            for inner in branch {
+                validate_step_track_metrics(inner)?;
+            }
+        }
+    }
+    if let Some(do_block) = &step.do_steps {
+        match do_block {
+            DoBlock::Single(inner) => validate_step_track_metrics(inner)?,
+            DoBlock::Multiple(steps) => {
+                for inner in steps {
+                    validate_step_track_metrics(inner)?;
+                }
+            }
+            DoBlock::Inline(_) => {}
+        }
+    }
+    Ok(())
+}
+
+fn validate_business_rules_block(validation: &ValidationBlock) -> Result<()> {
+    let Some(rules) = &validation.business_rules else {
+        return Ok(());
+    };
+    for rule in rules {
+        if rule.name.trim().is_empty() {
+            bail!("Business rule 'name' must not be empty");
+        }
+        if rule.actual.trim().is_empty() {
+            bail!(
+                "Business rule '{}' requires a non-empty 'actual' expression",
+                rule.name
+            );
+        }
+        if let Some(op) = &rule.operator {
+            let trimmed = op.trim();
+            if !matches!(trimmed, ">=" | "<=" | ">" | "<" | "==" | "!=") {
+                bail!(
+                    "Invalid operator '{}' on business rule '{}': expected one of >=, <=, >, <, ==, !=",
+                    op,
+                    rule.name
+                );
+            }
+            if rule.threshold.is_none() {
+                bail!(
+                    "Business rule '{}' specifies 'operator' without 'threshold'",
+                    rule.name
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -237,6 +688,8 @@ mod tests {
                 request_schema: None,
                 response_schema: None,
             }),
+            delay: None,
+            poll: None,
         }
     }
 
@@ -262,7 +715,9 @@ mod tests {
         assert_eq!(exec_plan.namespace, "sales/buyflow/basic");
         assert_eq!(exec_plan.tasks.len(), 2);
         assert_eq!(exec_plan.config.mock_strategy, "auto");
-        assert_eq!(exec_plan.config.duration_ms, 60_000);
+        assert_eq!(exec_plan.config.timeout_ms, 60_000);
+        assert_eq!(exec_plan.config.run_duration_ms, None);
+        assert_eq!(exec_plan.config.ramp_up, None);
         assert_eq!(exec_plan.config.step_timeout_ms, 10_000);
 
         // step2 should depend on step1
@@ -293,9 +748,13 @@ scenario:
         let plan = TestPlan::from_yaml_str(yaml).unwrap();
         let compiled = Compiler::compile(&plan).unwrap();
         assert_eq!(compiled.config.mock_strategy, "auto");
-        assert_eq!(compiled.config.duration_ms, 120_000);
+        assert_eq!(compiled.config.run_duration_ms, Some(120_000));
+        // Auto-extended timeout: 120_000 + max(2 * 2_500, 30_000) = 150_000
+        assert_eq!(compiled.config.timeout_ms, 150_000);
         assert_eq!(compiled.config.step_timeout_ms, 2_500);
         assert_eq!(compiled.config.virtual_users, 5);
+        // Duration defaults trace_mode to failures_only when omitted
+        assert_eq!(compiled.config.trace_mode, "failures_only");
 
         let bad_yaml = r#"
 test: orders.bad_branch
@@ -308,6 +767,191 @@ scenario:
         let bad_plan = TestPlan::from_yaml_str(bad_yaml).unwrap();
         let err = Compiler::compile(&bad_plan).unwrap_err();
         assert!(err.to_string().contains("non_existent_step"));
+    }
+
+    #[test]
+    fn test_compiler_ramp_up_strategies_and_validation() {
+        let string_ramp = TestPlan::from_yaml_str(
+            r#"
+test: ramp.string
+config:
+  virtual_users: 4
+  ramp_up: 30s
+  duration: 1m
+scenario:
+  - name: s1
+    protocol: https
+    endpoint: /
+"#,
+        )
+        .unwrap();
+        let compiled = Compiler::compile(&string_ramp).unwrap();
+        assert_eq!(
+            compiled.config.ramp_up,
+            Some(CompiledRampUp {
+                strategy: RampUpStrategy::Linear,
+                duration_ms: 30_000,
+                steps: None,
+            })
+        );
+        assert_eq!(compiled.config.run_duration_ms, Some(60_000));
+        // 30_000 + 60_000 + max(20_000, 30_000) = 120_000
+        assert_eq!(compiled.config.timeout_ms, 120_000);
+
+        let step_ramp = TestPlan::from_yaml_str(
+            r#"
+test: ramp.step
+config:
+  virtual_users: 10
+  ramp_up:
+    strategy: step
+    duration: 20s
+  duration: 40s
+  timeout: 90s
+scenario:
+  - name: s1
+    protocol: https
+    endpoint: /
+"#,
+        )
+        .unwrap();
+        let compiled_step = Compiler::compile(&step_ramp).unwrap();
+        assert_eq!(
+            compiled_step.config.ramp_up,
+            Some(CompiledRampUp {
+                strategy: RampUpStrategy::Step,
+                duration_ms: 20_000,
+                steps: Some(5),
+            })
+        );
+        assert_eq!(compiled_step.config.timeout_ms, 90_000);
+
+        let normal_ramp = TestPlan::from_yaml_str(
+            r#"
+test: ramp.normal
+config:
+  virtual_users: 8
+  ramp_up:
+    strategy: normal_distribution
+    duration: 10s
+scenario:
+  - name: s1
+    protocol: https
+    endpoint: /
+"#,
+        )
+        .unwrap();
+        let compiled_normal = Compiler::compile(&normal_ramp).unwrap();
+        assert_eq!(
+            compiled_normal.config.ramp_up,
+            Some(CompiledRampUp {
+                strategy: RampUpStrategy::NormalDistribution,
+                duration_ms: 10_000,
+                steps: None,
+            })
+        );
+
+        let zero_vus = TestPlan::from_yaml_str(
+            r#"
+test: invalid.vus
+config:
+  virtual_users: 0
+scenario:
+  - name: s1
+    protocol: https
+    endpoint: /
+"#,
+        )
+        .unwrap();
+        assert!(
+            Compiler::compile(&zero_vus)
+                .unwrap_err()
+                .to_string()
+                .contains("virtual_users")
+        );
+
+        let zero_dur = TestPlan::from_yaml_str(
+            r#"
+test: invalid.dur
+config:
+  duration: 0ms
+scenario:
+  - name: s1
+    protocol: https
+    endpoint: /
+"#,
+        )
+        .unwrap();
+        assert!(
+            Compiler::compile(&zero_dur)
+                .unwrap_err()
+                .to_string()
+                .contains("duration")
+        );
+
+        let short_timeout = TestPlan::from_yaml_str(
+            r#"
+test: invalid.timeout
+config:
+  ramp_up: 20s
+  duration: 30s
+  timeout: 45s
+scenario:
+  - name: s1
+    protocol: https
+    endpoint: /
+"#,
+        )
+        .unwrap();
+        assert!(
+            Compiler::compile(&short_timeout)
+                .unwrap_err()
+                .to_string()
+                .contains("config.timeout")
+        );
+
+        let bad_strategy = TestPlan::from_yaml_str(
+            r#"
+test: invalid.strategy
+config:
+  ramp_up:
+    strategy: exponential
+    duration: 10s
+scenario:
+  - name: s1
+    protocol: https
+    endpoint: /
+"#,
+        )
+        .unwrap();
+        assert!(
+            Compiler::compile(&bad_strategy)
+                .unwrap_err()
+                .to_string()
+                .contains("ramp_up.strategy")
+        );
+
+        let zero_steps = TestPlan::from_yaml_str(
+            r#"
+test: invalid.steps
+config:
+  ramp_up:
+    strategy: step
+    duration: 10s
+    steps: 0
+scenario:
+  - name: s1
+    protocol: https
+    endpoint: /
+"#,
+        )
+        .unwrap();
+        assert!(
+            Compiler::compile(&zero_steps)
+                .unwrap_err()
+                .to_string()
+                .contains("ramp_up.steps")
+        );
     }
 
     #[test]
@@ -378,5 +1022,417 @@ scenario:
         .unwrap();
         let err = Compiler::compile(&invalid).unwrap_err();
         assert!(err.to_string().contains("Invalid trace_mode"));
+    }
+
+    #[test]
+    fn test_compiler_validates_data_sources_loudly() {
+        let valid_yaml = r#"
+test: ds.valid
+data_sources:
+  - name: customers
+    source: csv
+    path: ./customers.csv
+    sampling: shuffle
+  - name: fake_orders
+    generator: faker
+    fields:
+      orderId: uuid
+      customerEmail: "from_source(customers.email)"
+scenario:
+  - name: s1
+    protocol: https
+    endpoint: /ok
+"#;
+        let compiled = Compiler::compile(&TestPlan::from_yaml_str(valid_yaml).unwrap()).unwrap();
+        assert_eq!(compiled.data_sources.len(), 2);
+
+        let bad_cases = [
+            (
+                "duplicate",
+                r#"
+test: ds.dup
+data_sources:
+  - name: a
+    source: csv
+    path: ./a.csv
+  - name: a
+    source: json
+    path: ./a.json
+scenario:
+  - name: s1
+    protocol: https
+    endpoint: /
+"#,
+            ),
+            (
+                "missing_path",
+                r#"
+test: ds.no_path
+data_sources:
+  - name: a
+    source: csv
+scenario:
+  - name: s1
+    protocol: https
+    endpoint: /
+"#,
+            ),
+            (
+                "bad_sampling",
+                r#"
+test: ds.bad_sampling
+data_sources:
+  - name: a
+    source: json
+    path: ./a.json
+    sampling: weighted
+scenario:
+  - name: s1
+    protocol: https
+    endpoint: /
+"#,
+            ),
+            (
+                "unknown_from_source",
+                r#"
+test: ds.bad_ref
+data_sources:
+  - name: fake
+    generator: faker
+    fields:
+      email: "from_source(missing_ds.email)"
+scenario:
+  - name: s1
+    protocol: https
+    endpoint: /
+"#,
+            ),
+        ];
+
+        for (label, yaml) in bad_cases {
+            let plan = TestPlan::from_yaml_str(yaml).unwrap();
+            assert!(
+                Compiler::compile(&plan).is_err(),
+                "expected compile error for case '{label}'"
+            );
+        }
+    }
+
+    #[test]
+    fn test_compiler_validates_business_rules_and_track_metric() {
+        let valid = TestPlan::from_yaml_str(
+            r#"
+test: metrics.valid
+scenario:
+  - name: pay
+    protocol: https
+    endpoint: /api/pay
+    track_metric:
+      name: approval_rate
+      value: "response.status == 200"
+validation:
+  business_rules:
+    - name: approval_sla
+      operator: ">="
+      threshold: 0.95
+      actual: "${$metrics.approval_rate}"
+    - name: inline_bool
+      actual: "metrics.error_rate <= 0.05"
+"#,
+        )
+        .unwrap();
+        let compiled = Compiler::compile(&valid).unwrap();
+        assert!(compiled.validation.is_some());
+
+        let invalid_cases = [
+            (
+                "bad_op",
+                r#"
+test: metrics.bad_op
+scenario:
+  - name: s1
+    protocol: https
+    endpoint: /
+validation:
+  business_rules:
+    - name: sla
+      operator: "~="
+      threshold: 0.9
+      actual: "metrics.success_rate"
+"#,
+            ),
+            (
+                "op_without_threshold",
+                r#"
+test: metrics.op_no_thresh
+scenario:
+  - name: s1
+    protocol: https
+    endpoint: /
+validation:
+  business_rules:
+    - name: sla
+      operator: ">="
+      actual: "metrics.success_rate >= 0.9"
+"#,
+            ),
+            (
+                "empty_track_metric_name",
+                r#"
+test: metrics.empty_tm
+scenario:
+  - name: s1
+    protocol: https
+    endpoint: /
+    track_metric:
+      name: "  "
+      value: "1"
+"#,
+            ),
+        ];
+        for (label, yaml) in invalid_cases {
+            let plan = TestPlan::from_yaml_str(yaml).unwrap();
+            assert!(
+                Compiler::compile(&plan).is_err(),
+                "expected compile error for case '{label}'"
+            );
+        }
+    }
+
+    #[test]
+    fn test_compiler_validates_compound_rules_and_static_regexes() {
+        let valid = TestPlan::from_yaml_str(
+            r#"
+test: validate.compound_ok
+scenario:
+  - name: s1
+    protocol: https
+    endpoint: /orders
+    validate:
+      - (response.status == 200 || response.status == 201) && json.id =~ /^ord-\d+$/i
+      - json.tx == null && !(json.msg !contains "ok")
+      - json.dynamic =~ "^${prefix}-[0-9]+$"
+  - name: par
+    parallel:
+      - - name: p1
+          protocol: https
+          endpoint: /a
+          validate:
+            - response.status == 200 && json.flag !in ["BAD", "ERR"]
+  - name: lp
+    loop:
+      count: 1
+    do:
+      - name: l1
+        protocol: https
+        endpoint: /b
+        validate:
+          - json.code !exists || json.code == "OK"
+"#,
+        )
+        .unwrap();
+        assert!(Compiler::compile(&valid).is_ok());
+
+        let bad_cases = [
+            (
+                "bad_static_regex",
+                r#"
+test: bad.regex
+scenario:
+  - name: s1
+    protocol: https
+    endpoint: /
+    validate:
+      - json.id =~ "[unclosed"
+"#,
+            ),
+            (
+                "unbalanced_parens_in_parallel",
+                r#"
+test: bad.parens
+scenario:
+  - name: par
+    parallel:
+      - - name: p1
+          protocol: https
+          endpoint: /
+          validate:
+            - (response.status == 200 && json.ok == true
+"#,
+            ),
+            (
+                "bad_op_in_loop",
+                r#"
+test: bad.op
+scenario:
+  - name: lp
+    loop:
+      count: 1
+    do:
+      - name: l1
+        protocol: https
+        endpoint: /
+        validate:
+          - json.status equals "ok"
+"#,
+            ),
+        ];
+
+        for (label, yaml) in bad_cases {
+            let plan = TestPlan::from_yaml_str(yaml).unwrap();
+            assert!(
+                Compiler::compile(&plan).is_err(),
+                "expected compile error for '{label}'"
+            );
+        }
+    }
+
+    #[test]
+    fn test_compiler_validates_delay_and_poll_guards() {
+        let valid = TestPlan::from_yaml_str(
+            r#"
+test: poll.valid
+scenario:
+  - name: d1
+    delay: 100ms
+  - name: p1
+    poll:
+      interval: 100ms
+      within: 5s
+      max_attempts: 10
+      backoff: linear
+      max_interval: 1s
+      jitter: 0.2
+      until:
+        - response.status == 200 && json.done == true
+    protocol: https
+    endpoint: /status
+"#,
+        )
+        .unwrap();
+        assert!(Compiler::compile(&valid).is_ok());
+
+        let invalid_cases = [
+            (
+                "poll_interval_below_100ms_floor",
+                r#"
+test: bad.floor
+scenario:
+  - name: p1
+    poll:
+      interval: 99ms
+      within: 5s
+      max_attempts: 5
+      until: [response.status == 200]
+    protocol: https
+    endpoint: /status
+"#,
+            ),
+            (
+                "poll_zero_within",
+                r#"
+test: bad.within
+scenario:
+  - name: p1
+    poll:
+      interval: 100ms
+      within: 0s
+      max_attempts: 5
+      until: [response.status == 200]
+    protocol: https
+    endpoint: /status
+"#,
+            ),
+            (
+                "poll_zero_max_attempts",
+                r#"
+test: bad.attempts
+scenario:
+  - name: p1
+    poll:
+      interval: 100ms
+      within: 5s
+      max_attempts: 0
+      until: [response.status == 200]
+    protocol: https
+    endpoint: /status
+"#,
+            ),
+            (
+                "poll_empty_until",
+                r#"
+test: bad.until
+scenario:
+  - name: p1
+    poll:
+      interval: 100ms
+      within: 5s
+      max_attempts: 3
+      until: []
+    protocol: https
+    endpoint: /status
+"#,
+            ),
+            (
+                "poll_invalid_until_regex",
+                r#"
+test: bad.until_regex
+scenario:
+  - name: p1
+    poll:
+      interval: 100ms
+      within: 5s
+      max_attempts: 3
+      until: ['json.id =~ "[unclosed"']
+    protocol: https
+    endpoint: /status
+"#,
+            ),
+            (
+                "poll_with_retry_conflict",
+                r#"
+test: bad.conflict
+scenario:
+  - name: p1
+    retry:
+      max_attempts: 2
+    poll:
+      interval: 100ms
+      within: 5s
+      max_attempts: 3
+      until: [response.status == 200]
+    protocol: https
+    endpoint: /status
+"#,
+            ),
+            (
+                "delay_zero",
+                r#"
+test: bad.delay
+scenario:
+  - name: d1
+    delay: 0ms
+"#,
+            ),
+            (
+                "delay_min_gt_max",
+                r#"
+test: bad.delay_range
+scenario:
+  - name: d1
+    delay:
+      min: 200ms
+      max: 100ms
+"#,
+            ),
+        ];
+
+        for (label, yaml) in invalid_cases {
+            let plan = TestPlan::from_yaml_str(yaml).unwrap();
+            assert!(
+                Compiler::compile(&plan).is_err(),
+                "expected compile error for '{label}'"
+            );
+        }
     }
 }

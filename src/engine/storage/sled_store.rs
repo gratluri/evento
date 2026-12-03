@@ -111,6 +111,24 @@ impl SledStore {
         Ok(results)
     }
 
+    /// Store run-level operational telemetry metadata (`run:<id>:meta`)
+    pub fn set_run_meta(&self, run_id: &str, meta_json: &str) -> Result<()> {
+        let key = format!("run:{}:meta", run_id);
+        self.db.insert(key, meta_json.as_bytes())?;
+        Ok(())
+    }
+
+    /// Retrieve run-level operational telemetry metadata (`run:<id>:meta`)
+    pub fn get_run_meta(&self, run_id: &str) -> Result<Option<String>> {
+        let key = format!("run:{}:meta", run_id);
+        if let Some(ivec) = self.db.get(key)? {
+            let str_val = String::from_utf8(ivec.to_vec())?;
+            Ok(Some(str_val))
+        } else {
+            Ok(None)
+        }
+    }
+
     /// Flush buffered writes to disk cleanly
     pub fn flush(&self) -> Result<()> {
         self.db.flush()?;
@@ -159,5 +177,13 @@ mod tests {
         let runs = store.list_runs().unwrap();
         assert_eq!(runs.len(), 1);
         assert_eq!(runs[0], "test-run-123");
+
+        // Test run operational metadata
+        store
+            .set_run_meta("test-run-123", r#"{"elapsed_ms":42}"#)
+            .unwrap();
+        let meta = store.get_run_meta("test-run-123").unwrap();
+        assert_eq!(meta.unwrap(), r#"{"elapsed_ms":42}"#);
+        assert!(store.get_run_meta("missing-run").unwrap().is_none());
     }
 }

@@ -343,6 +343,12 @@ async fn test_mcp_backend_full_agent_workflow() {
         .await;
     let fetched: Value = serde_json::from_str(&fetched_raw).unwrap();
     assert_eq!(fetched["run_id"], run_id);
+    assert!(fetched["started_at"].is_string());
+    assert!(fetched["completed_at"].is_string());
+    assert!(fetched["elapsed_ms"].is_u64());
+    assert!(fetched["resources"]["samples"].as_u64().unwrap() >= 1);
+    assert!(!fetched["vu_stats"].as_array().unwrap().is_empty());
+    assert!(fetched["summary"]["throughput_steps_per_sec"].is_f64());
 
     let list_raw = backend.handle_tool("list_runs", &Default::default()).await;
     let list_json: Value = serde_json::from_str(&list_raw).unwrap();
@@ -3250,4 +3256,2386 @@ scenario:
     assert!(rustls::crypto::CryptoProvider::get_default().is_some());
 
     drop_handle.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_duration_looping_multiple_iterations_and_clean_completion() {
+    use std::collections::HashSet;
+
+    let (store, _tmp) = make_temp_store();
+    let yaml = r#"
+test: load.duration_loop_ok
+config:
+  mock_strategy: required
+  virtual_users: 2
+  duration: 300ms
+scenario:
+  - name: ping
+    protocol: https
+    endpoint: /api/ping
+    method: GET
+    mock:
+      behavior:
+        latency: "15ms"
+      response:
+        status: 200
+        body:
+          ok: true
+    validate:
+      - response.status == 200
+"#;
+    let (_run_id, state, results) = execute_yaml(yaml, store).await;
+    assert_eq!(state, RunState::Completed);
+    assert!(results.iter().all(|r| r.status == StepStatus::Success));
+
+    for vu_id in 0..2 {
+        let iters: HashSet<u64> = results
+            .iter()
+            .filter(|r| r.vu_id == vu_id)
+            .map(|r| r.iteration)
+            .collect();
+        assert!(
+            iters.len() >= 2 && iters.contains(&0) && iters.contains(&1),
+            "expected VU {} to persist multiple non-overwritten iterations, got {:?}",
+            vu_id,
+            iters
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_duration_aborts_mid_iteration_on_expiry() {
+    let (store, _tmp) = make_temp_store();
+    let yaml = r#"
+test: load.duration_mid_iter_abort
+config:
+  mock_strategy: required
+  virtual_users: 1
+  duration: 180ms
+  step_timeout: 10s
+scenario:
+  - name: fast_step
+    protocol: https
+    endpoint: /api/fast
+    method: GET
+    mock:
+      behavior:
+        latency: "20ms"
+      response:
+        status: 200
+        body:
+          fast: true
+  - name: slow_step
+    protocol: https
+    endpoint: /api/slow
+    method: GET
+    mock:
+      behavior:
+        latency: "5s"
+      response:
+        status: 200
+        body:
+          slow: true
+"#;
+    let start = std::time::Instant::now();
+    let (_run_id, state, results) = execute_yaml(yaml, store).await;
+    let elapsed = start.elapsed();
+
+    assert_eq!(state, RunState::Completed);
+    assert!(
+        elapsed < std::time::Duration::from_millis(1_000),
+        "expected VU to abort mid-iteration at duration expiry (~180ms), took {:?}",
+        elapsed
+    );
+    assert!(
+        results
+            .iter()
+            .any(|r| r.step_name == "fast_step" && r.status == StepStatus::Success),
+        "expected fast_step to succeed before slow_step was interrupted"
+    );
+    assert!(
+        results.iter().all(|r| r.step_name != "slow_step"),
+        "expected interrupted slow_step not to persist a completed/failed record: {:?}",
+        results
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_duration_resets_vu_context_between_iterations() {
+    let (store, _tmp) = make_temp_store();
+    let yaml = r#"
+test: load.duration_context_reset
+config:
+  mock_strategy: required
+  virtual_users: 1
+  duration: 240ms
+  trace_mode: full
+scenario:
+  - name: check_and_seed_ctx
+    protocol: script
+    script: |
+      if context.iter_marker != () && context.iter_marker != "" {
+        throw "Leaked context.iter_marker across iteration: " + context.iter_marker;
+      }
+      context.iter_marker = "set_in_step1";
+  - name: verify_step_and_pace
+    protocol: https
+    endpoint: /api/check
+    method: GET
+    headers:
+      x-marker: "${$iter_marker}"
+    mock:
+      behavior:
+        latency: "20ms"
+      response:
+        status: 200
+        body:
+          ok: true
+    validate:
+      - response.status == 200
+"#;
+    let (_run_id, state, results) = execute_yaml(yaml, store).await;
+    assert_eq!(state, RunState::Completed);
+    assert!(results.iter().all(|r| r.status == StepStatus::Success));
+
+    let max_iter = results.iter().map(|r| r.iteration).max().unwrap_or(0);
+    assert!(
+        max_iter >= 1,
+        "expected multiple iterations verifying context reset, max_iter={}",
+        max_iter
+    );
+    for res in results
+        .iter()
+        .filter(|r| r.step_name == "verify_step_and_pace")
+    {
+        let req = res.request.as_ref().expect("full trace captures request");
+        assert_eq!(
+            req.headers.get("x-marker").map(String::as_str),
+            Some("set_in_step1")
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_duration_continue_on_unrecovered_failure_records_all_iterations() {
+    let (store, _tmp) = make_temp_store();
+    let yaml = r#"
+test: load.duration_continue_on_failure
+config:
+  mock_strategy: required
+  virtual_users: 1
+  duration: 240ms
+scenario:
+  - name: failing_step
+    protocol: https
+    endpoint: /api/fail
+    method: GET
+    mock:
+      behavior:
+        latency: "20ms"
+      response:
+        status: 500
+        body:
+          error: "boom"
+  - name: downstream_skipped
+    protocol: script
+    script: |
+      context.should_not_run = "true";
+"#;
+    let (_run_id, state, results) = execute_yaml(yaml, store).await;
+    assert!(
+        matches!(state, RunState::Failed(_)),
+        "expected RunState::Failed when unrecovered failures occurred, got {:?}",
+        state
+    );
+
+    let failed_iters: std::collections::HashSet<u64> = results
+        .iter()
+        .filter(|r| r.step_name == "failing_step" && matches!(r.status, StepStatus::Failed(_)))
+        .map(|r| r.iteration)
+        .collect();
+    assert!(
+        failed_iters.len() >= 2,
+        "expected VU to continue looping across multiple failed iterations, got {:?}",
+        failed_iters
+    );
+    assert!(
+        results.iter().all(|r| r.step_name != "downstream_skipped"),
+        "downstream step should not run in an iteration after unrecovered failure"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_ramp_up_steady_state_duration_runtime() {
+    use evento::engine::state::RunOperationalStats;
+
+    let (store, _tmp) = make_temp_store();
+    let yaml = r#"
+test: load.ramp_up_step_steady_state
+config:
+  mock_strategy: required
+  virtual_users: 4
+  ramp_up:
+    strategy: step
+    duration: 240ms
+    steps: 2
+  duration: 150ms
+scenario:
+  - name: ping
+    protocol: https
+    endpoint: /api/ping
+    method: GET
+    mock:
+      behavior:
+        latency: "10ms"
+      response:
+        status: 200
+        body:
+          ok: true
+"#;
+    let (run_id, state, _results) = execute_yaml(yaml, store.clone()).await;
+    assert_eq!(state, RunState::Completed);
+
+    let meta_json = store.get_run_meta(&run_id).unwrap().unwrap();
+    let meta: RunOperationalStats = serde_json::from_str(&meta_json).unwrap();
+    assert!(
+        meta.elapsed_ms >= 350,
+        "expected elapsed_ms >= ~390ms (ramp_up 240ms + duration 150ms), got {}ms",
+        meta.elapsed_ms
+    );
+
+    let early_start = meta
+        .vu_stats
+        .iter()
+        .find(|v| v.vu_id == 0)
+        .unwrap()
+        .started_at;
+    let late_start = meta
+        .vu_stats
+        .iter()
+        .find(|v| v.vu_id == 3)
+        .unwrap()
+        .started_at;
+    let gap_ms = (late_start - early_start).num_milliseconds();
+    assert!(
+        gap_ms >= 150,
+        "expected step batch 2 VU 3 to start >= 150ms after VU 0, got {}ms",
+        gap_ms
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_cancellation_during_ramp_up_exits_promptly() {
+    use evento::engine::state::RunOperationalStats;
+
+    let (store, _tmp) = make_temp_store();
+    let yaml = r#"
+test: load.cancel_during_ramp_up
+config:
+  mock_strategy: required
+  virtual_users: 4
+  ramp_up: 10s
+  duration: 5s
+scenario:
+  - name: ping
+    protocol: https
+    endpoint: /api/ping
+    method: GET
+    mock:
+      behavior:
+        latency: "10ms"
+      response:
+        status: 200
+        body:
+          ok: true
+"#;
+    let plan = TestPlan::from_yaml_str(yaml).unwrap();
+    let exec = Compiler::compile(&plan).unwrap();
+    let run_id = exec.run_id.clone();
+    store
+        .store_run(&run_id, &serde_json::to_string(&exec).unwrap())
+        .unwrap();
+
+    let store_cancel = store.clone();
+    let run_id_cancel = run_id.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        let cancelled = serde_json::to_string(&RunState::Cancelled).unwrap();
+        let _ = store_cancel.set_run_state(&run_id_cancel, &cancelled);
+    });
+
+    let start = std::time::Instant::now();
+    let manager = RunManager::new(exec, store.clone());
+    manager.execute().await.unwrap();
+    let elapsed = start.elapsed();
+
+    assert!(
+        elapsed < std::time::Duration::from_millis(1_000),
+        "expected cancellation during 10s ramp-up to exit < 1s, took {:?}",
+        elapsed
+    );
+
+    let state: RunState =
+        serde_json::from_str(&store.get_run_state(&run_id).unwrap().unwrap()).unwrap();
+    assert_eq!(state, RunState::Cancelled);
+
+    let meta: RunOperationalStats =
+        serde_json::from_str(&store.get_run_meta(&run_id).unwrap().unwrap()).unwrap();
+    assert_eq!(meta.vu_stats.len(), 4);
+    assert!(meta.vu_stats.iter().all(|v| v.state == "Cancelled"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_real_http_duration_loop_resets_cookies_and_reuses_pool() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let accept_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let login_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let profile_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let unexpected_cookie_on_login = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let missing_cookie_on_profile = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+    let accept_cnt = accept_count.clone();
+    let login_cnt = login_count.clone();
+    let profile_cnt = profile_count.clone();
+    let bad_login = unexpected_cookie_on_login.clone();
+    let bad_profile = missing_cookie_on_profile.clone();
+
+    let server_handle = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            accept_cnt.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let login_c = login_cnt.clone();
+            let profile_c = profile_cnt.clone();
+            let bad_l = bad_login.clone();
+            let bad_p = bad_profile.clone();
+
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                loop {
+                    let n = match socket.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => n,
+                    };
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+                    let cookie_val = req
+                        .lines()
+                        .find(|l| l.to_ascii_lowercase().starts_with("cookie:"))
+                        .map(|l| l.trim().to_string());
+
+                    let (status_line, extra_header, body) = if path == "/login" {
+                        login_c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if cookie_val.is_some() {
+                            bad_l.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            (
+                                "HTTP/1.1 400 Bad Request",
+                                "",
+                                r#"{"error":"cookie_leaked"}"#,
+                            )
+                        } else {
+                            (
+                                "HTTP/1.1 200 OK",
+                                "Set-Cookie: session_id=iter_secret; Path=/\r\n",
+                                r#"{"loggedIn":true}"#,
+                            )
+                        }
+                    } else if path == "/profile" {
+                        profile_c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if cookie_val
+                            .as_deref()
+                            .is_some_and(|c| c.contains("session_id=iter_secret"))
+                        {
+                            ("HTTP/1.1 200 OK", "", r#"{"user":"alice"}"#)
+                        } else {
+                            bad_p.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            ("HTTP/1.1 401 Unauthorized", "", r#"{"error":"no_cookie"}"#)
+                        }
+                    } else {
+                        ("HTTP/1.1 404 Not Found", "", r#"{"error":"not_found"}"#)
+                    };
+
+                    let resp = format!(
+                        "{status_line}\r\nContent-Type: application/json\r\n{extra_header}Content-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
+                        body.len()
+                    );
+                    if socket.write_all(resp.as_bytes()).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let (store, _tmp) = make_temp_store();
+    let yaml = format!(
+        r#"
+test: real_http.duration_cookie_reset_pool_reuse
+config:
+  mock_strategy: disabled
+  virtual_users: 2
+  duration: 280ms
+scenario:
+  - name: login
+    protocol: http
+    endpoint: "http://127.0.0.1:{port}/login"
+    method: GET
+    validate:
+      - response.status == 200
+  - name: profile
+    protocol: http
+    endpoint: "http://127.0.0.1:{port}/profile"
+    method: GET
+    validate:
+      - response.status == 200
+      - json.user == "alice"
+"#
+    );
+
+    let (_run_id, state, results) = execute_yaml(&yaml, store).await;
+    server_handle.abort();
+
+    assert_eq!(state, RunState::Completed);
+    assert!(results.iter().all(|r| r.status == StepStatus::Success));
+    assert_eq!(
+        unexpected_cookie_on_login.load(std::sync::atomic::Ordering::Relaxed),
+        0,
+        "cookie leaked into /login on a subsequent iteration"
+    );
+    assert_eq!(
+        missing_cookie_on_profile.load(std::sync::atomic::Ordering::Relaxed),
+        0,
+        "cookie missing on /profile within same iteration"
+    );
+
+    let logins = login_count.load(std::sync::atomic::Ordering::Relaxed);
+    let profiles = profile_count.load(std::sync::atomic::Ordering::Relaxed);
+    let accepts = accept_count.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(
+        logins >= 4 && profiles >= 4,
+        "expected >= 4 logins and profiles across 2 VUs * multiple iterations (got logins={logins}, profiles={profiles})"
+    );
+    assert!(
+        accepts < logins + profiles,
+        "expected HTTP/1.1 connection pool reuse across iterations (accepts={accepts}, total_requests={})",
+        logins + profiles
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_strict_yaml_unknown_keys_validate_examples_and_run_with_extensions() {
+    use evento::admin::server::RunLimiter;
+    use evento::mcp::server::{McpBackend, validate_dsl_payload};
+
+    let invalid_yaml = r#"
+test: schema.unknown_and_compile_error
+config:
+  virtual_user: 5
+scenario:
+  - name: step1
+    protocol: https
+    endpoint: /api/items
+    headres:
+      x-custom: "1"
+    on_success: missing_target
+"#;
+    let validation = validate_dsl_payload(invalid_yaml);
+    assert_eq!(validation["valid"], serde_json::json!(false));
+    let unknown_keys = validation["unknown_keys"].as_array().unwrap();
+    assert_eq!(unknown_keys.len(), 2);
+    assert_eq!(unknown_keys[0]["path"], "config.virtual_user");
+    assert_eq!(unknown_keys[0]["suggestion"], "virtual_users");
+    assert_eq!(unknown_keys[1]["path"], "scenario[0].headres");
+    assert_eq!(unknown_keys[1]["suggestion"], "headers");
+
+    let errors: Vec<&str> = validation["errors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("config.virtual_user") && e.contains("virtual_users")),
+        "{errors:?}"
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("scenario[0].headres") && e.contains("headers")),
+        "{errors:?}"
+    );
+    assert!(
+        errors.iter().any(|e| e.contains("missing_target")),
+        "{errors:?}"
+    );
+
+    // MCP run_test must reject unknown schema keys before launching a run
+    let (store, _tmp) = make_temp_store();
+    let backend = McpBackend::Embedded {
+        sled: store.clone(),
+        postgres: Arc::new(RwLock::new(None)),
+        limiter: Arc::new(RunLimiter::new(10, 100)),
+    };
+    let run_args: std::collections::HashMap<String, Value> = [(
+        "yaml_content".to_string(),
+        Value::String(invalid_yaml.to_string()),
+    )]
+    .into_iter()
+    .collect();
+    let run_raw = backend.handle_tool("run_test", &run_args).await;
+    let run_json: Value = serde_json::from_str(&run_raw).unwrap();
+    let run_err = run_json["error"].as_str().unwrap_or("");
+    assert!(
+        run_err.contains("config.virtual_user") && run_err.contains("scenario[0].headres"),
+        "{run_json}"
+    );
+
+    // x- extensions + YAML anchor merges must parse cleanly and execute end-to-end
+    let anchored_yaml = r#"
+test: schema.extensions_and_anchors_ok
+x-owner: platform-qa
+x-common-step: &http_mock
+  protocol: https
+  method: GET
+  headers:
+    X-Custom-Header: "abc"
+  params:
+    filter: "active"
+config:
+  x-cost-center: cc-99
+  mock_strategy: required
+  virtual_users: 1
+scenario:
+  - <<: *http_mock
+    name: fetch_items
+    x-jira: QA-101
+    endpoint: /api/items
+    mock:
+      response:
+        status: 200
+        body:
+          count: 3
+    validate:
+      - response.status == 200
+      - json.count == 3
+"#;
+    let anchored_validation = validate_dsl_payload(anchored_yaml);
+    assert_eq!(
+        anchored_validation["valid"],
+        serde_json::json!(true),
+        "{anchored_validation}"
+    );
+    let (_run_id, state, results) = execute_yaml(anchored_yaml, store).await;
+    assert_eq!(state, RunState::Completed);
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].status, StepStatus::Success);
+
+    // Every shipped YAML example must pass strict schema validation cleanly
+    let examples_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
+    let mut checked = 0usize;
+    for entry in std::fs::read_dir(&examples_dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|e| e.to_str()) != Some("yaml") {
+            continue;
+        }
+        let content = std::fs::read_to_string(&path).unwrap();
+        let res = validate_dsl_payload(&content);
+        assert_eq!(
+            res["valid"],
+            serde_json::json!(true),
+            "Example {} failed strict validation: {}",
+            path.display(),
+            res
+        );
+        checked += 1;
+    }
+    assert!(
+        checked >= 9,
+        "expected >= 9 example YAML files, found {checked}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_data_sources_csv_json_faker_seeding_wrap_and_redaction() {
+    let (store, tmp) = make_temp_store();
+    let csv_path = tmp.path().join("customers.csv");
+    std::fs::write(
+        &csv_path,
+        "id,email,full_name,password\n\"00123\",\"first@example.com\",\"José, One\",\"pw-one\"\n\"00456\",\"second@example.com\",\"Bob Two\",\"pw-two\"\n",
+    )
+    .unwrap();
+
+    let json_path = tmp.path().join("profiles.json");
+    std::fs::write(
+        &json_path,
+        r#"[
+            {"tier":"gold","region":{"code":"us-east-1"},"api_key":"secret-k1"},
+            {"tier":"silver","region":{"code":"eu-west-1"},"api_key":"secret-k2"}
+        ]"#,
+    )
+    .unwrap();
+
+    let yaml = format!(
+        r#"
+test: data_sources.seeding_wrap_redaction
+config:
+  mock_strategy: required
+  virtual_users: 2
+  duration: 240ms
+  trace_mode: full
+data_sources:
+  - name: customers
+    source: csv
+    path: "{}"
+    sampling: sequential
+  - name: profiles
+    source: json
+    path: "{}"
+    sampling: shuffle
+  - name: fake_orders
+    generator: faker
+    fields:
+      orderId: uuid
+      customerEmail: "from_source(customers.email)"
+      amount: "decimal(10, 100)"
+scenario:
+  - name: submit_order
+    protocol: https
+    endpoint: /api/orders
+    method: POST
+    body:
+      customerId: "${{$customers.id}}"
+      customerEmail: "${{$fake_orders.customerEmail}}"
+      customerName: "${{$customers.full_name}}"
+      regionCode: "${{$profiles.region.code}}"
+      orderId: "${{$fake_orders.orderId}}"
+    mock:
+      behavior:
+        latency: "15ms"
+      response:
+        status: 201
+        body:
+          echoEmail: "${{$fake_orders.customerEmail}}"
+          echoId: "${{$customers.id}}"
+    validate:
+      - response.status == 201
+"#,
+        csv_path.display(),
+        json_path.display()
+    );
+
+    let (_run_id, state, results) = execute_yaml(&yaml, store).await;
+    assert_eq!(state, RunState::Completed);
+    assert!(
+        results.len() >= 4,
+        "expected >= 4 total steps across 2 VUs * multiple iterations, got {}",
+        results.len()
+    );
+    assert!(results.iter().all(|r| r.status == StepStatus::Success));
+
+    let mut seen_ids = std::collections::HashSet::new();
+    let mut seen_regions = std::collections::HashSet::new();
+
+    for res in &results {
+        assert_eq!(
+            res.context_before
+                .get("customers.password")
+                .map(String::as_str),
+            Some("[REDACTED]")
+        );
+        assert_eq!(
+            res.context_before
+                .get("profiles.api_key")
+                .map(String::as_str),
+            Some("[REDACTED]")
+        );
+
+        let cust_id = res.context_before.get("customers.id").unwrap().clone();
+        let cust_email = res.context_before.get("customers.email").unwrap().clone();
+        let ref_email = res
+            .context_before
+            .get("fake_orders.customerEmail")
+            .unwrap()
+            .clone();
+        assert_eq!(
+            cust_email, ref_email,
+            "faker from_source must match sampled customer email in the same iteration"
+        );
+        seen_ids.insert(cust_id);
+
+        let prof_json: Value =
+            serde_json::from_str(res.context_before.get("profiles").unwrap()).unwrap();
+        assert_eq!(prof_json["api_key"], "[REDACTED]");
+        seen_regions.insert(prof_json["region"]["code"].as_str().unwrap().to_string());
+
+        let cust_json: Value =
+            serde_json::from_str(res.context_before.get("customers").unwrap()).unwrap();
+        assert_eq!(cust_json["password"], "[REDACTED]");
+
+        let req_body = res.request.as_ref().unwrap().body.as_ref().unwrap();
+        assert!(
+            req_body["customerId"] == "00123" || req_body["customerId"] == "00456",
+            "expected leading-zero string ID preserved, got {:?}",
+            req_body["customerId"]
+        );
+    }
+
+    assert!(
+        seen_ids.contains("00123") && seen_ids.contains("00456"),
+        "{seen_ids:?}"
+    );
+    assert!(
+        seen_regions.contains("us-east-1") && seen_regions.contains("eu-west-1"),
+        "{seen_regions:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_data_source_missing_empty_and_unreachable_postgres_fail_loudly() {
+    let (store, tmp) = make_temp_store();
+
+    // 1. Missing CSV file
+    let missing_yaml = format!(
+        r#"
+test: ds.missing_file
+data_sources:
+  - name: missing
+    source: csv
+    path: "{}/does_not_exist.csv"
+scenario:
+  - name: s1
+    protocol: https
+    endpoint: /ok
+    mock:
+      response:
+        status: 200
+"#,
+        tmp.path().display()
+    );
+    let (_id1, state1, results1) = execute_yaml(&missing_yaml, store.clone()).await;
+    match state1 {
+        RunState::Failed(msg) => assert!(msg.contains("Failed to load data sources"), "{msg}"),
+        other => panic!("expected RunState::Failed, got {other:?}"),
+    }
+    assert!(results1.is_empty());
+
+    // 2. Empty CSV (header only)
+    let empty_csv = tmp.path().join("empty.csv");
+    std::fs::write(&empty_csv, "id,email\n").unwrap();
+    let empty_yaml = format!(
+        r#"
+test: ds.empty_csv
+data_sources:
+  - name: empty
+    source: csv
+    path: "{}"
+scenario:
+  - name: s1
+    protocol: https
+    endpoint: /ok
+    mock:
+      response:
+        status: 200
+"#,
+        empty_csv.display()
+    );
+    let (_id2, state2, results2) = execute_yaml(&empty_yaml, store.clone()).await;
+    match state2 {
+        RunState::Failed(msg) => assert!(msg.contains("no data rows"), "{msg}"),
+        other => panic!("expected RunState::Failed, got {other:?}"),
+    }
+    assert!(results2.is_empty());
+
+    // 3. Unreachable Postgres database
+    let offline_db_yaml = r#"
+test: ds.offline_pg
+data_sources:
+  - name: db_rows
+    source: database
+    connection: "postgres://postgres:postgres@127.0.0.1:1/nonexistent"
+    query: "SELECT 1 AS id"
+scenario:
+  - name: s1
+    protocol: https
+    endpoint: /ok
+    mock:
+      response:
+        status: 200
+"#;
+    let (_id3, state3, results3) = execute_yaml(offline_db_yaml, store).await;
+    match state3 {
+        RunState::Failed(msg) => assert!(msg.contains("Failed to load data sources"), "{msg}"),
+        other => panic!("expected RunState::Failed, got {other:?}"),
+    }
+    assert!(results3.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_real_http_with_csv_data_source_wire_verification() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let recorded_requests: Arc<tokio::sync::Mutex<Vec<String>>> =
+        Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let captured = recorded_requests.clone();
+
+    let server_handle = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let cap = captured.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                if let Ok(n) = socket.read(&mut buf).await
+                    && n > 0
+                {
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    cap.lock().await.push(req);
+                    let body = r#"{"accepted":true}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                }
+            });
+        }
+    });
+
+    let (store, tmp) = make_temp_store();
+    let csv_path = tmp.path().join("wire_users.csv");
+    std::fs::write(
+        &csv_path,
+        "id,name\n00123,Alice-Ünicode\n00456,Bob-Second\n",
+    )
+    .unwrap();
+
+    let yaml = format!(
+        r#"
+test: real_http.csv_data_source_wire
+config:
+  mock_strategy: disabled
+  virtual_users: 2
+data_sources:
+  - name: seed_users
+    source: csv
+    path: "{}"
+    sampling: sequential
+scenario:
+  - name: post_seeded_user
+    protocol: http
+    endpoint: "http://127.0.0.1:{port}/api/seeded"
+    method: POST
+    params:
+      id: "${{$seed_users.id}}"
+    body:
+      id: "${{$seed_users.id}}"
+      name: "${{$seed_users.name}}"
+    validate:
+      - response.status == 200
+      - json.accepted == true
+"#,
+        csv_path.display()
+    );
+
+    let (_run_id, state, results) = execute_yaml(&yaml, store).await;
+    server_handle.abort();
+
+    assert_eq!(state, RunState::Completed);
+    assert_eq!(results.len(), 2);
+    assert!(results.iter().all(|r| r.status == StepStatus::Success));
+
+    let wire = recorded_requests.lock().await;
+    assert_eq!(wire.len(), 2);
+    assert!(
+        wire.iter()
+            .any(|r| r.contains("?id=00123") && r.contains("Alice-Ünicode"))
+    );
+    assert!(
+        wire.iter()
+            .any(|r| r.contains("?id=00456") && r.contains("Bob-Second"))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_track_metric_dimensions_and_business_rules_pass_and_fail() {
+    use evento::engine::state::RunOperationalStats;
+    use evento::metrics::summarize_results_with_meta;
+
+    let (store, _tmp) = make_temp_store();
+    let pass_yaml = r#"
+test: metrics.track_and_rules
+config:
+  mock_strategy: required
+  virtual_users: 1
+scenario:
+  - name: seed_tier
+    protocol: script
+    script: |
+      context.customer_tier = "enterprise";
+  - name: approve_payment
+    protocol: https
+    endpoint: /api/pay
+    method: POST
+    body:
+      method: "card"
+      amount: 150.25
+    track_metric:
+      name: payment_approval_rate
+      value: "json.parse(response.body).status == 'approved'"
+      dimensions:
+        payment_method: request.body.method
+        customer_tier: context.customer_tier
+    mock:
+      response:
+        status: 200
+        body:
+          status: "approved"
+          settledAmount: 150.25
+  - name: record_revenue
+    protocol: https
+    endpoint: /api/revenue
+    method: GET
+    track_metric:
+      name: gross_volume
+      value: "json.settled"
+    mock:
+      response:
+        status: 200
+        body:
+          settled: 150.25
+validation:
+  business_rules:
+    - name: approval_sla
+      threshold: 0.95
+      actual: "${$metrics.payment_approval_rate}"
+    - name: revenue_min
+      operator: ">="
+      threshold: 100.0
+      actual: "metrics.gross_volume"
+    - name: zero_failures
+      actual: "metrics.unrecovered_failures == 0.0"
+"#;
+
+    let (run_id, state, results) = execute_yaml(pass_yaml, store.clone()).await;
+    assert_eq!(state, RunState::Completed);
+
+    let meta: RunOperationalStats =
+        serde_json::from_str(&store.get_run_meta(&run_id).unwrap().unwrap()).unwrap();
+    let summary = summarize_results_with_meta(&results, Some(&meta));
+    assert_eq!(summary.custom_metrics.len(), 2);
+    let approval = summary
+        .custom_metrics
+        .iter()
+        .find(|m| m.name == "payment_approval_rate")
+        .unwrap();
+    assert_eq!(approval.count, 1);
+    assert!((approval.avg - 1.0).abs() < 1e-9);
+    assert_eq!(
+        approval.by_dimension[0]
+            .dimensions
+            .get("payment_method")
+            .map(String::as_str),
+        Some("card")
+    );
+    assert_eq!(
+        approval.by_dimension[0]
+            .dimensions
+            .get("customer_tier")
+            .map(String::as_str),
+        Some("enterprise")
+    );
+    assert_eq!(summary.business_rules.len(), 3);
+    assert!(summary.business_rules.iter().all(|r| r.passed));
+
+    // Violation of threshold must mark run Failed loudly with rule diagnostics
+    let fail_yaml = pass_yaml.replace("threshold: 100.0", "threshold: 500.0");
+    let (fail_run_id, fail_state, fail_results) = execute_yaml(&fail_yaml, store.clone()).await;
+    match fail_state {
+        RunState::Failed(msg) => assert!(msg.contains("revenue_min"), "{msg}"),
+        other => panic!("expected RunState::Failed on violated business rule, got {other:?}"),
+    }
+    let fail_meta: RunOperationalStats =
+        serde_json::from_str(&store.get_run_meta(&fail_run_id).unwrap().unwrap()).unwrap();
+    let fail_summary = summarize_results_with_meta(&fail_results, Some(&fail_meta));
+    let rev_rule = fail_summary
+        .business_rules
+        .iter()
+        .find(|r| r.name == "revenue_min")
+        .unwrap();
+    assert!(!rev_rule.passed);
+    assert!((rev_rule.actual_value.unwrap() - 150.25).abs() < 1e-9);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_duration_run_with_business_rules_sla_gating() {
+    let (store, _tmp) = make_temp_store();
+
+    // Two steps per iteration (one 200, one 503 => deterministic 50% error rate) under duration loop
+    let sla_pass_yaml = r#"
+test: metrics.duration_sla_gate
+config:
+  mock_strategy: required
+  virtual_users: 1
+  duration: 240ms
+scenario:
+  - name: ok_call
+    protocol: https
+    endpoint: /api/work/ok
+    method: GET
+    track_metric:
+      name: work_ok
+      value: "response.status == 200"
+    mock:
+      response:
+        status: 200
+        latency: "15ms"
+        body:
+          ok: true
+  - name: err_call
+    protocol: https
+    endpoint: /api/work/err
+    method: GET
+    track_metric:
+      name: work_ok
+      value: "response.status == 200"
+    mock:
+      response:
+        status: 503
+        latency: "15ms"
+        body:
+          ok: false
+validation:
+  business_rules:
+    - name: max_error_budget
+      operator: "<="
+      threshold: 0.65
+      actual: "metrics.error_rate"
+    - name: min_ok_rate
+      operator: ">="
+      threshold: 0.35
+      actual: "metrics.work_ok"
+"#;
+
+    let (_id_ok, state_ok, results_ok) = execute_yaml(sla_pass_yaml, store.clone()).await;
+    assert!(
+        results_ok
+            .iter()
+            .any(|r| matches!(r.status, StepStatus::Failed(_))),
+        "expected some failed 503 iterations in chaos duration test"
+    );
+    assert_eq!(
+        state_ok,
+        RunState::Completed,
+        "duration run within SLA business_rules budget should complete cleanly"
+    );
+
+    // Tight error budget (<= 0.05) should fail the run via SLA business rule
+    let sla_fail_yaml = sla_pass_yaml.replace("threshold: 0.65", "threshold: 0.05");
+    let (_id_bad, state_bad, _) = execute_yaml(&sla_fail_yaml, store).await;
+    match state_bad {
+        RunState::Failed(msg) => assert!(msg.contains("max_error_budget"), "{msg}"),
+        other => panic!("expected RunState::Failed when SLA budget exceeded, got {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_real_http_track_metric_and_business_rules_wire() {
+    use evento::engine::state::RunOperationalStats;
+    use evento::metrics::summarize_results_with_meta;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let cnt = counter.clone();
+
+    let server_handle = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let seq = cnt.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let _ = socket.read(&mut buf).await;
+                let status = if seq % 3 == 2 { "declined" } else { "approved" };
+                let body = format!(r#"{{"status":"{status}","amount":25.0}}"#);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+
+    let (store, _tmp) = make_temp_store();
+    let yaml = format!(
+        r#"
+test: real_http.track_metric_sla
+config:
+  mock_strategy: disabled
+  virtual_users: 1
+scenario:
+  - name: pay_loop
+    loop:
+      count: 3
+    do:
+      name: pay_call
+      protocol: http
+      endpoint: "http://127.0.0.1:{port}/pay"
+      method: POST
+      body:
+        channel: "web"
+      track_metric:
+        name: payment_approval_rate
+        value: "json.parse(response.body).status == 'approved'"
+        dimensions:
+          channel: request.body.channel
+      validate:
+        - response.status == 200
+validation:
+  business_rules:
+    - name: min_two_thirds_approved
+      operator: ">="
+      threshold: 0.65
+      actual: "${{$metrics.payment_approval_rate}}"
+"#
+    );
+
+    let (run_id, state, results) = execute_yaml(&yaml, store.clone()).await;
+    server_handle.abort();
+
+    assert_eq!(state, RunState::Completed);
+    assert_eq!(results.len(), 3);
+    let meta: RunOperationalStats =
+        serde_json::from_str(&store.get_run_meta(&run_id).unwrap().unwrap()).unwrap();
+    let summary = summarize_results_with_meta(&results, Some(&meta));
+    let metric = &summary.custom_metrics[0];
+    assert_eq!(metric.name, "payment_approval_rate");
+    assert_eq!(metric.count, 3);
+    assert!((metric.avg - (2.0 / 3.0)).abs() < 1e-6);
+    assert_eq!(
+        metric.by_dimension[0]
+            .dimensions
+            .get("channel")
+            .map(String::as_str),
+        Some("web")
+    );
+    assert!(summary.business_rules[0].passed);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_typed_context_json_body_rhai_helpers_and_leading_zeros() {
+    let (store, _tmp) = make_temp_store();
+    let yaml = r#"
+test: typed.context_helpers_and_json_body
+config:
+  mock_strategy: required
+  virtual_users: 1
+  trace_mode: full
+scenario:
+  - name: seed_typed_items
+    protocol: script
+    script: |
+      context.items = [
+        #{ id: "00123", amount: 1000.01, qty: 3, active: true, note: "O\"Connor" }
+      ];
+  - name: fetch_config
+    protocol: https
+    endpoint: /api/config
+    method: GET
+    extract:
+      httpStatus: response.status
+      taxRate: json.taxRate
+      zeroAccount: json.zeroAccount
+    mock:
+      response:
+        status: 200
+        body:
+          taxRate: 0.0825
+          zeroAccount: "00123"
+  - name: loop_and_validate_types
+    loop:
+      over: item
+      from: "${$context.items}"
+    do:
+      - name: check_in_rhai
+        protocol: script
+        script: |
+          if context.httpStatus != "200" { throw "Expected string context.httpStatus == '200'"; }
+          if typed.httpStatus != 200 { throw "Expected numeric typed.httpStatus == 200"; }
+          if as_int(context.httpStatus) != 200 { throw "Expected as_int == 200"; }
+          if as_float(typed.taxRate) < 0.08 { throw "Expected taxRate >= 0.08"; }
+          if typed.item.amount != 1000.01 { throw "Expected typed.item.amount == 1000.01"; }
+          if as_bool(typed.item.active) != true { throw "Expected as_bool(active) == true"; }
+          if as_str(typed.zeroAccount) != "00123" { throw "Expected leading zero preserved"; }
+      - name: post_typed_order
+        protocol: https
+        endpoint: /api/orders
+        method: POST
+        body:
+          accountId: "${$item.id}"
+          amount: "${$item.amount}"
+          qty: "${$item.qty}"
+          active: "${$item.active}"
+          httpStatus: "${$httpStatus}"
+          taxRate: "${$taxRate}"
+          embedded: "Acct ${$item.id}: ${$item.note}"
+        mock:
+          response:
+            status: 201
+            body:
+              accepted: true
+        validate:
+          - response.status == 201
+"#;
+
+    let (_run_id, state, results) = execute_yaml(yaml, store).await;
+    assert_eq!(state, RunState::Completed);
+
+    let post_step = results
+        .iter()
+        .find(|r| r.step_name == "post_typed_order")
+        .unwrap();
+    assert_eq!(post_step.status, StepStatus::Success);
+
+    let body = post_step.request.as_ref().unwrap().body.as_ref().unwrap();
+    assert_eq!(body["accountId"], serde_json::json!("00123"));
+    assert_eq!(body["amount"], serde_json::json!(1000.01));
+    assert_eq!(body["qty"], serde_json::json!(3));
+    assert_eq!(body["active"], serde_json::json!(true));
+    assert_eq!(body["httpStatus"], serde_json::json!(200));
+    assert_eq!(body["taxRate"], serde_json::json!(0.0825));
+    assert_eq!(body["embedded"], serde_json::json!("Acct 00123: O\"Connor"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_real_http_typed_json_body_and_quote_escaping_wire() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let captured_bodies: Arc<tokio::sync::Mutex<Vec<Value>>> =
+        Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let cap = captured_bodies.clone();
+
+    let server_handle = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let cap_inner = cap.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 8192];
+                if let Ok(n) = socket.read(&mut buf).await
+                    && n > 0
+                {
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if let Some((_hdr, body_str)) = req.split_once("\r\n\r\n")
+                        && let Ok(parsed) = serde_json::from_str::<Value>(body_str.trim())
+                    {
+                        cap_inner.lock().await.push(parsed);
+                    }
+                    let resp_body = r#"{"ok":true}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                }
+            });
+        }
+    });
+
+    let (store, _tmp) = make_temp_store();
+    let yaml = format!(
+        r#"
+test: real_http.typed_json_wire
+config:
+  mock_strategy: disabled
+  virtual_users: 1
+scenario:
+  - name: seed_payload
+    protocol: script
+    script: |
+      typed.order = #{{
+        accountId: "00123",
+        amount: 1000.01,
+        qty: 3,
+        active: true,
+        note: "Say \"hi\"\nline2"
+      }};
+  - name: send_order
+    protocol: http
+    endpoint: "http://127.0.0.1:{port}/api/typed"
+    method: POST
+    body:
+      accountId: "${{$order.accountId}}"
+      amount: "${{$order.amount}}"
+      qty: "${{$order.qty}}"
+      active: "${{$order.active}}"
+      summary: "Order ${{$order.accountId}}: ${{$order.note}}"
+    validate:
+      - response.status == 200
+      - json.ok == true
+"#
+    );
+
+    let (_run_id, state, results) = execute_yaml(&yaml, store).await;
+    server_handle.abort();
+
+    assert_eq!(state, RunState::Completed);
+    assert_eq!(results.len(), 2);
+    assert!(results.iter().all(|r| r.status == StepStatus::Success));
+
+    let wire = captured_bodies.lock().await;
+    assert_eq!(wire.len(), 1);
+    assert_eq!(wire[0]["accountId"], serde_json::json!("00123"));
+    assert_eq!(wire[0]["amount"], serde_json::json!(1000.01));
+    assert_eq!(wire[0]["qty"], serde_json::json!(3));
+    assert_eq!(wire[0]["active"], serde_json::json!(true));
+    assert_eq!(
+        wire[0]["summary"],
+        serde_json::json!("Order 00123: Say \"hi\"\nline2")
+    );
+}
+
+#[tokio::test]
+async fn test_strict_variables_mode_enforcement_mock_and_mcp() {
+    use evento::mcp::server::McpBackend;
+
+    // 1. Negative cases under strict_variables: true
+    let strict_negative_cases: &[(&str, &str)] = &[
+        (
+            "params key & value",
+            r#"
+test: strict.params_fail
+config:
+  mock_strategy: required
+  strict_variables: true
+scenario:
+  - name: s1
+    protocol: https
+    endpoint: /api/items
+    params:
+      "${missing_param_key}": "${missing_param_val}"
+    mock:
+      response:
+        status: 200
+"#,
+        ),
+        (
+            "validate rule typo with !=",
+            r#"
+test: strict.validate_neq_fail
+config:
+  mock_strategy: required
+  strict_variables: true
+scenario:
+  - name: s1
+    protocol: https
+    endpoint: /api/items
+    mock:
+      response:
+        status: 200
+        body:
+          status: "approved"
+    validate:
+      - json.status != "${typo_status}"
+"#,
+        ),
+        (
+            "track_metric value & dimensions",
+            r#"
+test: strict.track_metric_fail
+config:
+  mock_strategy: required
+  strict_variables: true
+scenario:
+  - name: s1
+    protocol: https
+    endpoint: /api/items
+    mock:
+      response:
+        status: 200
+        body:
+          status: "ok"
+    track_metric:
+      name: custom_amt
+      value: "${missing_metric_val}"
+      dimensions:
+        region: "${missing_dim}"
+"#,
+        ),
+        (
+            "loop.from unresolved",
+            r#"
+test: strict.loop_from_fail
+config:
+  mock_strategy: required
+  strict_variables: true
+scenario:
+  - name: l1
+    loop:
+      over: item
+      from: "${missing_items}"
+    do:
+      - name: loop_step
+        protocol: https
+        endpoint: /api/items
+        mock:
+          response:
+            status: 200
+"#,
+        ),
+        (
+            "loop.count unresolved",
+            r#"
+test: strict.loop_count_fail
+config:
+  mock_strategy: required
+  strict_variables: true
+scenario:
+  - name: l1
+    loop:
+      count: "${missing_count}"
+    do:
+      - name: loop_step
+        protocol: https
+        endpoint: /api/items
+        mock:
+          response:
+            status: 200
+"#,
+        ),
+        (
+            "mock response body unresolved",
+            r#"
+test: strict.mock_response_fail
+config:
+  mock_strategy: required
+  strict_variables: true
+scenario:
+  - name: s1
+    protocol: https
+    endpoint: /api/items
+    mock:
+      response:
+        status: 200
+        body:
+          echoed: "${$request.body.nonexistent}"
+"#,
+        ),
+        (
+            "data_sources path unresolved",
+            r#"
+test: strict.data_source_path_fail
+config:
+  mock_strategy: required
+  strict_variables: true
+data_sources:
+  - name: users
+    source: csv
+    path: "${MISSING_CSV_DIR}/users.csv"
+scenario:
+  - name: s1
+    protocol: https
+    endpoint: /api/items
+    mock:
+      response:
+        status: 200
+"#,
+        ),
+        (
+            "data_sources faker field typo",
+            r#"
+test: strict.faker_field_fail
+config:
+  mock_strategy: required
+  strict_variables: true
+data_sources:
+  - name: fake_users
+    generator: faker
+    fields:
+      bad: "${$faker.nonexistent_gen()}"
+scenario:
+  - name: s1
+    protocol: https
+    endpoint: /api/items
+    mock:
+      response:
+        status: 200
+"#,
+        ),
+    ];
+
+    for (label, yaml) in strict_negative_cases {
+        let (store, _tmp) = make_temp_store();
+        let (_id, state, _results) = execute_yaml(yaml, store).await;
+        match state {
+            RunState::Failed(msg) => assert!(
+                msg.contains("Unresolved variable(s) in strict mode"),
+                "[{label}] expected strict unresolved error, got: {msg}"
+            ),
+            other => panic!("[{label}] expected RunState::Failed, got {other:?}"),
+        }
+    }
+
+    // 2. Fail-fast skips retries (records 1 attempt, no sleep) AND honors on_failure transition
+    let fail_fast_branch_yaml = r#"
+test: strict.fail_fast_branch
+config:
+  mock_strategy: required
+  strict_variables: true
+scenario:
+  - name: call_missing_var
+    protocol: https
+    endpoint: /api/orders/${missing_order_id}
+    retry:
+      max_attempts: 4
+      delay: 1s
+    mock:
+      response:
+        status: 200
+    on_failure: recover_step
+
+  - name: recover_step
+    protocol: script
+    script: |
+      context.recovered = "yes";
+"#;
+    let (store_ff, _tmp_ff) = make_temp_store();
+    let started = std::time::Instant::now();
+    let (_id_ff, state_ff, results_ff) = execute_yaml(fail_fast_branch_yaml, store_ff).await;
+    assert!(
+        started.elapsed() < std::time::Duration::from_millis(500),
+        "strict fail-fast must not burn 1s retry delays"
+    );
+    assert_eq!(state_ff, RunState::Completed);
+    let attempts_for_first: Vec<&StepResult> = results_ff
+        .iter()
+        .filter(|r| r.step_name == "call_missing_var")
+        .collect();
+    assert_eq!(attempts_for_first.len(), 1);
+    assert!(matches!(
+        &attempts_for_first[0].status,
+        StepStatus::Failed(msg) if msg.contains("Unresolved variable(s) in strict mode")
+    ));
+    let recover = results_ff
+        .iter()
+        .find(|r| r.step_name == "recover_step")
+        .unwrap();
+    assert_eq!(recover.status, StepStatus::Success);
+    assert_eq!(
+        recover.context_after.get("recovered").map(String::as_str),
+        Some("yes")
+    );
+
+    // 3. Positive edge cases in strict mode:
+    //    - Escaped $${literal}
+    //    - Defined "" and null values
+    //    - Raw Rhai backtick `hello ${x}` in protocol: script
+    //    - Extracted variable consumed in validate and track_metric
+    let positive_yaml = r#"
+test: strict.positive_edge_cases
+config:
+  mock_strategy: required
+  strict_variables: true
+scenario:
+  - name: seed_and_rhai_template
+    protocol: script
+    script: |
+      let who = "strict";
+      context.greeting = `hello ${who}`;
+      context.empty_val = "";
+      typed.row = #{
+        nullable: (),
+        code: "OK-7"
+      };
+  - name: call_with_escapes_and_nulls
+    protocol: https
+    endpoint: /api/strict-ok
+    method: POST
+    body:
+      escaped: "$${keep_literal}"
+      empty: "${empty_val}"
+      nullable: "${$row.nullable}"
+      greeting: "${greeting}"
+    mock:
+      response:
+        status: 200
+        body:
+          tplEcho: "${$request.body.escaped}"
+          outCode: "${$row.code}"
+    extract:
+      out_code: json.outCode
+    validate:
+      - response.status == 200
+      - json.tplEcho == "$${keep_literal}"
+      - json.outCode == "${out_code}"
+    track_metric:
+      name: extracted_ok
+      value: "json.outCode == '${out_code}'"
+      dimensions:
+        code: "${out_code}"
+"#;
+    let (store_ok, _tmp_ok) = make_temp_store();
+    let (_id_ok, state_ok, results_ok) = execute_yaml(positive_yaml, store_ok).await;
+    assert_eq!(state_ok, RunState::Completed);
+    assert_eq!(results_ok.len(), 2);
+    assert!(results_ok.iter().all(|r| r.status == StepStatus::Success));
+
+    // 4. MCP run_test strict_variables: true overrides YAML omitting strict_variables
+    let (store_mcp, _tmp_mcp) = make_temp_store();
+    let backend = McpBackend::Embedded {
+        sled: store_mcp,
+        postgres: Arc::new(RwLock::new(None)),
+        limiter: Arc::new(RunLimiter::new(10, 100)),
+    };
+    let permissive_yaml = r#"
+test: mcp.strict_override
+config:
+  mock_strategy: required
+scenario:
+  - name: s1
+    protocol: https
+    endpoint: /api/orders
+    headers:
+      X-Trace-Id: "${MISSING_MCP_TRACE}"
+    mock:
+      response:
+        status: 200
+"#;
+    let args: std::collections::HashMap<String, Value> = [
+        (
+            "yaml_content".to_string(),
+            Value::String(permissive_yaml.to_string()),
+        ),
+        ("strict_variables".to_string(), Value::Bool(true)),
+        ("wait".to_string(), Value::Bool(true)),
+    ]
+    .into_iter()
+    .collect();
+    let raw = backend.handle_tool("run_test", &args).await;
+    let resp_json: Value = serde_json::from_str(&raw).unwrap();
+    let failed_msg = resp_json["state"]["Failed"].as_str().unwrap_or("");
+    assert!(
+        failed_msg.contains("Unresolved variable(s) in strict mode")
+            && failed_msg.contains("MISSING_MCP_TRACE"),
+        "{resp_json}"
+    );
+}
+
+#[test]
+fn test_cli_run_strict_vars_flag() {
+    let temp = tempdir().unwrap();
+    let plan_path = temp.path().join("strict_cli.yaml");
+    let data_dir_strict = temp.path().join("sled_strict");
+    let data_dir_permissive = temp.path().join("sled_permissive");
+
+    std::fs::write(
+        &plan_path,
+        r#"
+test: cli.strict_vars
+config:
+  mock_strategy: required
+  virtual_users: 1
+scenario:
+  - name: s1
+    protocol: https
+    endpoint: /api/cli
+    headers:
+      Authorization: "Bearer ${MISSING_CLI_TOKEN}"
+    mock:
+      response:
+        status: 200
+        body:
+          ok: true
+"#,
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_evento");
+
+    // With --strict-vars -> exits non-zero and prints unresolved error in JSON
+    let strict_out = std::process::Command::new(bin)
+        .env("RUST_LOG", "off")
+        .args([
+            "run",
+            "--plan",
+            plan_path.to_str().unwrap(),
+            "--strict-vars",
+            "--format",
+            "json",
+            "--data-dir",
+            data_dir_strict.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !strict_out.status.success(),
+        "expected non-zero exit with --strict-vars"
+    );
+    let strict_stdout = String::from_utf8_lossy(&strict_out.stdout);
+    let json_start = strict_stdout.find('{').unwrap_or_else(|| {
+        panic!("expected JSON in CLI stdout, got: {strict_stdout}");
+    });
+    let parsed: Value = serde_json::from_str(&strict_stdout[json_start..]).unwrap();
+    let failed_msg = parsed["state"]["Failed"].as_str().unwrap_or("");
+    assert!(
+        failed_msg.contains("Unresolved variable(s) in strict mode")
+            && failed_msg.contains("MISSING_CLI_TOKEN"),
+        "{parsed}"
+    );
+
+    // Without --strict-vars -> exits 0 cleanly (backward-compatible default)
+    let permissive_out = std::process::Command::new(bin)
+        .env("RUST_LOG", "off")
+        .args([
+            "run",
+            "--plan",
+            plan_path.to_str().unwrap(),
+            "--format",
+            "json",
+            "--data-dir",
+            data_dir_permissive.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        permissive_out.status.success(),
+        "expected exit 0 without --strict-vars, stderr: {}",
+        String::from_utf8_lossy(&permissive_out.stderr)
+    );
+}
+
+#[tokio::test]
+async fn test_real_http_strict_variables_blocks_wire_request() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let wire_hits = Arc::new(AtomicUsize::new(0));
+    let wire_bodies: Arc<tokio::sync::Mutex<Vec<Value>>> =
+        Arc::new(tokio::sync::Mutex::new(Vec::new()));
+
+    let hits_inner = wire_hits.clone();
+    let bodies_inner = wire_bodies.clone();
+    let server_handle = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            hits_inner.fetch_add(1, Ordering::SeqCst);
+            let bodies_cap = bodies_inner.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 8192];
+                if let Ok(n) = socket.read(&mut buf).await
+                    && n > 0
+                {
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if let Some((_hdr, body_str)) = req.split_once("\r\n\r\n")
+                        && let Ok(parsed) = serde_json::from_str::<Value>(body_str.trim())
+                    {
+                        bodies_cap.lock().await.push(parsed);
+                    }
+                    let resp_body = r#"{"ok":true}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                }
+            });
+        }
+    });
+
+    // Sub-case A: Missing variables MUST block wire dispatch completely (wire_hits == 0)
+    let (store_block, _tmp_block) = make_temp_store();
+    let blocked_yaml = format!(
+        r#"
+test: real_http.strict_blocks_wire
+config:
+  mock_strategy: disabled
+  strict_variables: true
+  virtual_users: 1
+scenario:
+  - name: seed_secret
+    protocol: script
+    script: |
+      context.known_secret = "super-secret-value-not-leaked";
+  - name: send_with_missing_vars
+    protocol: http
+    endpoint: "http://127.0.0.1:{port}/api/orders"
+    method: POST
+    headers:
+      Authorization: "Bearer ${{MISSING_AUTH_TOKEN}}"
+      X-Known-Secret-Header: "${{known_secret}}"
+    body:
+      orderId: "${{MISSING_ORDER_ID}}"
+"#
+    );
+    let (_id_a, state_a, results_a) = execute_yaml(&blocked_yaml, store_block).await;
+    assert_eq!(
+        wire_hits.load(Ordering::SeqCst),
+        0,
+        "Strict mode MUST block wire request before connecting"
+    );
+    match state_a {
+        RunState::Failed(msg) => {
+            assert!(
+                msg.contains("headers.Authorization (${MISSING_AUTH_TOKEN})"),
+                "{msg}"
+            );
+            assert!(msg.contains("body.orderId (${MISSING_ORDER_ID})"), "{msg}");
+            assert!(!msg.contains("super-secret-value-not-leaked"), "{msg}");
+        }
+        other => panic!("Expected RunState::Failed, got {other:?}"),
+    }
+    let failed_step = results_a
+        .iter()
+        .find(|r| r.step_name == "send_with_missing_vars")
+        .unwrap();
+    assert!(failed_step.response.is_none());
+
+    // Sub-case B: Escaped $${literal} + defined "" + defined null succeed on the real wire
+    let (store_ok, _tmp_ok) = make_temp_store();
+    let ok_yaml = format!(
+        r#"
+test: real_http.strict_allows_escapes_and_nulls
+config:
+  mock_strategy: disabled
+  strict_variables: true
+  virtual_users: 1
+scenario:
+  - name: seed_values
+    protocol: script
+    script: |
+      context.empty_str = "";
+      typed.nullable_val = ();
+  - name: send_live
+    protocol: http
+    endpoint: "http://127.0.0.1:{port}/api/orders"
+    method: POST
+    body:
+      tpl: "$${{literal_tpl}}"
+      empty: "${{empty_str}}"
+      nullable: "${{$nullable_val}}"
+    validate:
+      - response.status == 200
+      - json.ok == true
+"#
+    );
+    let (_id_b, state_b, results_b) = execute_yaml(&ok_yaml, store_ok).await;
+    server_handle.abort();
+
+    assert_eq!(state_b, RunState::Completed);
+    assert!(results_b.iter().all(|r| r.status == StepStatus::Success));
+    assert_eq!(wire_hits.load(Ordering::SeqCst), 1);
+
+    let captured = wire_bodies.lock().await;
+    assert_eq!(captured.len(), 1);
+    assert_eq!(
+        captured[0],
+        serde_json::json!({
+            "tpl": "${literal_tpl}",
+            "empty": "",
+            "nullable": null
+        })
+    );
+}
+
+#[tokio::test]
+async fn test_compound_validate_expressions_regex_null_and_dynamic_errors() {
+    let (store, _tmp) = make_temp_store();
+    let yaml = r#"
+test: validate.compound_mock
+config:
+  mock_strategy: required
+  virtual_users: 1
+scenario:
+  - name: seed_ctx
+    protocol: script
+    script: |
+      context.prefix = "ORD";
+      typed.order = #{ amount: 250, approved: true };
+
+  - name: check_compound_rules
+    protocol: https
+    endpoint: /api/orders
+    mock:
+      response:
+        status: 201
+        headers:
+          X-Request-Id: "req-9a8b"
+        body:
+          orderId: "ORD-0042"
+          status: "approved"
+          transactionId: null
+          literalNull: "null"
+          note: "payment settled cleanly"
+          approved: true
+    validate:
+      - (response.status == 200 || response.status == 201) && json.status == "approved"
+      - json.orderId =~ "^${prefix}-[0-9]+$" && json.orderId !~ /^INV-\d+$/i
+      - header['X-Request-Id'] exists && json.transactionId == null && json.omitted == null && json.transactionId exists && json.omitted !exists
+      - json.literalNull == "null" && json.literalNull != null
+      - json.note !contains "declined" && json.status !in ["FAILED", "CANCELLED"] && json.approved && context.order.amount > 0
+    track_metric:
+      name: compound_pass_rate
+      value: "json.status == 'approved' && json.orderId =~ /^ORD-\\d+$/ && json.transactionId == null"
+"#;
+
+    let (_id, state, results) = execute_yaml(yaml, store).await;
+    assert_eq!(state, RunState::Completed);
+    assert_eq!(results.len(), 2);
+    assert!(results.iter().all(|r| r.status == StepStatus::Success));
+    let check_res = results
+        .iter()
+        .find(|r| r.step_name == "check_compound_rules")
+        .unwrap();
+    let tm = check_res.tracked_metric.as_ref().unwrap();
+    assert_eq!(tm.name, "compound_pass_rate");
+    assert!((tm.value - 1.0).abs() < f64::EPSILON);
+
+    // Invalid dynamically interpolated regex under `!` MUST fail loudly (never invert to true)
+    let (store_bad, _tmp_bad) = make_temp_store();
+    let bad_dyn_yaml = r#"
+test: validate.bad_dynamic_regex
+config:
+  mock_strategy: required
+  virtual_users: 1
+scenario:
+  - name: seed_bad_pattern
+    protocol: script
+    script: |
+      context.bad_pat = "[unclosed";
+  - name: call_api
+    protocol: https
+    endpoint: /api/orders
+    retry:
+      max_attempts: 3
+      delay: 1s
+    mock:
+      response:
+        status: 200
+        body:
+          id: "ORD-1"
+    validate:
+      - '!(json.id =~ "${bad_pat}")'
+"#;
+    let started = std::time::Instant::now();
+    let (_id_bad, state_bad, results_bad) = execute_yaml(bad_dyn_yaml, store_bad).await;
+    assert!(started.elapsed() < std::time::Duration::from_millis(500));
+    assert!(matches!(state_bad, RunState::Failed(_)));
+    let call_attempts: Vec<&StepResult> = results_bad
+        .iter()
+        .filter(|r| r.step_name == "call_api")
+        .collect();
+    assert_eq!(call_attempts.len(), 1);
+    assert!(matches!(
+        &call_attempts[0].status,
+        StepStatus::Failed(msg) if msg.contains("Invalid validation expression") && msg.contains("Invalid regex pattern")
+    ));
+}
+
+#[tokio::test]
+async fn test_real_http_compound_validate_regex_and_null_wire() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    let server_handle = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let Ok(n) = socket.read(&mut buf).await else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let (status_line, body) = if first_line.contains("/not-found") {
+                    (
+                        "404 Not Found",
+                        r#"{"transactionId":null,"errorCode":"NOT_FOUND","traceId":"TR-a1b2c3d4","message":"order record not present"}"#,
+                    )
+                } else {
+                    (
+                        "200 OK",
+                        r#"{"orderId":"ORD-90210","status":"confirmed","amount":199.5,"note":"ok"}"#,
+                    )
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+
+    let (store, _tmp) = make_temp_store();
+    let yaml = format!(
+        r#"
+test: real_http.compound_validate
+config:
+  mock_strategy: disabled
+  virtual_users: 1
+scenario:
+  - name: check_ok_order
+    protocol: http
+    endpoint: "http://127.0.0.1:{port}/orders/1"
+    validate:
+      - (response.status == 200 || response.status == 201) && json.orderId =~ /^ORD-[0-9]{{5}}$/
+      - json.status !in ["FAILED", "REJECTED"] && json.note !contains "error"
+      - json.transactionId == null && json.transactionId !exists
+
+  - name: check_404_compound
+    protocol: http
+    endpoint: "http://127.0.0.1:{port}/not-found"
+    validate:
+      - (response.status == 404 || response.status == 410) && json.transactionId == null && !(json.errorCode !in ["NOT_FOUND", "GONE"]) && json.traceId =~ /^tr-[a-f0-9]{{8}}$/i
+      - json.transactionId exists && json.errorCode !~ /^ERR_INTERNAL_/
+"#
+    );
+
+    let (_id, state, results) = execute_yaml(&yaml, store).await;
+    server_handle.abort();
+
+    assert_eq!(state, RunState::Completed);
+    assert_eq!(results.len(), 2);
+    assert!(results.iter().all(|r| r.status == StepStatus::Success));
+}
+
+#[tokio::test]
+async fn test_delay_and_poll_until_mock_persistence_exhaustion_and_branching() {
+    // 1. Delay + conditional poll succeeds on attempt 3 with final-only Sled persistence
+    let (store, _tmp) = make_temp_store();
+    let yaml = r#"
+test: workflow.delay_and_poll_mock
+config:
+  mock_strategy: required
+  virtual_users: 1
+scenario:
+  - name: seed_wait
+    protocol: script
+    script: |
+      context.wait_time = "30ms";
+      context.wf_id = "WF-9001";
+
+  - name: fixed_delay
+    delay: "${wait_time}"
+
+  - name: wait_for_payment
+    poll:
+      interval: 100ms
+      within: 5s
+      max_attempts: 5
+      backoff: linear
+      jitter: 0.1
+      until:
+        - response.status == 200 && json.state == "PAYMENT_COMPLETED"
+    protocol: http
+    endpoint: "/api/workflows/${wf_id}"
+    mock:
+      responses:
+        - status: 404
+          body:
+            state: "NOT_READY"
+        - status: 202
+          body:
+            state: "PENDING"
+        - status: 200
+          body:
+            state: "PAYMENT_COMPLETED"
+            txId: "TX-4421"
+            api_secret: "poll-secret-val"
+    extract:
+      payment_tx: json.txId
+
+  - name: send_signal
+    protocol: https
+    endpoint: "/api/workflows/${wf_id}/signal"
+    method: POST
+    body:
+      txId: "${payment_tx}"
+    mock:
+      response:
+        status: 200
+        body:
+          signaled: true
+    validate:
+      - json.signaled == true
+"#;
+
+    let (_id, state, results) = execute_yaml(yaml, store).await;
+    assert_eq!(state, RunState::Completed);
+
+    // CRITICAL: Poll must persist ONLY ONE final StepResult (not 3 intermediate rows)
+    let poll_results: Vec<&StepResult> = results
+        .iter()
+        .filter(|r| r.step_name == "wait_for_payment")
+        .collect();
+    assert_eq!(poll_results.len(), 1);
+    assert_eq!(poll_results[0].status, StepStatus::Success);
+    assert_eq!(poll_results[0].retry_attempt, 3);
+    assert!(poll_results[0].latency_ms >= 200);
+    // Response JSON secrets redacted in final poll trace
+    assert_eq!(
+        poll_results[0]
+            .response
+            .as_ref()
+            .unwrap()
+            .body
+            .as_ref()
+            .unwrap()["api_secret"],
+        "[REDACTED]"
+    );
+
+    let delay_res = results
+        .iter()
+        .find(|r| r.step_name == "fixed_delay")
+        .unwrap();
+    assert_eq!(delay_res.status, StepStatus::Success);
+    assert!(delay_res.latency_ms >= 25);
+
+    let sig_res = results
+        .iter()
+        .find(|r| r.step_name == "send_signal")
+        .unwrap();
+    assert_eq!(sig_res.status, StepStatus::Success);
+    assert_eq!(
+        sig_res.context_before.get("payment_tx").map(String::as_str),
+        Some("TX-4421")
+    );
+
+    // 2. Poll exhaustion by max_attempts persists 1 failed StepResult and triggers on_failure branch
+    let (store_ex, _tmp_ex) = make_temp_store();
+    let exhaust_yaml = r#"
+test: workflow.poll_exhausted
+config:
+  mock_strategy: required
+  virtual_users: 1
+scenario:
+  - name: wait_never_ready
+    poll:
+      interval: 100ms
+      within: 5s
+      max_attempts: 2
+      until:
+        - json.ready == true
+    protocol: https
+    endpoint: /api/status
+    mock:
+      response:
+        status: 200
+        body:
+          ready: false
+    on_failure: handle_timeout
+
+  - name: handle_timeout
+    protocol: script
+    script: |
+      context.timed_out = "yes";
+"#;
+    let (_id_ex, state_ex, results_ex) = execute_yaml(exhaust_yaml, store_ex).await;
+    assert_eq!(state_ex, RunState::Completed);
+    let ex_poll: Vec<&StepResult> = results_ex
+        .iter()
+        .filter(|r| r.step_name == "wait_never_ready")
+        .collect();
+    assert_eq!(ex_poll.len(), 1);
+    assert_eq!(ex_poll[0].retry_attempt, 2);
+    assert!(matches!(
+        &ex_poll[0].status,
+        StepStatus::Failed(msg) if msg.contains("Poll exhausted after 2 attempt(s)")
+    ));
+    let timeout_step = results_ex
+        .iter()
+        .find(|r| r.step_name == "handle_timeout")
+        .unwrap();
+    assert_eq!(
+        timeout_step
+            .context_after
+            .get("timed_out")
+            .map(String::as_str),
+        Some("yes")
+    );
+
+    // 3. Strict unresolved variable inside poll fails fast on attempt 1 without waiting
+    let (store_st, _tmp_st) = make_temp_store();
+    let strict_poll_yaml = r#"
+test: workflow.poll_strict_fast_fail
+config:
+  mock_strategy: required
+  strict_variables: true
+scenario:
+  - name: poll_missing
+    poll:
+      interval: 1s
+      within: 5s
+      max_attempts: 4
+      until:
+        - response.status == 200
+    protocol: https
+    endpoint: "/api/orders/${missing_order}"
+    mock:
+      response:
+        status: 200
+"#;
+    let t0 = std::time::Instant::now();
+    let (_id_st, state_st, results_st) = execute_yaml(strict_poll_yaml, store_st).await;
+    assert!(t0.elapsed() < std::time::Duration::from_millis(500));
+    assert!(matches!(
+        state_st,
+        RunState::Failed(ref msg) if msg.contains("Unresolved variable(s) in strict mode")
+    ));
+    assert_eq!(results_st.len(), 1);
+    assert_eq!(results_st[0].retry_attempt, 1);
+}
+
+#[tokio::test]
+async fn test_real_http_delay_and_poll_until_state_machine_wire() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let status_hits = Arc::new(AtomicUsize::new(0));
+    let signal_bodies: Arc<tokio::sync::Mutex<Vec<Value>>> =
+        Arc::new(tokio::sync::Mutex::new(Vec::new()));
+
+    let hits_inner = status_hits.clone();
+    let sig_inner = signal_bodies.clone();
+    let server_handle = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let hits = hits_inner.clone();
+            let sigs = sig_inner.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let Ok(n) = socket.read(&mut buf).await else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+
+                let (status_line, body) = if first_line.contains("/status") {
+                    let call_num = hits.fetch_add(1, Ordering::SeqCst) + 1;
+                    match call_num {
+                        1 => ("503 Service Unavailable", r#"{"state":"STARTING"}"#),
+                        2 => ("200 OK", r#"{"state":"PAYMENT_PENDING","txId":null}"#),
+                        _ => (
+                            "200 OK",
+                            r#"{"state":"PAYMENT_COMPLETED","txId":"TX-8842"}"#,
+                        ),
+                    }
+                } else if first_line.contains("/signal") {
+                    if let Some((_, body_str)) = req.split_once("\r\n\r\n")
+                        && let Ok(parsed) = serde_json::from_str::<Value>(body_str.trim())
+                    {
+                        sigs.lock().await.push(parsed);
+                    }
+                    ("200 OK", r#"{"ack":true}"#)
+                } else {
+                    ("404 Not Found", r#"{"error":"unknown route"}"#)
+                };
+
+                let resp = format!(
+                    "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+
+    let (store, _tmp) = make_temp_store();
+    let yaml = format!(
+        r#"
+test: real_http.delay_and_poll_wire
+config:
+  mock_strategy: disabled
+  virtual_users: 1
+scenario:
+  - name: settle_delay
+    delay: 100ms
+
+  - name: poll_payment_state
+    poll:
+      interval: 100ms
+      within: 5s
+      max_attempts: 6
+      until:
+        - response.status == 200 && json.state == "PAYMENT_COMPLETED" && json.txId != null
+    protocol: http
+    endpoint: "http://127.0.0.1:{port}/status"
+    method: GET
+    extract:
+      txId: json.txId
+
+  - name: send_completion_signal
+    protocol: http
+    endpoint: "http://127.0.0.1:{port}/signal"
+    method: POST
+    body:
+      txId: "${{txId}}"
+    validate:
+      - response.status == 200
+      - json.ack == true
+"#
+    );
+
+    let (_id, state, results) = execute_yaml(&yaml, store).await;
+    server_handle.abort();
+
+    assert_eq!(state, RunState::Completed);
+    assert_eq!(status_hits.load(Ordering::SeqCst), 3);
+    assert_eq!(results.len(), 3);
+    assert!(results.iter().all(|r| r.status == StepStatus::Success));
+
+    let poll_res = results
+        .iter()
+        .find(|r| r.step_name == "poll_payment_state")
+        .unwrap();
+    assert_eq!(poll_res.retry_attempt, 3);
+
+    let sigs = signal_bodies.lock().await;
+    assert_eq!(sigs.len(), 1);
+    assert_eq!(sigs[0], serde_json::json!({ "txId": "TX-8842" }));
 }

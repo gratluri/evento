@@ -268,11 +268,13 @@ impl Compiler {
             namespace,
             config,
             data_sources: plan.data_sources.clone().unwrap_or_default(),
+            initial_variables: std::collections::HashMap::new(),
             tasks,
             validation: plan.validation.clone(),
             metadata: PlanMetadata {
                 submitted_at: Utc::now(),
                 description: plan.description.clone(),
+                replayed_from_run_id: None,
             },
         })
     }

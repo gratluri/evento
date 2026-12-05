@@ -1,4 +1,4 @@
-# evento: Vision and Requirements
+# <img src="./evento-asset-library/assets/icons/adaptive/evento-mark.svg" width="26" height="26" alt="evento" /> evento: Vision and Requirements
 
 ## Date: July 27, 2026 (Updated)
 ### Original: July 18, 2026

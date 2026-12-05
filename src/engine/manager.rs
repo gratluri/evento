@@ -279,6 +279,7 @@ impl RunManager {
             resources: ResourceUsageStats::default(),
             vu_stats: initial_vu_stats,
             business_rules: Vec::new(),
+            replayed_from_run_id: self.plan.metadata.replayed_from_run_id.clone(),
         };
         if let Ok(meta_json) = serde_json::to_string(&initial_meta) {
             let _ = self.store.set_run_meta(&run_id, &meta_json);
@@ -344,6 +345,7 @@ impl RunManager {
                         resources,
                         vu_stats,
                         business_rules: Vec::new(),
+                        replayed_from_run_id: self.plan.metadata.replayed_from_run_id.clone(),
                     };
                     if let Ok(meta_json) = serde_json::to_string(&final_meta) {
                         let _ = self.store.set_run_meta(&run_id, &meta_json);
@@ -538,6 +540,7 @@ impl RunManager {
             resources: resources.clone(),
             vu_stats,
             business_rules: Vec::new(),
+            replayed_from_run_id: self.plan.metadata.replayed_from_run_id.clone(),
         };
 
         let summary_for_rules = summarize_results_with_meta(&parsed_results, Some(&interim_meta));

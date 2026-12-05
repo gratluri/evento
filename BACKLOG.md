@@ -72,10 +72,29 @@
 ### 16. Security, Auth, API Pagination & Sled Retention
 - Add OAuth2 / Bearer token authentication for `evento server` REST API (`:9090`), Admin UI, and SSE MCP endpoint (`:9080`).
 - Add pagination (`limit`, `offset`, namespace/state filters) to `GET /api/v1/tests/runs` and configurable TTL / max-run retention cleanup in `SledStore`.
-- Bundle Chart.js and fonts locally inside `src/admin/ui/` for air-gapped enterprise deployments.
+- ~~Bundle Chart.js and fonts locally inside `src/admin/ui/` for air-gapped enterprise deployments.~~ **COMPLETED**: Rebuilt the Admin UI in `ui/` using React 19, TypeScript, Vite, Tailwind CSS v4, `shadcn/ui`, Recharts, and `js-yaml` with zero external CDN dependencies, embedded into the `evento` binary via `rust-embed` (`ui/dist/`).
 - Expose `/metrics` in Prometheus exposition format.
 
 ### 17. Packaging & Developer Experience
-- Add an in-browser YAML editor (`Validate` + `Run Now`) and report export (`JSON` / `JUnit`) to `src/admin/ui/index.html`.
+- Add an in-browser YAML editor (`Validate` + `Run Now`) and report export (`JSON` / `JUnit`) to the `shadcn/ui` Admin UI (`ui/`).
 - Publish `evento` to `crates.io` (`cargo install evento`).
 - Add `x86_64-apple-darwin` cross-compiled binary target on `ubuntu-latest` or `macos-latest` so Intel Macs also get pre-built Homebrew binaries.
+
+### 18. Headerless CSV Data Sources
+- Add `has_header` (boolean, default `true`) and optional `columns` list (`Vec<String>`) to `DataSource` in `src/dsl/dsl_parser.rs` for `source: csv`.
+- Support positional fallback keys (`col_0`, `col_1`, ...) in `src/engine/data_source.rs` when `has_header: false` and `columns` is omitted.
+- Validate `has_header` and `columns` in `src/dsl/schema_check.rs` (including empty column names, duplicate column names, and `columns` mismatch with row width), add `RunManager` runtime tests, and document the fields in `DSL_SPECIFICATION.md`.
+
+### 19. Admin UI Run Replay — COMPLETED
+- Added `run:<id>:yaml` persistence (`SledStore::store_run_yaml` / `get_run_yaml`) across `POST /api/v1/tests/run`, replay, MCP `run_test`, and `evento run`, plus `replayed_from_run_id` lineage across `PlanMetadata`, `RunOperationalStats`, `RunSummary`, and `GET /api/v1/tests/runs/{run_id}` (`replayable` + `replayed_from_run_id`).
+- Added single and batch replay endpoints (`POST /api/v1/tests/runs/{run_id}/replay`, `POST /api/runs/{run_id}/replay`, `POST /api/v1/tests/runs/replay`, `POST /api/runs/replay`) with optional `config` and `variables` overrides, `redact_map` secret protection on persisted plans, and explicit failure status codes (`404`, `422`, `400`, `429`, and `207 Multi-Status` for partial batch failures).
+- Added single-run `Replay`, multi-select batch `Replay Selected`, `ReplayDialog` overrides, clickable status banner, and parent/child lineage links in `ui/` (`RunsPage.tsx`, `RunInspector.tsx`, `ReplayDialog.tsx`), covered by Vitest and end-to-end `tests/admin_ui_test.rs` runtime tests.
+
+### 20. Table of Contents for eDSL Specification
+- Add a generated or maintained Table of Contents with clickable GitHub-style anchor links at the top of `DSL_SPECIFICATION.md` covering all numbered sections and subsections (plus RFC/implementation status markers).
+- Add a doc/CI consistency check (or script/test) to verify that every heading in `DSL_SPECIFICATION.md` appears in the Table of Contents and all anchor links resolve without drift.
+
+### 21. Iteration Controls, Data-Source Exhaustion & Loop Failure Continuation
+- Add `config.iterations` and a `data_sources` exhaustion mode (e.g., `until_eof` / `repeat: once`) in `src/dsl/dsl_parser.rs`, `src/engine/data_source.rs`, and `src/engine/worker.rs` so 1 or more VUs can consume every row once and stop cleanly at EOF without wrapping.
+- Add `continue_on_failure` (default `false`) and `on_failure` handling inside `loop` / `do` blocks in `src/engine/worker.rs` so failed loop iterations are recorded while remaining iterations continue.
+- Validate the new fields in `src/dsl/schema_check.rs`, add `RunManager` runtime tests (single-VU and multi-VU EOF, partial failures, and `strict_variables`), and document them in `DSL_SPECIFICATION.md`.

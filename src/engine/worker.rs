@@ -192,6 +192,9 @@ impl VuWorker {
             if let Some(ds) = &self.data_sources {
                 ds.seed_context(&mut context)?;
             }
+            for (key, value) in &self.plan.initial_variables {
+                context.set(key.clone(), value.clone());
+            }
 
             let mut current_idx = 0;
             let mut cancelled = false;

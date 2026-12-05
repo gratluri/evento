@@ -1,4 +1,4 @@
-# evento: System Architecture (C1 Level)
+# <img src="./evento-asset-library/assets/icons/adaptive/control-flow-dag.svg" width="26" height="26" alt="evento architecture" /> evento: System Architecture (C1 Level)
 
 ## Date: July 18, 2026
 
@@ -6,7 +6,17 @@
 
 ## Overview
 
-evento is an AI-first distributed testing and validation platform designed for agentic software development. This document provides the C1 (Context Level 1) architecture showing the major system components and their interactions.
+<img src="./evento-asset-library/assets/icons/adaptive/evento-mark.svg" width="18" height="18" alt="evento" /> evento is an AI-first distributed testing and validation platform designed for agentic software development. This document provides the C1 (Context Level 1) architecture showing the major system components and their interactions.
+
+### Core Subsystems at a Glance
+
+| Component | Icon | Responsibility |
+| :--- | :---: | :--- |
+| **DSL Parser & Compiler** | <img src="./evento-asset-library/assets/icons/adaptive/execution-compiler.svg" width="20" height="20" alt="Execution Compiler" /> | Parses `eDSL` YAML and compiles dependency-resolved `ExecutionPlan` graphs |
+| **Run Manager & VuWorker** | <img src="./evento-asset-library/assets/icons/adaptive/run-manager.svg" width="20" height="20" alt="Run Manager" /> | Dispatches Tokio virtual user pools and evaluates business rules |
+| **Embedded Sled Store** | <img src="./evento-asset-library/assets/icons/adaptive/sled-storage.svg" width="20" height="20" alt="Sled Storage" /> | Persists plans, source YAML, states, operational metadata, and step telemetry |
+| **Protocol Executors** | <img src="./evento-asset-library/assets/icons/adaptive/protocol-http.svg" width="20" height="20" alt="Protocol Executors" /> | Executes HTTP/HTTPS, gRPC, LDAP, PostgreSQL, Cassandra, Kafka, and Rhai |
+| **Admin UI, API & MCP** | <img src="./evento-asset-library/assets/icons/adaptive/admin-api.svg" width="20" height="20" alt="Admin API" /> | Serves air-gapped `shadcn/ui` dashboard, Run Replay APIs, and MCP SSE/stdio |
 
 ---
 

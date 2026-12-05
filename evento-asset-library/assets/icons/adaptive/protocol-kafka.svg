@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="none" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <style>
+    .ev-stroke { stroke: #0f172a; }
+    .ev-accent { stroke: #ea580c; }
+    .ev-fill { fill: #0f172a; fill-opacity: 0.08; }
+    .ev-accent-fill { fill: #ea580c; fill-opacity: 0.14; }
+    .ev-badge-bg { fill: #ea580c; fill-opacity: 0.08; stroke: #ea580c; stroke-opacity: 0.28; }
+    @media (prefers-color-scheme: dark) {
+      .ev-stroke { stroke: #f1f5f9; }
+      .ev-fill { fill: #f1f5f9; fill-opacity: 0.1; }
+      .ev-accent-fill { fill: #ea580c; fill-opacity: 0.2; }
+      .ev-badge-bg { fill: #ea580c; fill-opacity: 0.14; stroke: #ea580c; stroke-opacity: 0.4; }
+    }
+  </style>
+  <circle cx="6" cy="12" r="2.5" class="ev-accent ev-accent-fill" />
+  <circle cx="17.5" cy="5.5" r="2" class="ev-stroke ev-fill" />
+  <circle cx="17.5" cy="12" r="2" class="ev-accent ev-accent-fill" />
+  <circle cx="17.5" cy="18.5" r="2" class="ev-stroke ev-fill" />
+  <path d="M8.3 10.8L15.7 6.6" class="ev-stroke" />
+  <line x1="8.5" y1="12" x2="15.5" y2="12" class="ev-accent" />
+  <path d="M8.3 13.2l7.4 4.2" class="ev-stroke" />
+</svg>

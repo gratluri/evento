@@ -30,6 +30,7 @@ fn create_mock_state(
             postgres_store: "Disabled (Sled-only)".to_string(),
             mcp_server: "Green (:8090)".to_string(),
             uptime_seconds: 42,
+            version: env!("CARGO_PKG_VERSION").to_string(),
         })),
         metrics_history: Arc::new(RwLock::new(VecDeque::<SystemMetricSnapshot>::new())),
         sled: sled_store,
@@ -47,38 +48,131 @@ async fn test_admin_ui_html_components() {
 
     let req = test::TestRequest::get().uri("/").to_request();
     let resp = test::call_service(&app, req).await;
-    assert!(resp.status().is_success());
+    assert_eq!(resp.status(), StatusCode::OK);
+    let content_type = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        content_type.contains("text/html"),
+        "Expected text/html, got {content_type}"
+    );
+    let cache_control = resp
+        .headers()
+        .get("cache-control")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        cache_control.contains("no-cache"),
+        "Expected no-cache on index.html, got {cache_control}"
+    );
 
     let body = test::read_body(resp).await;
     let html_str = String::from_utf8(body.to_vec()).expect("Response is not valid UTF-8");
     let document = Html::parse_document(&html_str);
 
-    for selector_str in [
-        "#card-evento",
-        "#card-sled",
-        "#card-postgres",
-        "#runs",
-        "#run-inspector",
-        "#run-duration-card",
-        "#run-throughput-card",
-        "#run-resources-card",
-        "#initial-inputs-panel",
-    ] {
-        let sel = Selector::parse(selector_str).unwrap();
+    // Air-gap invariant: zero external CDN scripts or stylesheets
+    for forbidden_cdn in ["cdn.jsdelivr.net", "fonts.googleapis.com", "unpkg.com"] {
         assert!(
-            document.select(&sel).next().is_some(),
-            "Missing DOM selector {}",
-            selector_str
+            !html_str.contains(forbidden_cdn),
+            "Admin UI HTML must not reference external CDN {forbidden_cdn}"
         );
     }
+
+    let title_sel = Selector::parse("title").unwrap();
+    let title_text = document
+        .select(&title_sel)
+        .next()
+        .map(|el| el.text().collect::<String>())
+        .unwrap_or_default();
+    assert_eq!(title_text.trim(), "Evento Admin Dashboard");
+
+    let root_sel = Selector::parse("#root").unwrap();
     assert!(
-        html_str.contains("Context Changes"),
-        "Missing Context Changes view in Admin UI"
+        document.select(&root_sel).next().is_some(),
+        "Missing #root mount element in Admin UI HTML"
     );
+
+    let script_sel = Selector::parse("script[type='module'][src]").unwrap();
+    let js_src = document
+        .select(&script_sel)
+        .filter_map(|el| el.value().attr("src"))
+        .find(|src| src.starts_with("/assets/"))
+        .expect("Missing local /assets/*.js module script")
+        .to_string();
+
+    let link_sel = Selector::parse("link[rel='stylesheet'][href]").unwrap();
+    let css_href = document
+        .select(&link_sel)
+        .filter_map(|el| el.value().attr("href"))
+        .find(|href| href.starts_with("/assets/"))
+        .expect("Missing local /assets/*.css stylesheet")
+        .to_string();
+
+    // Verify bundled JS asset serves cleanly with immutable cache header
+    let js_req = test::TestRequest::get().uri(&js_src).to_request();
+    let js_resp = test::call_service(&app, js_req).await;
+    assert_eq!(js_resp.status(), StatusCode::OK);
+    let js_ct = js_resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(js_ct.contains("javascript"), "Unexpected JS MIME: {js_ct}");
+    let js_cc = js_resp
+        .headers()
+        .get("cache-control")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
     assert!(
-        html_str.contains("Throughput") && html_str.contains("Resource Usage"),
-        "Missing P0 telemetry panels in Admin UI"
+        js_cc.contains("immutable"),
+        "Expected immutable cache on hashed JS asset, got {js_cc}"
     );
+
+    // Verify bundled CSS asset serves cleanly with immutable cache header
+    let css_req = test::TestRequest::get().uri(&css_href).to_request();
+    let css_resp = test::call_service(&app, css_req).await;
+    assert_eq!(css_resp.status(), StatusCode::OK);
+    let css_ct = css_resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(css_ct.contains("text/css"), "Unexpected CSS MIME: {css_ct}");
+    let css_cc = css_resp
+        .headers()
+        .get("cache-control")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        css_cc.contains("immutable"),
+        "Expected immutable cache on hashed CSS asset, got {css_cc}"
+    );
+
+    // Client-side SPA routes resolve to index.html
+    let spa_req = test::TestRequest::get().uri("/runs").to_request();
+    let spa_resp = test::call_service(&app, spa_req).await;
+    assert_eq!(spa_resp.status(), StatusCode::OK);
+    let spa_ct = spa_resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(spa_ct.contains("text/html"));
+
+    // Unknown API paths and missing static assets return 404 (never SPA HTML fallback)
+    let bad_api_req = test::TestRequest::get()
+        .uri("/api/v1/does-not-exist")
+        .to_request();
+    let bad_api_resp = test::call_service(&app, bad_api_req).await;
+    assert_eq!(bad_api_resp.status(), StatusCode::NOT_FOUND);
+
+    let missing_asset_req = test::TestRequest::get()
+        .uri("/assets/nonexistent.js")
+        .to_request();
+    let missing_asset_resp = test::call_service(&app, missing_asset_req).await;
+    assert_eq!(missing_asset_resp.status(), StatusCode::NOT_FOUND);
 }
 
 #[actix_web::test]
@@ -98,6 +192,7 @@ async fn test_admin_api_status() {
     assert!(json.get("sled_store").is_some());
     assert!(json.get("postgres_store").is_some());
     assert!(json.get("mcp_server").is_some());
+    assert_eq!(json["version"], env!("CARGO_PKG_VERSION"));
 }
 
 #[actix_web::test]
@@ -667,4 +762,457 @@ scenario:
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     let body = String::from_utf8(test::read_body(resp).await.to_vec()).unwrap();
     assert!(body.contains("Compilation failed"), "{body}");
+}
+
+#[actix_web::test]
+async fn test_admin_api_single_run_replay_with_overrides_lineage_and_redaction() {
+    let (state, _temp) = create_mock_state(10, 100);
+    let app =
+        test::init_service(App::new().app_data(state).configure(configure_admin_routes)).await;
+
+    let yaml = r#"
+test: api.replay_flow
+config:
+  mock_strategy: required
+  virtual_users: 1
+scenario:
+  - name: check_env
+    protocol: https
+    endpoint: /api/env
+    method: POST
+    headers:
+      X-Env: "${$env_label}"
+    body:
+      env: "${$env_label}"
+    mock:
+      response:
+        status: 200
+        body:
+          env: "${$request.body.env}"
+    validate:
+      - response.status == 200
+      - json.env == "${$env_label}"
+"#;
+
+    let submit_req = test::TestRequest::post()
+        .uri("/api/v1/tests/run")
+        .set_json(serde_json::json!({ "yaml_content": yaml }))
+        .to_request();
+    let submit_resp = test::call_service(&app, submit_req).await;
+    assert_eq!(submit_resp.status(), StatusCode::ACCEPTED);
+    let submit_json: Value = test::read_body_json(submit_resp).await;
+    let orig_run_id = submit_json["run_id"].as_str().unwrap().to_string();
+
+    let mut orig_run = Value::Null;
+    for _ in 0..60 {
+        let get_req = test::TestRequest::get()
+            .uri(&format!("/api/v1/tests/runs/{}", orig_run_id))
+            .to_request();
+        let body: Value = test::read_body_json(test::call_service(&app, get_req).await).await;
+        if body["state"] == "Completed" || body["state"].is_object() {
+            orig_run = body;
+            break;
+        }
+        sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(orig_run["state"], "Completed", "{orig_run}");
+    assert_eq!(orig_run["replayable"], true);
+
+    // Replay with config & variable overrides (including a sensitive key)
+    let replay_req = test::TestRequest::post()
+        .uri(&format!("/api/v1/tests/runs/{}/replay", orig_run_id))
+        .set_json(serde_json::json!({
+            "config": {
+                "virtual_users": 2,
+                "mock_strategy": "required",
+                "trace_mode": "full",
+                "strict_variables": true
+            },
+            "variables": {
+                "env_label": "replay-staging",
+                "api_token": "super_secret_replay_token"
+            }
+        }))
+        .to_request();
+    let replay_resp = test::call_service(&app, replay_req).await;
+    assert_eq!(replay_resp.status(), StatusCode::ACCEPTED);
+    let replay_json: Value = test::read_body_json(replay_resp).await;
+    let replay_id = replay_json["run_id"].as_str().unwrap().to_string();
+    assert_ne!(replay_id, orig_run_id);
+    assert_eq!(replay_json["replayed_from_run_id"], orig_run_id);
+    assert_eq!(replay_json["status"], "Submitted");
+
+    let mut replayed_run = Value::Null;
+    for _ in 0..80 {
+        let get_req = test::TestRequest::get()
+            .uri(&format!("/api/v1/tests/runs/{}", replay_id))
+            .to_request();
+        let body: Value = test::read_body_json(test::call_service(&app, get_req).await).await;
+        if body["state"] == "Completed" || body["state"].is_object() {
+            replayed_run = body;
+            break;
+        }
+        sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(replayed_run["state"], "Completed", "{replayed_run}");
+    assert_eq!(replayed_run["replayable"], true);
+    assert_eq!(replayed_run["replayed_from_run_id"], orig_run_id);
+    assert_eq!(
+        replayed_run["plan"]["metadata"]["replayed_from_run_id"],
+        orig_run_id
+    );
+    assert_eq!(replayed_run["plan"]["config"]["virtual_users"], 2);
+    assert_eq!(replayed_run["plan"]["config"]["strict_variables"], true);
+    assert_eq!(
+        replayed_run["plan"]["initial_variables"]["env_label"],
+        "replay-staging"
+    );
+    assert_eq!(
+        replayed_run["plan"]["initial_variables"]["api_token"],
+        "[REDACTED]"
+    );
+
+    // Summary propagates lineage and executed steps across 2 VUs
+    let sum_req = test::TestRequest::get()
+        .uri(&format!("/api/v1/tests/runs/{}/summary", replay_id))
+        .to_request();
+    let sum_json: Value = test::read_body_json(test::call_service(&app, sum_req).await).await;
+    assert_eq!(sum_json["total_steps"], 2);
+    assert_eq!(sum_json["passed_steps"], 2);
+    assert_eq!(sum_json["replayed_from_run_id"], orig_run_id);
+
+    // Step results confirm env_label applied on request and api_token redacted in context
+    let res_req = test::TestRequest::get()
+        .uri(&format!("/api/v1/tests/runs/{}/results", replay_id))
+        .to_request();
+    let results: Value = test::read_body_json(test::call_service(&app, res_req).await).await;
+    let arr = results.as_array().unwrap();
+    assert_eq!(arr.len(), 2);
+    for step in arr {
+        assert_eq!(step["request"]["headers"]["X-Env"], "replay-staging");
+        assert_eq!(step["context_before"]["env_label"], "replay-staging");
+        assert_eq!(step["context_before"]["api_token"], "[REDACTED]");
+    }
+
+    // Replayed runs are themselves replayable via the /api/runs/{id}/replay alias with empty body
+    let gen2_req = test::TestRequest::post()
+        .uri(&format!("/api/runs/{}/replay", replay_id))
+        .to_request();
+    let gen2_resp = test::call_service(&app, gen2_req).await;
+    assert_eq!(gen2_resp.status(), StatusCode::ACCEPTED);
+    let gen2_json: Value = test::read_body_json(gen2_resp).await;
+    let gen2_id = gen2_json["run_id"].as_str().unwrap().to_string();
+    assert_eq!(gen2_json["replayed_from_run_id"], replay_id);
+
+    let mut gen2_state = Value::Null;
+    for _ in 0..80 {
+        let get_req = test::TestRequest::get()
+            .uri(&format!("/api/v1/tests/runs/{}", gen2_id))
+            .to_request();
+        let body: Value = test::read_body_json(test::call_service(&app, get_req).await).await;
+        if body["state"] == "Completed" || body["state"].is_object() {
+            gen2_state = body["state"].clone();
+            break;
+        }
+        sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(gen2_state, "Completed");
+}
+
+#[actix_web::test]
+async fn test_admin_api_replay_failure_states_missing_legacy_invalid_and_limiter() {
+    let (state, _temp) = create_mock_state(2, 100);
+    // Seed a legacy run directly without calling store_run_yaml
+    let legacy_plan = serde_json::json!({
+        "run_id": "legacy-run-1",
+        "namespace": "legacy/smoke",
+        "config": {
+            "virtual_users": 1,
+            "timeout_ms": 60000,
+            "step_timeout_ms": 10000,
+            "mock_strategy": "required",
+            "trace_mode": "full",
+            "fail_on_http_error": true,
+            "strict_variables": false
+        },
+        "tasks": [],
+        "metadata": {
+            "submitted_at": "2026-12-04T00:00:00Z"
+        }
+    });
+    state
+        .sled
+        .store_run("legacy-run-1", &legacy_plan.to_string())
+        .unwrap();
+    state
+        .sled
+        .set_run_state("legacy-run-1", "\"Completed\"")
+        .unwrap();
+
+    let app = test::init_service(
+        App::new()
+            .app_data(state.clone())
+            .configure(configure_admin_routes),
+    )
+    .await;
+
+    // 1. Missing run_id -> 404
+    let missing_req = test::TestRequest::post()
+        .uri("/api/v1/tests/runs/does-not-exist/replay")
+        .to_request();
+    let missing_resp = test::call_service(&app, missing_req).await;
+    assert_eq!(missing_resp.status(), StatusCode::NOT_FOUND);
+    let missing_json: Value = test::read_body_json(missing_resp).await;
+    assert_eq!(missing_json["code"], "run_not_found");
+
+    // 2. Legacy run without persisted YAML -> replayable: false & 422
+    let get_legacy_req = test::TestRequest::get()
+        .uri("/api/v1/tests/runs/legacy-run-1")
+        .to_request();
+    let get_legacy_json: Value =
+        test::read_body_json(test::call_service(&app, get_legacy_req).await).await;
+    assert_eq!(get_legacy_json["replayable"], false);
+
+    let legacy_replay_req = test::TestRequest::post()
+        .uri("/api/runs/legacy-run-1/replay")
+        .to_request();
+    let legacy_replay_resp = test::call_service(&app, legacy_replay_req).await;
+    assert_eq!(
+        legacy_replay_resp.status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    let legacy_replay_json: Value = test::read_body_json(legacy_replay_resp).await;
+    assert_eq!(legacy_replay_json["code"], "missing_persisted_yaml");
+
+    // Submit a valid replayable run for override and limiter checks
+    let yaml = r#"
+test: api.replay_errors
+config:
+  mock_strategy: required
+  virtual_users: 1
+scenario:
+  - name: ok
+    protocol: https
+    endpoint: /api/ok
+    mock:
+      response:
+        status: 200
+"#;
+    let sub_req = test::TestRequest::post()
+        .uri("/api/v1/tests/run")
+        .set_json(serde_json::json!({ "yaml_content": yaml }))
+        .to_request();
+    let sub_json: Value = test::read_body_json(test::call_service(&app, sub_req).await).await;
+    let valid_id = sub_json["run_id"].as_str().unwrap().to_string();
+
+    for _ in 0..60 {
+        let get_req = test::TestRequest::get()
+            .uri(&format!("/api/v1/tests/runs/{}", valid_id))
+            .to_request();
+        let body: Value = test::read_body_json(test::call_service(&app, get_req).await).await;
+        if body["state"] == "Completed" {
+            break;
+        }
+        sleep(Duration::from_millis(25)).await;
+    }
+
+    // 3. Invalid config overrides -> 400
+    for bad_cfg in [
+        serde_json::json!({ "config": { "virtual_users": 0 } }),
+        serde_json::json!({ "config": { "mock_strategy": "bogus" } }),
+        serde_json::json!({ "config": { "trace_mode": "bogus" } }),
+    ] {
+        let bad_req = test::TestRequest::post()
+            .uri(&format!("/api/v1/tests/runs/{}/replay", valid_id))
+            .set_json(bad_cfg)
+            .to_request();
+        let bad_resp = test::call_service(&app, bad_req).await;
+        assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+        let bad_json: Value = test::read_body_json(bad_resp).await;
+        assert_eq!(bad_json["code"], "invalid_override");
+    }
+
+    // 4. Saturated RunLimiter -> 429 Too Many Requests
+    let _p1 = state.limiter.try_acquire(1).unwrap();
+    let _p2 = state.limiter.try_acquire(1).unwrap();
+    let sat_req = test::TestRequest::post()
+        .uri(&format!("/api/v1/tests/runs/{}/replay", valid_id))
+        .to_request();
+    let sat_resp = test::call_service(&app, sat_req).await;
+    assert_eq!(sat_resp.status(), StatusCode::TOO_MANY_REQUESTS);
+    let sat_json: Value = test::read_body_json(sat_resp).await;
+    assert_eq!(sat_json["code"], "concurrency_limit_exceeded");
+    assert_eq!(sat_json["active_runs"], 2);
+    assert_eq!(sat_json["max_concurrent_runs"], 2);
+}
+
+#[actix_web::test]
+async fn test_admin_api_batch_replay_success_partial_failure_and_limiter() {
+    let (state, _temp) = create_mock_state(3, 100);
+    // Seed a legacy run without persisted YAML
+    let legacy_plan = serde_json::json!({
+        "run_id": "legacy-batch-1",
+        "namespace": "legacy/batch",
+        "config": {
+            "virtual_users": 1,
+            "timeout_ms": 60000,
+            "step_timeout_ms": 10000,
+            "mock_strategy": "required",
+            "trace_mode": "full",
+            "fail_on_http_error": true,
+            "strict_variables": false
+        },
+        "tasks": [],
+        "metadata": { "submitted_at": "2026-12-04T00:00:00Z" }
+    });
+    state
+        .sled
+        .store_run("legacy-batch-1", &legacy_plan.to_string())
+        .unwrap();
+    state
+        .sled
+        .set_run_state("legacy-batch-1", "\"Completed\"")
+        .unwrap();
+
+    let app = test::init_service(
+        App::new()
+            .app_data(state.clone())
+            .configure(configure_admin_routes),
+    )
+    .await;
+
+    let yaml = r#"
+test: api.batch_replay
+config:
+  mock_strategy: required
+  virtual_users: 1
+scenario:
+  - name: step_a
+    protocol: https
+    endpoint: /api/a
+    mock:
+      response:
+        status: 200
+"#;
+    let mut seed_ids = Vec::new();
+    for _ in 0..2 {
+        let req = test::TestRequest::post()
+            .uri("/api/v1/tests/run")
+            .set_json(serde_json::json!({ "yaml_content": yaml }))
+            .to_request();
+        let json: Value = test::read_body_json(test::call_service(&app, req).await).await;
+        seed_ids.push(json["run_id"].as_str().unwrap().to_string());
+    }
+    for id in &seed_ids {
+        for _ in 0..60 {
+            let get_req = test::TestRequest::get()
+                .uri(&format!("/api/v1/tests/runs/{}", id))
+                .to_request();
+            let body: Value = test::read_body_json(test::call_service(&app, get_req).await).await;
+            if body["state"] == "Completed" {
+                break;
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    // 1. Empty batch -> 400
+    let empty_req = test::TestRequest::post()
+        .uri("/api/runs/replay")
+        .set_json(serde_json::json!({ "run_ids": [] }))
+        .to_request();
+    let empty_resp = test::call_service(&app, empty_req).await;
+    assert_eq!(empty_resp.status(), StatusCode::BAD_REQUEST);
+
+    // 2. All-succeed batch via /api/runs/replay -> 202 Accepted
+    let ok_batch_req = test::TestRequest::post()
+        .uri("/api/runs/replay")
+        .set_json(serde_json::json!({
+            "run_ids": seed_ids,
+            "config": { "trace_mode": "full" }
+        }))
+        .to_request();
+    let ok_batch_resp = test::call_service(&app, ok_batch_req).await;
+    assert_eq!(ok_batch_resp.status(), StatusCode::ACCEPTED);
+    let ok_batch_json: Value = test::read_body_json(ok_batch_resp).await;
+    assert_eq!(ok_batch_json["total"], 2);
+    assert_eq!(ok_batch_json["succeeded"], 2);
+    assert_eq!(ok_batch_json["failed"], 0);
+
+    for item in ok_batch_json["results"].as_array().unwrap() {
+        let child_id = item["run_id"].as_str().unwrap();
+        for _ in 0..60 {
+            let get_req = test::TestRequest::get()
+                .uri(&format!("/api/v1/tests/runs/{}", child_id))
+                .to_request();
+            let body: Value = test::read_body_json(test::call_service(&app, get_req).await).await;
+            if body["state"] == "Completed" {
+                break;
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    // 3. Partial-failure batch -> 207 Multi-Status with per-run details
+    let partial_req = test::TestRequest::post()
+        .uri("/api/v1/tests/runs/replay")
+        .set_json(serde_json::json!({
+            "run_ids": [seed_ids[0], "missing-batch-id", "legacy-batch-1"]
+        }))
+        .to_request();
+    let partial_resp = test::call_service(&app, partial_req).await;
+    assert_eq!(partial_resp.status(), StatusCode::MULTI_STATUS);
+    let partial_json: Value = test::read_body_json(partial_resp).await;
+    assert_eq!(partial_json["total"], 3);
+    assert_eq!(partial_json["succeeded"], 1);
+    assert_eq!(partial_json["failed"], 2);
+    let items = partial_json["results"].as_array().unwrap();
+    assert_eq!(items[0]["http_status"], 202);
+    assert_eq!(items[0]["replayed_from_run_id"], seed_ids[0]);
+    assert_eq!(items[1]["http_status"], 404);
+    assert_eq!(items[1]["code"], "run_not_found");
+    assert_eq!(items[2]["http_status"], 422);
+    assert_eq!(items[2]["code"], "missing_persisted_yaml");
+
+    // Wait for item[0] to complete before saturating limiter
+    let partial_ok_id = items[0]["run_id"].as_str().unwrap();
+    for _ in 0..60 {
+        let get_req = test::TestRequest::get()
+            .uri(&format!("/api/v1/tests/runs/{}", partial_ok_id))
+            .to_request();
+        let body: Value = test::read_body_json(test::call_service(&app, get_req).await).await;
+        if body["state"] == "Completed" {
+            break;
+        }
+        sleep(Duration::from_millis(25)).await;
+    }
+
+    // 4. Saturated limiter across entire batch -> 429 Too Many Requests
+    for _ in 0..40 {
+        if state
+            .limiter
+            .active_runs
+            .load(std::sync::atomic::Ordering::SeqCst)
+            == 0
+        {
+            break;
+        }
+        sleep(Duration::from_millis(10)).await;
+    }
+    let _p1 = state.limiter.try_acquire(1).unwrap();
+    let _p2 = state.limiter.try_acquire(1).unwrap();
+    let _p3 = state.limiter.try_acquire(1).unwrap();
+    let sat_batch_req = test::TestRequest::post()
+        .uri("/api/v1/tests/runs/replay")
+        .set_json(serde_json::json!({ "run_ids": seed_ids }))
+        .to_request();
+    let sat_batch_resp = test::call_service(&app, sat_batch_req).await;
+    assert_eq!(sat_batch_resp.status(), StatusCode::TOO_MANY_REQUESTS);
+    let sat_batch_json: Value = test::read_body_json(sat_batch_resp).await;
+    assert_eq!(sat_batch_json["succeeded"], 0);
+    assert_eq!(sat_batch_json["failed"], 2);
+    assert_eq!(
+        sat_batch_json["results"][0]["code"],
+        "concurrency_limit_exceeded"
+    );
 }

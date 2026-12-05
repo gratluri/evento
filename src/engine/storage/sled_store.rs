@@ -129,6 +129,24 @@ impl SledStore {
         }
     }
 
+    /// Persist the raw source YAML script for a run (`run:<id>:yaml`)
+    pub fn store_run_yaml(&self, run_id: &str, yaml_content: &str) -> Result<()> {
+        let key = format!("run:{}:yaml", run_id);
+        self.db.insert(key, yaml_content.as_bytes())?;
+        Ok(())
+    }
+
+    /// Retrieve the persisted raw source YAML script for a run (`run:<id>:yaml`)
+    pub fn get_run_yaml(&self, run_id: &str) -> Result<Option<String>> {
+        let key = format!("run:{}:yaml", run_id);
+        if let Some(ivec) = self.db.get(key)? {
+            let str_val = String::from_utf8(ivec.to_vec())?;
+            Ok(Some(str_val))
+        } else {
+            Ok(None)
+        }
+    }
+
     /// Flush buffered writes to disk cleanly
     pub fn flush(&self) -> Result<()> {
         self.db.flush()?;
@@ -185,5 +203,13 @@ mod tests {
         let meta = store.get_run_meta("test-run-123").unwrap();
         assert_eq!(meta.unwrap(), r#"{"elapsed_ms":42}"#);
         assert!(store.get_run_meta("missing-run").unwrap().is_none());
+
+        // Test persisted source YAML
+        store
+            .store_run_yaml("test-run-123", "test: sample.run\n")
+            .unwrap();
+        let yaml = store.get_run_yaml("test-run-123").unwrap();
+        assert_eq!(yaml.unwrap(), "test: sample.run\n");
+        assert!(store.get_run_yaml("missing-run").unwrap().is_none());
     }
 }

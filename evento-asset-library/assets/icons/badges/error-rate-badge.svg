@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="36" height="36" viewBox="0 0 36 36" fill="none" stroke="none" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <style>
+    .ev-stroke { stroke: #0f172a; }
+    .ev-accent { stroke: #ea580c; }
+    .ev-fill { fill: #0f172a; fill-opacity: 0.08; }
+    .ev-accent-fill { fill: #ea580c; fill-opacity: 0.14; }
+    .ev-badge-bg { fill: #ea580c; fill-opacity: 0.08; stroke: #ea580c; stroke-opacity: 0.28; }
+    @media (prefers-color-scheme: dark) {
+      .ev-stroke { stroke: #f1f5f9; }
+      .ev-fill { fill: #f1f5f9; fill-opacity: 0.1; }
+      .ev-accent-fill { fill: #ea580c; fill-opacity: 0.2; }
+      .ev-badge-bg { fill: #ea580c; fill-opacity: 0.14; stroke: #ea580c; stroke-opacity: 0.4; }
+    }
+  </style>
+  <rect x="1" y="1" width="34" height="34" rx="8" stroke-width="1.25" class="ev-badge-bg" />
+  <g transform="translate(6, 6)">
+    <path d="M20.2 14.5A8.5 8.5 0 1 1 9.5 3.8" class="ev-stroke ev-fill" />
+    <path d="M12 12V3.5A8.5 8.5 0 0 1 20.5 12H12z" class="ev-accent ev-accent-fill" />
+    <line x1="12" y1="12" x2="12" y2="12" class="ev-stroke" />
+  </g>
+</svg>

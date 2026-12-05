@@ -181,6 +181,7 @@ impl McpBackend {
                 let namespace = exec_plan.namespace.clone();
                 let plan_json = serde_json::to_string(&exec_plan)?;
                 sled.store_run(&run_id, &plan_json)?;
+                sled.store_run_yaml(&run_id, yaml_content)?;
                 sled.set_run_state(&run_id, &serde_json::to_string(&RunState::Submitted)?)?;
 
                 let pg_opt = postgres.read().await.clone();

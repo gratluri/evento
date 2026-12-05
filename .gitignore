@@ -3,4 +3,8 @@
 /.evento_test_data
 /.test_suite
 *.log
+.DS_Store
 scratch_*
+/ui/node_modules
+/ui/dist/*
+!/ui/dist/.gitkeep

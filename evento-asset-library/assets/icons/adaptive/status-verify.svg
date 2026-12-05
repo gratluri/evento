@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="none" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <style>
+    .ev-stroke { stroke: #0f172a; }
+    .ev-accent { stroke: #ea580c; }
+    .ev-fill { fill: #0f172a; fill-opacity: 0.08; }
+    .ev-accent-fill { fill: #ea580c; fill-opacity: 0.14; }
+    .ev-badge-bg { fill: #ea580c; fill-opacity: 0.08; stroke: #ea580c; stroke-opacity: 0.28; }
+    @media (prefers-color-scheme: dark) {
+      .ev-stroke { stroke: #f1f5f9; }
+      .ev-fill { fill: #f1f5f9; fill-opacity: 0.1; }
+      .ev-accent-fill { fill: #ea580c; fill-opacity: 0.2; }
+      .ev-badge-bg { fill: #ea580c; fill-opacity: 0.14; stroke: #ea580c; stroke-opacity: 0.4; }
+    }
+  </style>
+  <path d="M7 4.5H5a1.5 1.5 0 0 0-1.5 1.5v12A1.5 1.5 0 0 0 5 19.5h2" class="ev-stroke" />
+  <path d="M17 4.5h2a1.5 1.5 0 0 1 1.5 1.5v12a1.5 1.5 0 0 1-1.5 1.5h-2" class="ev-stroke" />
+  <polyline points="8.5 12.2 11 14.7 15.8 9.5" class="ev-accent" />
+</svg>

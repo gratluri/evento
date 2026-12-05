@@ -1,0 +1,591 @@
+import { render, screen, waitFor, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { App } from '@/App';
+import { TooltipProvider } from '@/components/ui/tooltip';
+
+const mockStatus = {
+  evento_core: 'Active',
+  sled_store: 'Green',
+  postgres_store: 'Disabled (Sled-only)',
+  mcp_server: 'Green (:8090)',
+  uptime_seconds: 125,
+  version: '0.3.1',
+};
+
+const mockMetrics = [
+  {
+    timestamp: 1700000000,
+    cpu_usage: 15.2,
+    memory_used: 256 * 1024 * 1024,
+    memory_total: 4096 * 1024 * 1024,
+    network_rx: 10240,
+    network_tx: 5120,
+    tasks_created: 2,
+    tasks_completed: 1,
+  },
+  {
+    timestamp: 1700000010,
+    cpu_usage: 22.8,
+    memory_used: 268 * 1024 * 1024,
+    memory_total: 4096 * 1024 * 1024,
+    network_rx: 30720,
+    network_tx: 15360,
+    tasks_created: 2,
+    tasks_completed: 2,
+  },
+];
+
+const mockRuns: Record<string, unknown> = {
+  'run-completed-1111': {
+    run_id: 'run-completed-1111',
+    state: 'Completed',
+    replayable: true,
+    started_at: '2026-12-04T19:00:00Z',
+    completed_at: '2026-12-04T19:00:02Z',
+    elapsed_ms: 2000,
+    resources: {
+      avg_cpu_pct: 12.5,
+      peak_cpu_pct: 24.0,
+      avg_rss_mb: 48.0,
+      peak_rss_mb: 52.3,
+      net_rx_bytes: 2048,
+      net_tx_bytes: 1024,
+      samples: 3,
+    },
+    plan: {
+      run_id: 'run-completed-1111',
+      namespace: 'payments/checkout',
+      config: {
+        virtual_users: 1,
+        timeout_ms: 60000,
+        step_timeout_ms: 10000,
+        mock_strategy: 'required',
+        trace_mode: 'full',
+        fail_on_http_error: true,
+        strict_variables: false,
+      },
+      data_sources: [],
+      tasks: [{ task_id: 't1', step_name: 'charge_card', dependencies: [], step_definition: {} }],
+      metadata: { submitted_at: '2026-12-04T19:00:00Z' },
+    },
+  },
+  'run-active-2222': {
+    run_id: 'run-active-2222',
+    state: 'Running',
+    replayable: true,
+    started_at: '2026-12-04T19:05:00Z',
+    elapsed_ms: 1500,
+    plan: {
+      run_id: 'run-active-2222',
+      namespace: 'auth/login',
+      config: {
+        virtual_users: 2,
+        timeout_ms: 60000,
+        step_timeout_ms: 10000,
+        mock_strategy: 'auto',
+        trace_mode: 'full',
+        fail_on_http_error: true,
+        strict_variables: true,
+      },
+      data_sources: [],
+      tasks: [],
+      metadata: { submitted_at: '2026-12-04T19:05:00Z' },
+    },
+  },
+  'run-legacy-3333': {
+    run_id: 'run-legacy-3333',
+    state: 'Completed',
+    replayable: false,
+    started_at: '2026-12-04T18:50:00Z',
+    completed_at: '2026-12-04T18:50:01Z',
+    elapsed_ms: 1000,
+    plan: {
+      run_id: 'run-legacy-3333',
+      namespace: 'legacy/smoke',
+      config: {
+        virtual_users: 1,
+        timeout_ms: 60000,
+        step_timeout_ms: 10000,
+        mock_strategy: 'required',
+        trace_mode: 'full',
+        fail_on_http_error: true,
+        strict_variables: false,
+      },
+      data_sources: [],
+      tasks: [],
+      metadata: { submitted_at: '2026-12-04T18:50:00Z' },
+    },
+  },
+  'run-replayed-4444': {
+    run_id: 'run-replayed-4444',
+    state: 'Completed',
+    replayable: true,
+    replayed_from_run_id: 'run-completed-1111',
+    started_at: '2026-12-04T19:10:00Z',
+    completed_at: '2026-12-04T19:10:01Z',
+    elapsed_ms: 900,
+    plan: {
+      run_id: 'run-replayed-4444',
+      namespace: 'payments/checkout',
+      config: {
+        virtual_users: 1,
+        timeout_ms: 60000,
+        step_timeout_ms: 10000,
+        mock_strategy: 'required',
+        trace_mode: 'full',
+        fail_on_http_error: true,
+        strict_variables: false,
+      },
+      data_sources: [],
+      tasks: [{ task_id: 't1', step_name: 'charge_card', dependencies: [], step_definition: {} }],
+      metadata: {
+        submitted_at: '2026-12-04T19:10:00Z',
+        replayed_from_run_id: 'run-completed-1111',
+      },
+    },
+  },
+  'run-failed-7777': {
+    run_id: 'run-failed-7777',
+    state: { Failed: 'Step 2 timed out' },
+    replayable: true,
+    started_at: '2026-12-04T19:12:00Z',
+    completed_at: '2026-12-04T19:12:02Z',
+    elapsed_ms: 2000,
+    vu_stats: [
+      {
+        vu_id: 0,
+        state: 'Failed',
+        started_at: '2026-12-04T19:12:00Z',
+        completed_at: '2026-12-04T19:12:02Z',
+        elapsed_ms: 2000,
+        steps_passed: 2,
+        steps_failed: 2,
+        avg_latency_ms: 25,
+      },
+    ],
+    plan: {
+      run_id: 'run-failed-7777',
+      namespace: 'orders/timeout',
+      config: {
+        virtual_users: 1,
+        timeout_ms: 60000,
+        step_timeout_ms: 10000,
+        mock_strategy: 'required',
+        trace_mode: 'full',
+        fail_on_http_error: true,
+        strict_variables: false,
+      },
+      data_sources: [],
+      tasks: [],
+      metadata: { submitted_at: '2026-12-04T19:12:00Z' },
+    },
+  },
+};
+
+const mockSummaryCompleted = {
+  total_steps: 1,
+  passed_steps: 1,
+  failed_steps: 0,
+  unrecovered_failures: 0,
+  error_rate: 0,
+  min_latency_ms: 18,
+  avg_latency_ms: 18,
+  p50_latency_ms: 18,
+  p95_latency_ms: 18,
+  p99_latency_ms: 18,
+  max_latency_ms: 18,
+  failures: [],
+  started_at: '2026-12-04T19:00:00Z',
+  completed_at: '2026-12-04T19:00:02Z',
+  elapsed_ms: 2000,
+  throughput_steps_per_sec: 0.5,
+  resources: (mockRuns['run-completed-1111'] as { resources: unknown }).resources,
+  vu_stats: [
+    {
+      vu_id: 0,
+      state: 'Completed',
+      started_at: '2026-12-04T19:00:00Z',
+      completed_at: '2026-12-04T19:00:02Z',
+      elapsed_ms: 2000,
+      steps_passed: 1,
+      steps_failed: 0,
+      avg_latency_ms: 18,
+    },
+  ],
+  custom_metrics: [
+    {
+      name: 'approval_rate',
+      is_boolean: true,
+      count: 1,
+      sum: 1,
+      avg: 1,
+      rate: 1,
+      min: 1,
+      max: 1,
+      by_dimension: [
+        {
+          dimensions: { payment_method: 'card' },
+          count: 1,
+          sum: 1,
+          avg: 1,
+          rate: 1,
+          min: 1,
+          max: 1,
+        },
+      ],
+    },
+  ],
+  business_rules: [
+    {
+      name: 'min_approval',
+      actual_expr: '${$metrics.approval_rate}',
+      actual_value: 1,
+      threshold: 0.9,
+      operator: '>=',
+      passed: true,
+    },
+  ],
+};
+
+const mockResultsCompleted = [
+  {
+    run_id: 'run-completed-1111',
+    vu_id: 0,
+    iteration: 0,
+    task_id: 't1',
+    step_name: 'charge_card',
+    retry_attempt: 1,
+    status: 'Success',
+    latency_ms: 18,
+    executed_at: '2026-12-04T19:00:01Z',
+    request: {
+      protocol: 'https',
+      mocked: true,
+      method: 'POST',
+      target: '/api/charge',
+      headers: { 'X-Trace': 't-1' },
+      body: { amount: 120 },
+    },
+    response: {
+      status_code: 200,
+      headers: { 'Content-Type': 'application/json' },
+      body: { status: 'approved' },
+    },
+    context_diff: {
+      tx_id: { change: 'added', value: 'tx_99' },
+    },
+    validations: [{ rule: 'response.status == 200', passed: true }],
+    context_before: { seed_user: 'alice' },
+    context_after: { seed_user: 'alice', tx_id: 'tx_99' },
+  },
+];
+
+function jsonResponse(data: unknown, status = 200) {
+  return Promise.resolve(
+    new Response(JSON.stringify(data), {
+      status,
+      headers: { 'Content-Type': 'application/json' },
+    }),
+  );
+}
+
+describe('Evento Admin UI App', () => {
+  let fetchMock: ReturnType<typeof vi.fn>;
+
+  beforeEach(() => {
+    window.history.replaceState(null, '', '/');
+    fetchMock = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/status') return jsonResponse(mockStatus);
+      if (url === '/api/v1/system/metrics/history') return jsonResponse(mockMetrics);
+      if (url === '/api/v1/tests/runs') {
+        return jsonResponse([
+          'run-completed-1111',
+          'run-active-2222',
+          'run-legacy-3333',
+          'run-replayed-4444',
+          'run-failed-7777',
+        ]);
+      }
+      if (url === '/api/v1/tests/runs/run-completed-1111' && (!init || init.method !== 'DELETE')) {
+        return jsonResponse(mockRuns['run-completed-1111']);
+      }
+      if (url === '/api/v1/tests/runs/run-active-2222' && (!init || init.method !== 'DELETE')) {
+        return jsonResponse(mockRuns['run-active-2222']);
+      }
+      if (url === '/api/v1/tests/runs/run-legacy-3333') {
+        return jsonResponse(mockRuns['run-legacy-3333']);
+      }
+      if (url === '/api/v1/tests/runs/run-replayed-4444') {
+        return jsonResponse(mockRuns['run-replayed-4444']);
+      }
+      if (url === '/api/v1/tests/runs/run-failed-7777') {
+        return jsonResponse(mockRuns['run-failed-7777']);
+      }
+      if (url === '/api/v1/tests/runs/run-completed-1111/replay' && init?.method === 'POST') {
+        return jsonResponse(
+          {
+            run_id: 'run-new-replay-5555',
+            replayed_from_run_id: 'run-completed-1111',
+            namespace: 'payments/checkout',
+            status: 'Submitted',
+          },
+          202,
+        );
+      }
+      if (url === '/api/v1/tests/runs/replay' && init?.method === 'POST') {
+        return jsonResponse(
+          {
+            total: 2,
+            succeeded: 1,
+            failed: 1,
+            results: [
+              {
+                source_run_id: 'run-completed-1111',
+                status: 'Submitted',
+                run_id: 'run-batch-6666',
+                replayed_from_run_id: 'run-completed-1111',
+                namespace: 'payments/checkout',
+                http_status: 202,
+              },
+              {
+                source_run_id: 'run-legacy-3333',
+                status: 'Failed',
+                error: 'Legacy run has no persisted YAML script and cannot be replayed',
+                code: 'missing_persisted_yaml',
+                http_status: 422,
+              },
+            ],
+          },
+          207,
+        );
+      }
+      if (url === '/api/v1/tests/runs/run-active-2222' && init?.method === 'DELETE') {
+        return jsonResponse({ run_id: 'run-active-2222', status: 'Cancelled' });
+      }
+      if (url === '/api/v1/tests/runs/run-completed-1111/summary') {
+        return jsonResponse(mockSummaryCompleted);
+      }
+      if (url === '/api/v1/tests/runs/run-completed-1111/results') {
+        return jsonResponse(mockResultsCompleted);
+      }
+      if (url === '/api/v1/tests/runs/run-replayed-4444/summary') {
+        return jsonResponse({
+          ...mockSummaryCompleted,
+          replayed_from_run_id: 'run-completed-1111',
+        });
+      }
+      if (url === '/api/v1/tests/runs/run-replayed-4444/results') {
+        return jsonResponse(mockResultsCompleted);
+      }
+      if (
+        url === '/api/v1/tests/runs/run-active-2222/summary' ||
+        url === '/api/v1/tests/runs/run-legacy-3333/summary' ||
+        url === '/api/v1/tests/runs/run-failed-7777/summary'
+      ) {
+        return jsonResponse({ ...mockSummaryCompleted, vu_stats: [], custom_metrics: [], business_rules: [] });
+      }
+      if (
+        url === '/api/v1/tests/runs/run-active-2222/results' ||
+        url === '/api/v1/tests/runs/run-legacy-3333/results' ||
+        url === '/api/v1/tests/runs/run-failed-7777/results'
+      ) {
+        return jsonResponse([]);
+      }
+      return jsonResponse({ error: 'not found' }, 404);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+  });
+
+  function renderApp() {
+    return render(
+      <TooltipProvider>
+        <App />
+      </TooltipProvider>,
+    );
+  }
+
+  it('renders System Health cards, version, sidebar collapse, metrics, and recent runs on Dashboard', async () => {
+    const user = userEvent.setup();
+    renderApp();
+
+    expect(await screen.findByText('Green (:8090)')).toBeInTheDocument();
+    expect(document.querySelector('#card-evento')).toBeInTheDocument();
+    expect(document.querySelector('#card-sled')).toBeInTheDocument();
+    expect(document.querySelector('#card-postgres')).toBeInTheDocument();
+    expect(document.querySelector('#card-mcp')).toBeInTheDocument();
+    expect(screen.getByText('2m 5s')).toBeInTheDocument();
+    expect(screen.getByText('CPU Consumption (%)')).toBeInTheDocument();
+    expect((await screen.findAllByText('payments/checkout')).length).toBeGreaterThan(0);
+
+    // Version badge appears in bottom-left menu and sidebar collapses to icon-only mode
+    expect(screen.getByTestId('evento-version')).toHaveTextContent('v0.3.1');
+    const aside = document.querySelector('aside') as HTMLElement;
+    expect(aside).toHaveAttribute('data-collapsed', 'false');
+    await user.click(screen.getByRole('button', { name: 'Collapse sidebar' }));
+    expect(aside).toHaveAttribute('data-collapsed', 'true');
+    expect(screen.getByTestId('evento-version')).toHaveTextContent('v0.3.1');
+    await user.click(screen.getByRole('button', { name: 'Expand sidebar' }));
+    expect(aside).toHaveAttribute('data-collapsed', 'false');
+
+    // Failed run displays gradient status pill with step success percentage
+    const failedPill = screen.getByTestId('failed-status-pill');
+    expect(failedPill).toHaveTextContent('Failed · 50%');
+    expect(failedPill.getAttribute('style')).toContain('linear-gradient');
+  });
+
+  it('shows degraded connection banner when /api/status fails', async () => {
+    fetchMock.mockImplementation((input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/status') {
+        return Promise.reject(new Error('Network offline'));
+      }
+      if (url === '/api/v1/system/metrics/history') return jsonResponse([]);
+      if (url === '/api/v1/tests/runs') return jsonResponse([]);
+      return jsonResponse({}, 404);
+    });
+
+    renderApp();
+
+    expect(await screen.findByText('Backend Connection Degraded')).toBeInTheDocument();
+    expect(screen.getByText(/Network offline/)).toBeInTheDocument();
+  });
+
+  it('navigates to Test Runs, inspects run telemetry, rules, YAML, and cancels active run', async () => {
+    const user = userEvent.setup();
+    renderApp();
+
+    await screen.findAllByText('payments/checkout');
+    await user.click(screen.getByRole('button', { name: 'Test Runs' }));
+
+    expect(document.querySelector('#runs')).toBeInTheDocument();
+
+    // No redundant Inspect button in rows; clicking the row opens the detail view
+    expect(screen.queryByRole('button', { name: 'Inspect' })).not.toBeInTheDocument();
+    const runsBody = document.querySelector('#runs-table-body') as HTMLElement;
+    const completedRow = within(runsBody).getAllByText('payments/checkout')[1];
+    await user.click(completedRow);
+
+    expect(await screen.findByText('Run run-comp')).toBeInTheDocument();
+    expect(document.querySelector('#run-duration-card')).toBeInTheDocument();
+    expect(document.querySelector('#run-throughput-card')).toBeInTheDocument();
+    expect(document.querySelector('#run-resources-card')).toBeInTheDocument();
+    expect(document.querySelector('#initial-inputs-panel')).toBeInTheDocument();
+
+    expect(await screen.findByText('charge_card')).toBeInTheDocument();
+    expect(screen.getByText('Context Changes')).toBeInTheDocument();
+    expect(screen.getByText(/\+ tx_id = tx_99/)).toBeInTheDocument();
+    expect(screen.getByText('Assertions')).toBeInTheDocument();
+    expect(screen.getByText('response.status == 200')).toBeInTheDocument();
+
+    // Toggle full context snapshot
+    expect(screen.queryByText('Full Context Before')).not.toBeInTheDocument();
+    await user.click(screen.getByRole('switch', { name: 'Show Full Context Snapshot' }));
+    expect(screen.getByText('Full Context Before')).toBeInTheDocument();
+    expect(screen.getByText('Full Context After')).toBeInTheDocument();
+
+    // Switch to Business Rules & Metrics tab
+    await user.click(screen.getByRole('tab', { name: /Business Rules & Metrics/ }));
+    expect(await screen.findByText('min_approval')).toBeInTheDocument();
+    expect(screen.getByText('approval_rate')).toBeInTheDocument();
+    expect(screen.getByText('payment_method=card')).toBeInTheDocument();
+
+    // Switch to Test Definition tab and verify YAML rendered via js-yaml
+    await user.click(screen.getByRole('tab', { name: 'Test Definition' }));
+    const defEl = document.querySelector('#yaml-content');
+    expect(defEl?.textContent).toContain('namespace: payments/checkout');
+
+    // Search filter and cancel active run
+    await user.type(screen.getByLabelText('Search runs'), 'auth/login');
+    expect(within(runsBody).queryByText('payments/checkout')).not.toBeInTheDocument();
+    await user.click(within(runsBody).getByText('auth/login'));
+
+    const cancelBtn = await screen.findByRole('button', { name: /Cancel Run/ });
+    await user.click(cancelBtn);
+    await user.click(screen.getByRole('button', { name: 'Confirm Cancel' }));
+
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledWith(
+        '/api/v1/tests/runs/run-active-2222',
+        expect.objectContaining({ method: 'DELETE' }),
+      );
+    });
+  });
+
+  it('supports immediate replay, non-bubbling disabled replay, overrides dialog, lineage, and batch replay', async () => {
+    const user = userEvent.setup();
+    renderApp();
+
+    await screen.findAllByText('payments/checkout');
+    await user.click(screen.getByRole('button', { name: 'Test Runs' }));
+
+    const runsBody = document.querySelector('#runs-table-body') as HTMLElement;
+
+    // Legacy run disables replay button and clicking its cell must NOT open RunInspector
+    const legacyReplayBtn = document.querySelector('#btn-replay-run-legacy-3333') as HTMLButtonElement;
+    expect(legacyReplayBtn).toBeDisabled();
+    await user.click(legacyReplayBtn.parentElement as HTMLElement);
+    expect(document.querySelector('#run-inspector')).not.toBeInTheDocument();
+
+    // Active row Replay button triggers immediate re-run without opening RunInspector
+    const activeReplayBtn = document.querySelector('#btn-replay-run-completed-1111') as HTMLButtonElement;
+    expect(activeReplayBtn).toBeEnabled();
+    await user.click(activeReplayBtn);
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledWith(
+        '/api/v1/tests/runs/run-completed-1111/replay',
+        expect.objectContaining({ method: 'POST', body: '{}' }),
+      );
+    });
+    expect(await screen.findByText('run-new-replay-5555')).toBeInTheDocument();
+    expect(document.querySelector('#run-inspector')).not.toBeInTheDocument();
+
+    // Click replayed row to open RunInspector and follow lineage link to parent run
+    await user.click(within(runsBody).getByText('run-repl...'));
+    const parentLink = await screen.findByRole('button', { name: /Replayed from run-comp/ });
+    await user.click(parentLink);
+    expect(await screen.findByText('Run run-comp')).toBeInTheDocument();
+
+    // Trigger single-run replay with overrides from RunInspector via Replay with overrides
+    await user.click(screen.getByRole('button', { name: 'Replay with overrides' }));
+    await user.type(screen.getByLabelText('Virtual Users'), '4');
+    await user.click(screen.getByRole('button', { name: 'Add Variable' }));
+    await user.type(screen.getByLabelText('Variable key'), 'env');
+    await user.type(screen.getByLabelText('Variable value'), 'staging');
+    await user.click(screen.getByRole('button', { name: 'Start Replay' }));
+
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledWith(
+        '/api/v1/tests/runs/run-completed-1111/replay',
+        expect.objectContaining({
+          method: 'POST',
+          body: JSON.stringify({
+            config: { virtual_users: 4 },
+            variables: { env: 'staging' },
+          }),
+        }),
+      );
+    });
+    expect(await screen.findByText('run-new-replay-5555')).toBeInTheDocument();
+
+    // Multi-select checkboxes + batch replay with 207 Multi-Status partial failure
+    await user.click(screen.getByLabelText('Select run run-completed-1111'));
+    await user.click(screen.getByLabelText('Select run run-legacy-3333'));
+    await user.click(screen.getByRole('button', { name: /Replay Selected \(2\)/ }));
+    await user.click(screen.getByRole('button', { name: 'Replay 2 Runs' }));
+
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledWith(
+        '/api/v1/tests/runs/replay',
+        expect.objectContaining({ method: 'POST' }),
+      );
+    });
+    const dialog = screen.getByRole('dialog');
+    expect(await within(dialog).findByText('Batch Replay Outcome')).toBeInTheDocument();
+    expect(
+      within(dialog).getByText(/Legacy run has no persisted YAML script and cannot be replayed/),
+    ).toBeInTheDocument();
+    expect(within(dialog).getByRole('button', { name: /Inspect run-batc/ })).toBeInTheDocument();
+  });
+});

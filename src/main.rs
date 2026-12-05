@@ -78,7 +78,8 @@ async fn main() -> Result<()> {
             data_dir,
             strict_vars,
         } => {
-            let test_plan = TestPlan::from_file(&plan)?;
+            let raw_yaml = std::fs::read_to_string(&plan)?;
+            let test_plan = TestPlan::from_yaml_str(&raw_yaml)?;
             let mut exec_plan = Compiler::compile(&test_plan)?;
             if strict_vars {
                 exec_plan.config.strict_variables = true;
@@ -98,6 +99,7 @@ async fn main() -> Result<()> {
 
             let store = Arc::new(SledStore::new(&config)?);
             store.store_run(&run_id, &serde_json::to_string(&exec_plan)?)?;
+            store.store_run_yaml(&run_id, &raw_yaml)?;
             store.set_run_state(&run_id, &serde_json::to_string(&RunState::Submitted)?)?;
 
             let manager = RunManager::new(exec_plan, store.clone());

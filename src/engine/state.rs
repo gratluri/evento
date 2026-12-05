@@ -44,6 +44,8 @@ pub struct ExecutionPlan {
     pub config: ExecutionConfig,
     #[serde(default)]
     pub data_sources: Vec<crate::dsl::dsl_parser::DataSource>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub initial_variables: HashMap<String, String>,
     pub tasks: Vec<ExecutionTask>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub validation: Option<crate::dsl::dsl_parser::ValidationBlock>,
@@ -78,6 +80,8 @@ pub struct ExecutionConfig {
 pub struct PlanMetadata {
     pub submitted_at: DateTime<Utc>,
     pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replayed_from_run_id: Option<String>,
 }
 
 /// A single execution unit within the plan (a flattened DAG node)
@@ -276,4 +280,6 @@ pub struct RunOperationalStats {
     pub vu_stats: Vec<VuStats>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub business_rules: Vec<BusinessRuleResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replayed_from_run_id: Option<String>,
 }

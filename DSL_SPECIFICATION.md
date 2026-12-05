@@ -2,7 +2,7 @@ Network Working Group
 Request for Comments: XXXX
 Category: Standards Track
 
-# Title: The evento Domain-Specific Language (eDSL) Specification
+# <img src="./evento-asset-library/assets/icons/adaptive/yaml-dsl.svg" width="26" height="26" alt="eDSL" /> Title: The evento Domain-Specific Language (eDSL) Specification
 
 ## Abstract
 

@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="36" height="36" viewBox="0 0 36 36" fill="none" stroke="none" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <style>
+    .ev-stroke { stroke: #0f172a; }
+    .ev-accent { stroke: #ea580c; }
+    .ev-fill { fill: #0f172a; fill-opacity: 0.08; }
+    .ev-accent-fill { fill: #ea580c; fill-opacity: 0.14; }
+    .ev-badge-bg { fill: #ea580c; fill-opacity: 0.08; stroke: #ea580c; stroke-opacity: 0.28; }
+    @media (prefers-color-scheme: dark) {
+      .ev-stroke { stroke: #f1f5f9; }
+      .ev-fill { fill: #f1f5f9; fill-opacity: 0.1; }
+      .ev-accent-fill { fill: #ea580c; fill-opacity: 0.2; }
+      .ev-badge-bg { fill: #ea580c; fill-opacity: 0.14; stroke: #ea580c; stroke-opacity: 0.4; }
+    }
+  </style>
+  <rect x="1" y="1" width="34" height="34" rx="8" stroke-width="1.25" class="ev-badge-bg" />
+  <g transform="translate(6, 6)">
+    <ellipse cx="6.5" cy="7" rx="3.5" ry="1.75" class="ev-stroke ev-fill" />
+    <path d="M3 7v10c0 .97 1.57 1.75 3.5 1.75S10 17.97 10 17V7" class="ev-stroke" />
+    <path d="M10 12h6.5" class="ev-accent" />
+    <polyline points="14 9.5 16.5 12 14 14.5" class="ev-accent" />
+    <rect x="17.5" y="6" width="3.5" height="12" rx="1" class="ev-stroke ev-fill" />
+  </g>
+</svg>

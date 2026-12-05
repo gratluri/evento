@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#f1f5f9" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M4 6h14.5" />
+  <polyline points="16 3.5 18.5 6 16 8.5" />
+  <path d="M7 6v5.5a3 3 0 0 0 3 3h8.5" stroke="#ea580c" />
+  <polyline points="16 12 18.5 14.5 16 17" stroke="#ea580c" />
+  <line x1="11" y1="19.5" x2="18.5" y2="19.5" />
+</svg>

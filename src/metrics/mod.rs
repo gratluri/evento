@@ -48,6 +48,8 @@ pub struct RunSummary {
     pub custom_metrics: Vec<CustomMetricSummary>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub business_rules: Vec<BusinessRuleResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replayed_from_run_id: Option<String>,
 }
 
 /// Computes step latency/error metrics without run-level operational metadata.
@@ -69,6 +71,7 @@ pub fn summarize_results_with_meta(
     let resources = meta.map(|m| m.resources.clone());
     let vu_stats = meta.map(|m| m.vu_stats.clone()).unwrap_or_default();
     let business_rules = meta.map(|m| m.business_rules.clone()).unwrap_or_default();
+    let replayed_from_run_id = meta.and_then(|m| m.replayed_from_run_id.clone());
     let throughput_steps_per_sec = meta.map(|m| {
         if total_steps == 0 {
             0.0
@@ -99,6 +102,7 @@ pub fn summarize_results_with_meta(
             vu_stats,
             custom_metrics: Vec::new(),
             business_rules,
+            replayed_from_run_id,
         };
     }
 
@@ -192,6 +196,7 @@ pub fn summarize_results_with_meta(
         vu_stats,
         custom_metrics,
         business_rules,
+        replayed_from_run_id,
     }
 }
 
@@ -603,6 +608,7 @@ mod tests {
                 avg_latency_ms: 5.0,
             }],
             business_rules: Vec::new(),
+            replayed_from_run_id: None,
         };
 
         let empty_summary = summarize_results_with_meta(&[], Some(&meta));

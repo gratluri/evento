@@ -1,4 +1,4 @@
-# evento
+# <img src="./evento-asset-library/assets/icons/adaptive/evento-mark.svg" width="28" height="28" alt="evento" /> evento
 
 **AI-first, multi-protocol integration, chaos, and load testing platform built in Rust.**
 
@@ -6,19 +6,28 @@
 
 ## Features
 
-- **AI-Agent Native (MCP Server):** Built-in Model Context Protocol (`sse` and `stdio`) server with tools for reading the `eDSL` spec, retrieving sequence-diagram templates, validating YAML, executing tests, and inspecting `context_before`/`context_after` failure telemetry.
-- **Pre-Implementation & Chaos Testing:** Step-level `mock` definitions (`response`, stateful `responses` sequences, `$faker.*`, `$request.body.*`, probabilistic `error_rate` / `timeout_rate`, and latency distributions) allow testing distributed flows before services are built.
-- **Multi-Protocol Orchestration:** Combine `http`/`https` (with query `params`, `expected_status`, `fail_on_http_error`, and `retry.retry_on`), dynamic `grpc` (unary & server-streaming, `.proto`/`descriptor_set`/Server Reflection, `config.grpc` defaults, TLS/mTLS, and `grpc-status-details-bin`), `ldap`/`ldaps` (`simple-ldap` + `deadpool` pooled search, isolated bind auth, `config.ldap`, `ldap://noop`), `postgres`, `cassandra`, `kafka`/`eventhub`, and sandboxed `script` (Rhai with native `typed` values and helpers) steps in a single scenario graph with `on_success`/`on_failure` branching, `loop`, `parallel`, `retry`, non-blocking `delay`, bounded `poll`/`until`, `within` polling, and `async`/`wait_for`.
-- **Load Pacing, Data Feeds & Business SLAs:** Configure `duration` steady-state VU looping with `linear`/`step`/`normal_distribution` `ramp_up` pacing, RFC-4180 CSV/JSON/Postgres/`faker` `data_sources` (`sequential`/`random`/`shuffle`), `track_metric` dimensions, `validation.business_rules`, compound `validate` expressions (`&&`, `||`, `!`, `=~`/`!~`, `null`), strict YAML key checks, and `strict_variables` / `--strict-vars` pre-dispatch guards.
-- **Zero-Dependency Local Operation + Optional Postgres Analytics:** Uses embedded `Sled` by default. If `DATABASE_URL` (or `--postgres-url`) is provided, `evento server` checks Postgres availability and gracefully degrades to `Sled`-only if Postgres is offline.
-- **Built-In Admin UI, REST API & Simulator:** Single-binary server exposing REST API + Admin Dashboard (`:8080`), HTTP Mock Simulator (`:8081`), and embedded MCP SSE endpoint (`:8090`).
+- <img src="./evento-asset-library/assets/icons/adaptive/mcp-tooling.svg" width="18" height="18" alt="MCP" /> **AI-Agent Native (MCP Server):** Built-in Model Context Protocol (`sse` and `stdio`) server with tools for reading the `eDSL` spec, retrieving sequence-diagram templates, validating YAML, executing tests, and inspecting `context_before`/`context_after` failure telemetry.
+- <img src="./evento-asset-library/assets/icons/adaptive/chaos-injection.svg" width="18" height="18" alt="Chaos" /> **Pre-Implementation & Chaos Testing:** Step-level `mock` definitions (`response`, stateful `responses` sequences, `$faker.*`, `$request.body.*`, probabilistic `error_rate` / `timeout_rate`, and latency distributions) allow testing distributed flows before services are built.
+- <img src="./evento-asset-library/assets/icons/adaptive/control-flow-dag.svg" width="18" height="18" alt="Control Flow" /> **Multi-Protocol Orchestration:** Combine `http`/`https` (with query `params`, `expected_status`, `fail_on_http_error`, and `retry.retry_on`), dynamic `grpc` (unary & server-streaming, `.proto`/`descriptor_set`/Server Reflection, `config.grpc` defaults, TLS/mTLS, and `grpc-status-details-bin`), `ldap`/`ldaps` (`simple-ldap` + `deadpool` pooled search, isolated bind auth, `config.ldap`, `ldap://noop`), `postgres`, `cassandra`, `kafka`/`eventhub`, and sandboxed `script` (Rhai with native `typed` values and helpers) steps in a single scenario graph with `on_success`/`on_failure` branching, `loop`, `parallel`, `retry`, non-blocking `delay`, bounded `poll`/`until`, `within` polling, and `async`/`wait_for`.
+- <img src="./evento-asset-library/assets/icons/adaptive/ramp-up-load.svg" width="18" height="18" alt="Load Pacing" /> **Load Pacing, Data Feeds & Business SLAs:** Configure `duration` steady-state VU looping with `linear`/`step`/`normal_distribution` `ramp_up` pacing, RFC-4180 CSV/JSON/Postgres/`faker` `data_sources` (`sequential`/`random`/`shuffle`), `track_metric` dimensions, `validation.business_rules`, compound `validate` expressions (`&&`, `||`, `!`, `=~`/`!~`, `null`), strict YAML key checks, and `strict_variables` / `--strict-vars` pre-dispatch guards.
+- <img src="./evento-asset-library/assets/icons/adaptive/sled-storage.svg" width="18" height="18" alt="Sled" /> **Zero-Dependency Local Operation + Optional Postgres Analytics:** Uses embedded `Sled` by default. If `DATABASE_URL` (or `--postgres-url`) is provided, `evento server` checks Postgres availability and gracefully degrades to `Sled`-only if Postgres is offline.
+- <img src="./evento-asset-library/assets/icons/adaptive/admin-api.svg" width="18" height="18" alt="Admin UI" /> **Built-In Air-Gapped Admin UI, Run Replay, REST API & Simulator:** Single-binary server exposing an embedded `shadcn/ui` Admin Dashboard (`:8080`) with single/batch Run Replay, collapsible navigation, step-level failure gradients, HTTP Mock Simulator (`:8081`), and embedded MCP SSE endpoint (`:8090`). See [WIKI_ICON_INDEX.md](./evento-asset-library/WIKI_ICON_INDEX.md) and [wiki/Home.md](./wiki/Home.md) for documentation and visual assets.
 
 ## Installation
 
 ### Cargo
 
+Build the embedded Admin UI first (requires Node.js 20+), then install `evento`:
+
 ```bash
+npm --prefix ui ci && npm --prefix ui run build
 cargo install --path .
+```
+
+For Admin UI development with hot reload against a running `evento server`:
+
+```bash
+npm --prefix ui run dev
 ```
 
 ### Homebrew (macOS / Linux)
@@ -117,14 +126,14 @@ Available MCP tools:
 
 | Protocol | Status | Notes |
 | --- | --- | --- |
-| `http` / `https` | Implemented | `reqwest` with cookies, headers, query `params`, `expected_status`, `retry_on`, JSON/text bodies, timeouts |
-| `grpc` / `grpc.server_streaming` | Implemented | `tonic` + `prost-reflect` + `protox` dynamic unary & server-streaming, Server Reflection, `config.grpc` defaults, TLS/mTLS, descriptor caching, `grpc-status-details-bin` |
+| <img src="./evento-asset-library/assets/icons/adaptive/protocol-http.svg" width="16" height="16" alt="HTTP" /> `http` / `https` | Implemented | `reqwest` with cookies, headers, query `params`, `expected_status`, `retry_on`, JSON/text bodies, timeouts |
+| <img src="./evento-asset-library/assets/icons/adaptive/protocol-grpc.svg" width="16" height="16" alt="gRPC" /> `grpc` / `grpc.server_streaming` | Implemented | `tonic` + `prost-reflect` + `protox` dynamic unary & server-streaming, Server Reflection, `config.grpc` defaults, TLS/mTLS, descriptor caching, `grpc-status-details-bin` |
 | `ldap` / `ldaps` | Implemented | `simple-ldap` + `deadpool` pooled search, isolated bind authentication, StartTLS / `no_tls_verify`, `config.ldap` + `LDAP_*` fallbacks, local `ldap://noop` |
-| `postgres` | Implemented | `sqlx` parameterized queries, row extraction |
-| `cassandra` | Implemented | `scylla` CQL execution (`row_count` telemetry) |
-| `kafka` / `eventhub` | Implemented | `rskafka` producer via `step.topic` or `headers.topic` |
-| `script` (Rhai) | Implemented | Sandboxed embedded Rhai engine with op/memory limits |
-| Step-level `mock` | Implemented | Static/sequence responses, `$faker.*`, `$request.body.*`, chaos injection |
+| <img src="./evento-asset-library/assets/icons/adaptive/protocol-postgres.svg" width="16" height="16" alt="Postgres" /> `postgres` | Implemented | `sqlx` parameterized queries, row extraction |
+| <img src="./evento-asset-library/assets/icons/adaptive/protocol-cassandra.svg" width="16" height="16" alt="Cassandra" /> `cassandra` | Implemented | `scylla` CQL execution (`row_count` telemetry) |
+| <img src="./evento-asset-library/assets/icons/adaptive/protocol-kafka.svg" width="16" height="16" alt="Kafka" /> `kafka` / `eventhub` | Implemented | `rskafka` producer via `step.topic` or `headers.topic` |
+| <img src="./evento-asset-library/assets/icons/adaptive/protocol-rhai.svg" width="16" height="16" alt="Rhai" /> `script` (Rhai) | Implemented | Sandboxed embedded Rhai engine with op/memory limits |
+| <img src="./evento-asset-library/assets/icons/adaptive/mock-simulator.svg" width="16" height="16" alt="Mock" /> Step-level `mock` | Implemented | Static/sequence responses, `$faker.*`, `$request.body.*`, chaos injection |
 
 ## License
 

@@ -1,9 +1,18 @@
+FROM node:22-bookworm-slim AS ui-builder
+
+WORKDIR /ui
+COPY ui/package.json ui/package-lock.json ./
+RUN npm ci
+COPY ui ./
+RUN npm run build
+
 FROM rust:bookworm AS builder
 
 WORKDIR /app
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 COPY DSL_SPECIFICATION.md ./DSL_SPECIFICATION.md
+COPY --from=ui-builder /ui/dist ./ui/dist
 
 RUN cargo build --release --bin evento --bin evento-client
 

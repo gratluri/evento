@@ -1,0 +1,188 @@
+import type {
+  BatchReplayRequest,
+  BatchReplayResponse,
+  ReplayRequest,
+  ReplayRunResponse,
+  RunDetail,
+  RunSummary,
+  StepResult,
+  SystemMetricSnapshot,
+  SystemStatus,
+} from './types';
+
+export class ApiError extends Error {
+  status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+  }
+}
+
+async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
+  const response = await fetch(url, init);
+  if (!response.ok) {
+    const text = await response.text().catch(() => '');
+    throw new ApiError(
+      response.status,
+      text || `Request failed with status ${response.status}`,
+    );
+  }
+  return (await response.json()) as T;
+}
+
+export function fetchSystemStatus(signal?: AbortSignal): Promise<SystemStatus> {
+  return fetchJson<SystemStatus>('/api/status', { signal });
+}
+
+export function fetchMetricsHistory(
+  signal?: AbortSignal,
+): Promise<SystemMetricSnapshot[]> {
+  return fetchJson<SystemMetricSnapshot[]>('/api/v1/system/metrics/history', {
+    signal,
+  });
+}
+
+export function fetchRunIds(signal?: AbortSignal): Promise<string[]> {
+  return fetchJson<string[]>('/api/v1/tests/runs', { signal });
+}
+
+export function fetchRun(runId: string, signal?: AbortSignal): Promise<RunDetail> {
+  return fetchJson<RunDetail>(
+    `/api/v1/tests/runs/${encodeURIComponent(runId)}`,
+    { signal },
+  );
+}
+
+export async function fetchAllRuns(signal?: AbortSignal): Promise<RunDetail[]> {
+  const runIds = await fetchRunIds(signal);
+  if (runIds.length === 0) {
+    return [];
+  }
+
+  const results: RunDetail[] = [];
+  const batchSize = 10;
+
+  for (let i = 0; i < runIds.length; i += batchSize) {
+    if (signal?.aborted) {
+      throw new DOMException('Aborted', 'AbortError');
+    }
+    const batch = runIds.slice(i, i + batchSize);
+    const settled = await Promise.allSettled(
+      batch.map((id) => fetchRun(id, signal)),
+    );
+    for (const entry of settled) {
+      if (entry.status === 'fulfilled') {
+        results.push(entry.value);
+      }
+    }
+  }
+
+  results.sort((a, b) => {
+    const timeA = a.plan?.metadata?.submitted_at ?? a.started_at ?? '';
+    const timeB = b.plan?.metadata?.submitted_at ?? b.started_at ?? '';
+    return timeB.localeCompare(timeA);
+  });
+
+  return results;
+}
+
+export function fetchRunSummary(
+  runId: string,
+  signal?: AbortSignal,
+): Promise<RunSummary> {
+  return fetchJson<RunSummary>(
+    `/api/v1/tests/runs/${encodeURIComponent(runId)}/summary`,
+    { signal },
+  );
+}
+
+export function fetchRunResults(
+  runId: string,
+  signal?: AbortSignal,
+): Promise<StepResult[]> {
+  return fetchJson<StepResult[]>(
+    `/api/v1/tests/runs/${encodeURIComponent(runId)}/results`,
+    { signal },
+  );
+}
+
+export function cancelRun(
+  runId: string,
+): Promise<{ run_id: string; status: string }> {
+  return fetchJson<{ run_id: string; status: string }>(
+    `/api/v1/tests/runs/${encodeURIComponent(runId)}`,
+    { method: 'DELETE' },
+  );
+}
+
+async function parseErrorMessage(response: Response): Promise<string> {
+  const text = await response.text().catch(() => '');
+  if (!text) return `Request failed with status ${response.status}`;
+  try {
+    const parsed = JSON.parse(text) as { error?: string; details?: string };
+    if (parsed.error && parsed.details) {
+      return `${parsed.error}: ${parsed.details}`;
+    }
+    if (parsed.error) return parsed.error;
+  } catch {
+    // Fallback to raw text
+  }
+  return text;
+}
+
+export async function replayRun(
+  runId: string,
+  request?: ReplayRequest,
+): Promise<ReplayRunResponse> {
+  const response = await fetch(
+    `/api/v1/tests/runs/${encodeURIComponent(runId)}/replay`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(request ?? {}),
+    },
+  );
+  if (!response.ok) {
+    throw new ApiError(response.status, await parseErrorMessage(response));
+  }
+  return (await response.json()) as ReplayRunResponse;
+}
+
+export async function batchReplayRuns(
+  request: BatchReplayRequest,
+): Promise<BatchReplayResponse> {
+  const response = await fetch('/api/v1/tests/runs/replay', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(request),
+  });
+  const text = await response.text().catch(() => '');
+  if (text) {
+    try {
+      const parsed = JSON.parse(text) as Partial<BatchReplayResponse> & {
+        error?: string;
+        details?: string;
+      };
+      if (Array.isArray(parsed.results)) {
+        return parsed as BatchReplayResponse;
+      }
+      if (!response.ok) {
+        const msg = parsed.details
+          ? `${parsed.error ?? 'Batch replay failed'}: ${parsed.details}`
+          : parsed.error ?? `Request failed with status ${response.status}`;
+        throw new ApiError(response.status, msg);
+      }
+    } catch (err) {
+      if (err instanceof ApiError) throw err;
+    }
+  }
+  if (!response.ok) {
+    throw new ApiError(
+      response.status,
+      text || `Request failed with status ${response.status}`,
+    );
+  }
+  throw new ApiError(response.status, 'Invalid response from batch replay');
+}

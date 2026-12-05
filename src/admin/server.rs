@@ -2,8 +2,9 @@ use crate::engine::config::StorageConfig;
 use crate::engine::storage::postgres_store::PostgresStore;
 use crate::engine::storage::sled_store::SledStore;
 use crate::mcp::server::{McpBackend, McpServer, McpTransport};
-use actix_web::{App, HttpResponse, HttpServer, Responder, get, web};
+use actix_web::{App, HttpResponse, HttpServer, Responder, get, http::header, web};
 use anyhow::Result;
+use rust_embed::Embed;
 use serde::Serialize;
 use std::collections::VecDeque;
 use std::fmt;
@@ -20,6 +21,7 @@ pub struct SystemStatus {
     pub postgres_store: String,
     pub mcp_server: String,
     pub uptime_seconds: u64,
+    pub version: String,
 }
 
 #[derive(Serialize, Clone)]
@@ -143,16 +145,64 @@ async fn status(data: web::Data<AppState>) -> impl Responder {
     HttpResponse::Ok().json(current_status)
 }
 
+#[derive(Embed)]
+#[folder = "ui/dist"]
+struct AdminUiAssets;
+
+fn serve_embedded_index() -> HttpResponse {
+    match AdminUiAssets::get("index.html") {
+        Some(asset) => HttpResponse::Ok()
+            .content_type("text/html; charset=utf-8")
+            .insert_header((header::CACHE_CONTROL, "no-cache"))
+            .body(asset.data.into_owned()),
+        None => HttpResponse::ServiceUnavailable()
+            .content_type("text/plain; charset=utf-8")
+            .body(
+                "Admin UI assets not built. Run: npm --prefix ui ci && npm --prefix ui run build",
+            ),
+    }
+}
+
 #[get("/")]
 async fn index() -> impl Responder {
-    let html = include_str!("ui/index.html");
-    HttpResponse::Ok().content_type("text/html").body(html)
+    serve_embedded_index()
+}
+
+#[get("/{tail:.*}")]
+async fn serve_ui_asset(path: web::Path<String>) -> impl Responder {
+    let raw = path.into_inner();
+    let tail = raw.trim_start_matches('/');
+    if tail.is_empty() {
+        return serve_embedded_index();
+    }
+    if tail == "api" || tail.starts_with("api/") || tail == ".gitkeep" {
+        return HttpResponse::NotFound().finish();
+    }
+    if let Some(asset) = AdminUiAssets::get(tail) {
+        let mime = mime_guess::from_path(tail).first_or_octet_stream();
+        let cache_control = if tail.starts_with("assets/") {
+            "public, max-age=31536000, immutable"
+        } else {
+            "no-cache"
+        };
+        return HttpResponse::Ok()
+            .content_type(mime.as_ref())
+            .insert_header((header::CACHE_CONTROL, cache_control))
+            .body(asset.data.into_owned());
+    }
+
+    let last_segment = tail.rsplit('/').next().unwrap_or("");
+    if tail.starts_with("assets/") || last_segment.contains('.') {
+        return HttpResponse::NotFound().finish();
+    }
+
+    serve_embedded_index()
 }
 
 pub fn configure_admin_routes(cfg: &mut web::ServiceConfig) {
-    cfg.service(index).service(status);
-
+    cfg.service(status);
     crate::admin::api::configure_api_routes(cfg);
+    cfg.service(index).service(serve_ui_asset);
 }
 
 pub async fn start_admin_server(
@@ -204,6 +254,7 @@ pub async fn start_admin_server(
         postgres_store: initial_pg_status,
         mcp_server: initial_mcp_status,
         uptime_seconds: 0,
+        version: env!("CARGO_PKG_VERSION").to_string(),
     }));
 
     // Spawn Simulator Server on port + 1

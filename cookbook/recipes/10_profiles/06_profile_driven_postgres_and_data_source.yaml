@@ -1,0 +1,24 @@
+test: cookbook.profiles.postgres_connection_profile
+description: PostgreSQL query using named connection profile (credentials auth + capped PgPool)
+config:
+  env: dev
+  mock_strategy: auto
+  virtual_users: 2
+  strict_variables: true
+  trace_mode: full
+scenario:
+  - name: query_orders_by_profile
+    protocol: postgres
+    connection: analytics_pg
+    query: "SELECT order_id, status FROM demo_orders WHERE order_id = 'PG-101'"
+    mock:
+      response:
+        rows:
+          - order_id: PG-101
+            status: CONFIRMED
+    extract:
+      order_status: json.rows.0.status
+    validate:
+      - response.status == 200
+      - json.row_count == 1
+      - json.rows.0.status == "CONFIRMED"

@@ -968,6 +968,8 @@ fn cookbook_doc_index_consistency() {
             .unwrap();
     let ch9_md =
         std::fs::read_to_string(root.join("docs/cookbook/09_negative_and_guardrails.md")).unwrap();
+    let ch10_md =
+        std::fs::read_to_string(root.join("docs/cookbook/10_profiles_auth_and_tls.md")).unwrap();
 
     // Every recipe YAML under cookbook/recipes/01_http must be linked in both COOKBOOK.md and ch1_md
     let ch1_recipes = collect_yaml_files(&root.join("cookbook/recipes/01_http"));
@@ -1136,6 +1138,21 @@ fn cookbook_doc_index_consistency() {
         );
     }
 
+    // Every recipe YAML under cookbook/recipes/10_profiles must be linked in both COOKBOOK.md and ch10_md
+    let ch10_recipes = collect_yaml_files(&root.join("cookbook/recipes/10_profiles"));
+    assert_eq!(ch10_recipes.len(), 6, "Expected 6 Chapter 10 recipe files");
+    for recipe_path in &ch10_recipes {
+        let fname = recipe_path.file_name().unwrap().to_str().unwrap();
+        assert!(
+            ch10_md.contains(fname),
+            "Chapter 10 doc is missing reference to recipe file '{fname}'"
+        );
+        assert!(
+            cookbook_md.contains(fname),
+            "COOKBOOK.md index is missing reference to recipe file '{fname}'"
+        );
+    }
+
     // Verify all local cookbook/ and docs/cookbook/ markdown links exist on disk
     for doc in [
         &cookbook_md,
@@ -1148,6 +1165,7 @@ fn cookbook_doc_index_consistency() {
         &ch7_md,
         &ch8_md,
         &ch9_md,
+        &ch10_md,
     ] {
         let mut rest = doc.as_str();
         while let Some(idx) = rest.find("](") {
@@ -4131,4 +4149,734 @@ scenario:
     );
 
     server_handle.stop(true).await;
+}
+
+#[tokio::test]
+async fn cookbook_chapter_10_profiles_recipes_execute_and_assert() {
+    use evento::profiles::{
+        AuthProfile, ConnectionProfile, ConnectionProtocol, HttpCookieMode, OAuth2AuthMethod,
+        PoolConfig, ProfileRegistry, SledProfileStore,
+    };
+    use std::collections::HashSet;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let basic_hits = Arc::new(AtomicUsize::new(0));
+    let post_hits = Arc::new(AtomicUsize::new(0));
+    let custom_hits = Arc::new(AtomicUsize::new(0));
+    let expired_seen = Arc::new(Mutex::new(HashSet::<String>::new()));
+    let session_seq = Arc::new(AtomicUsize::new(0));
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let peak_in_flight = Arc::new(AtomicUsize::new(0));
+
+    let basic_hits_srv = Arc::clone(&basic_hits);
+    let post_hits_srv = Arc::clone(&post_hits);
+    let custom_hits_srv = Arc::clone(&custom_hits);
+    let expired_seen_srv = Arc::clone(&expired_seen);
+    let session_seq_srv = Arc::clone(&session_seq);
+    let in_flight_srv = Arc::clone(&in_flight);
+    let peak_srv = Arc::clone(&peak_in_flight);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = HttpServer::new(move || {
+        let basic_c = Arc::clone(&basic_hits_srv);
+        let post_c = Arc::clone(&post_hits_srv);
+        let custom_c = Arc::clone(&custom_hits_srv);
+        let exp_c = Arc::clone(&expired_seen_srv);
+        let seq_c = Arc::clone(&session_seq_srv);
+        let cur_c = Arc::clone(&in_flight_srv);
+        let max_c = Arc::clone(&peak_srv);
+        App::new()
+            .route(
+                "/oauth/token",
+                web::post().to(move |req: HttpRequest| {
+                    let b = Arc::clone(&basic_c);
+                    let p = Arc::clone(&post_c);
+                    async move {
+                        let auth_hdr = req
+                            .headers()
+                            .get("authorization")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("");
+                        if auth_hdr.starts_with("Basic ") {
+                            let n = b.fetch_add(1, Ordering::SeqCst) + 1;
+                            HttpResponse::Ok().json(json!({
+                                "access_token": format!("tok-basic-{n}"),
+                                "expires_in": 3600
+                            }))
+                        } else {
+                            let n = p.fetch_add(1, Ordering::SeqCst) + 1;
+                            HttpResponse::Ok().json(json!({
+                                "access_token": format!("tok-post-{n}"),
+                                "expires_in": 3600
+                            }))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/custom/login",
+                web::post().to(move |body: web::Bytes| {
+                    let c = Arc::clone(&custom_c);
+                    async move {
+                        let parsed: Value = serde_json::from_slice(&body).unwrap_or_default();
+                        if parsed.get("apiKey").and_then(Value::as_str) == Some("custom-key-123") {
+                            let n = c.fetch_add(1, Ordering::SeqCst) + 1;
+                            HttpResponse::Ok().json(json!({
+                                "data": { "jwt": format!("custom-jwt-{n}"), "ttl": 600 }
+                            }))
+                        } else {
+                            HttpResponse::Unauthorized().finish()
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/v1/orders",
+                web::get().to(|req: HttpRequest| async move {
+                    let headers = extract_headers_map(&req);
+                    HttpResponse::Ok().json(json!({
+                        "env": "dev",
+                        "headers": headers
+                    }))
+                }),
+            )
+            .route(
+                "/dev/v1/orders",
+                web::get().to(|req: HttpRequest| async move {
+                    let auth = req
+                        .headers()
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    if auth.starts_with("Bearer tok-basic-") {
+                        HttpResponse::Ok().json(json!({ "env": "dev", "auth_mode": "basic" }))
+                    } else {
+                        HttpResponse::Unauthorized().finish()
+                    }
+                }),
+            )
+            .route(
+                "/stage/v1/orders",
+                web::get().to(|req: HttpRequest| async move {
+                    let auth = req
+                        .headers()
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    if auth.starts_with("Bearer tok-post-") {
+                        HttpResponse::Ok().json(json!({ "env": "stage", "auth_mode": "post" }))
+                    } else {
+                        HttpResponse::Unauthorized().finish()
+                    }
+                }),
+            )
+            .route(
+                "/v1/audit",
+                web::post().to(|req: HttpRequest| async move {
+                    let api_key = req
+                        .headers()
+                        .get("x-api-key")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    if api_key == "super-admin-key" {
+                        HttpResponse::Ok().json(json!({ "recorded": true }))
+                    } else {
+                        HttpResponse::Unauthorized().finish()
+                    }
+                }),
+            )
+            .route(
+                "/custom/v1/profile",
+                web::get().to(|req: HttpRequest| async move {
+                    let auth = req
+                        .headers()
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    if auth == "Bearer custom-jwt-1" {
+                        HttpResponse::Ok().json(json!({ "profile": "verified" }))
+                    } else {
+                        HttpResponse::Unauthorized().finish()
+                    }
+                }),
+            )
+            .route(
+                "/dev/v1/expire-once",
+                web::get().to(move |req: HttpRequest| {
+                    let exp = Arc::clone(&exp_c);
+                    async move {
+                        let auth = req
+                            .headers()
+                            .get("authorization")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("")
+                            .to_string();
+                        if !auth.starts_with("Bearer ") {
+                            return HttpResponse::Unauthorized().finish();
+                        }
+                        let mut guard = exp.lock().unwrap();
+                        if guard.is_empty() {
+                            guard.insert(auth);
+                            return HttpResponse::Unauthorized().finish();
+                        }
+                        HttpResponse::Ok().json(json!({ "refreshed": true, "ok": true }))
+                    }
+                }),
+            )
+            .route(
+                "/v1/admin",
+                web::get().to(|req: HttpRequest| async move {
+                    let api_key = req
+                        .headers()
+                        .get("x-api-key")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    if api_key == "super-admin-key" {
+                        HttpResponse::Ok().json(json!({ "admin": true }))
+                    } else {
+                        HttpResponse::Unauthorized().finish()
+                    }
+                }),
+            )
+            .route(
+                "/session/login",
+                web::post().to(move || {
+                    let s = Arc::clone(&seq_c);
+                    let cur = Arc::clone(&cur_c);
+                    let peak = Arc::clone(&max_c);
+                    async move {
+                        let active = cur.fetch_add(1, Ordering::SeqCst) + 1;
+                        peak.fetch_max(active, Ordering::SeqCst);
+                        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                        cur.fetch_sub(1, Ordering::SeqCst);
+                        let id = s.fetch_add(1, Ordering::SeqCst) + 1;
+                        let sid = format!("vu-cookie-{id}");
+                        HttpResponse::Ok()
+                            .insert_header(("Set-Cookie", format!("sid={sid}; Path=/")))
+                            .json(json!({ "assigned_sid": sid }))
+                    }
+                }),
+            )
+            .route(
+                "/session/whoami",
+                web::get().to(|req: HttpRequest| async move {
+                    let cookie_hdr = req
+                        .headers()
+                        .get("cookie")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    let sid = cookie_hdr
+                        .split(';')
+                        .find_map(|p| p.trim().strip_prefix("sid="))
+                        .unwrap_or("")
+                        .to_string();
+                    HttpResponse::Ok().json(json!({ "echoed_sid": sid }))
+                }),
+            )
+    })
+    .workers(4)
+    .listen(listener)
+    .unwrap()
+    .run();
+    let server_handle = server.handle();
+    tokio::spawn(server);
+
+    let blank_conn = |protocol| ConnectionProfile {
+        protocol,
+        auth_profile: None,
+        auth: None,
+        tls_profile: None,
+        tls: None,
+        pool: None,
+        base_url: None,
+        headers: None,
+        timeout: None,
+        endpoint: None,
+        proto: None,
+        proto_includes: None,
+        descriptor_set: None,
+        metadata: None,
+        url: None,
+        host: None,
+        port: None,
+        database: None,
+        bind_dn: None,
+        base_dn: None,
+        brokers: None,
+        topic: None,
+        nodes: None,
+        keyspace: None,
+    };
+
+    // Execute Recipe 10.1 (4 VUs, 1 OAuth2 token hit, path joined to base_url)
+    let (store, _tmp) = make_temp_store();
+    let profile_store = Arc::new(SledProfileStore::new(store.clone()).unwrap());
+    profile_store
+        .create_auth(
+            Some("dev"),
+            "orders_oauth",
+            AuthProfile::Oauth2ClientCredentials {
+                token_url: format!("http://127.0.0.1:{port}/oauth/token"),
+                client_id: "cb-client".to_string(),
+                client_secret: "cb-secret".to_string(),
+                scope: None,
+                audience: None,
+                auth_method: Some(OAuth2AuthMethod::ClientSecretBasic),
+                refresh_margin_secs: Some(30),
+                tls_profile: None,
+                retry_on_401: Some(true),
+            },
+        )
+        .unwrap();
+    let mut dev_orders_10_1 = blank_conn(ConnectionProtocol::Http);
+    dev_orders_10_1.auth_profile = Some("orders_oauth".to_string());
+    dev_orders_10_1.base_url = Some(format!("http://127.0.0.1:{port}"));
+    dev_orders_10_1.pool = Some(PoolConfig {
+        max_connections: Some(4),
+        ..Default::default()
+    });
+    profile_store
+        .create_connection(Some("dev"), "orders_api", dev_orders_10_1)
+        .unwrap();
+
+    let reg = Arc::new(ProfileRegistry::new(Some(Arc::clone(&profile_store)), None));
+    let exec_yaml_with_env =
+        |path: &str, env_override: Option<&str>, registry: Arc<ProfileRegistry>| {
+            let store = store.clone();
+            let path = path.to_string();
+            let env_override = env_override.map(str::to_string);
+            async move {
+                let yaml = std::fs::read_to_string(repo_root().join(&path)).unwrap();
+                let plan = TestPlan::from_yaml_str(&yaml).unwrap();
+                let mut exec = Compiler::compile(&plan).unwrap();
+                if let Some(e) = env_override {
+                    exec.config.env = e;
+                }
+                let run_id = exec.run_id.clone();
+                store
+                    .store_run(&run_id, &serde_json::to_string(&exec).unwrap())
+                    .unwrap();
+                RunManager::new(exec, store.clone())
+                    .with_profiles(registry)
+                    .execute()
+                    .await
+                    .unwrap();
+                let state: RunState =
+                    serde_json::from_str(&store.get_run_state(&run_id).unwrap().unwrap()).unwrap();
+                let results: Vec<StepResult> = store
+                    .get_run_results(&run_id)
+                    .unwrap()
+                    .into_iter()
+                    .map(|s| serde_json::from_str(&s).unwrap())
+                    .collect();
+                (state, results)
+            }
+        };
+
+    let (state1, res1) = exec_yaml_with_env(
+        "cookbook/recipes/10_profiles/01_env_profile_http_oauth_and_path.yaml",
+        None,
+        Arc::clone(&reg),
+    )
+    .await;
+    assert_all_steps_succeeded(
+        "10_profiles/01_env_profile_http_oauth_and_path",
+        &state1,
+        &res1,
+    );
+    assert_eq!(res1.len(), 4);
+    assert_eq!(basic_hits.load(Ordering::SeqCst), 1);
+
+    // Execute Recipe 10.2 (default env + step auth_profile override + trace redaction)
+    profile_store
+        .create_auth(
+            None,
+            "default_bearer",
+            AuthProfile::Bearer {
+                token: "default-tok".to_string(),
+            },
+        )
+        .unwrap();
+    profile_store
+        .create_auth(
+            None,
+            "admin_api_key",
+            AuthProfile::ApiKey {
+                key: "super-admin-key".to_string(),
+                header: Some("X-API-Key".to_string()),
+                query_param: None,
+                prefix: None,
+            },
+        )
+        .unwrap();
+    let mut default_orders = blank_conn(ConnectionProtocol::Http);
+    default_orders.auth_profile = Some("default_bearer".to_string());
+    default_orders.base_url = Some(format!("http://127.0.0.1:{port}"));
+    profile_store
+        .create_connection(None, "orders_api", default_orders)
+        .unwrap();
+
+    let (state2, res2) = exec_yaml_with_env(
+        "cookbook/recipes/10_profiles/02_profile_override_and_mtls.yaml",
+        None,
+        Arc::clone(&reg),
+    )
+    .await;
+    assert_all_steps_succeeded("10_profiles/02_profile_override_and_mtls", &state2, &res2);
+    assert!(
+        res2.iter()
+            .filter_map(|r| r.request.as_ref())
+            .flat_map(|req| req.headers.iter())
+            .filter(|(k, _)| {
+                k.eq_ignore_ascii_case("authorization") || k.eq_ignore_ascii_case("x-api-key")
+            })
+            .all(|(_, v)| v == "[REDACTED]"),
+        "expected injected Authorization and X-API-Key headers to be redacted in persisted traces"
+    );
+
+    // Execute Recipe 10.3 under dev AND stage (exact same YAML + default namespace shared_audit fallback)
+    let mut dev_orders_prefixed = blank_conn(ConnectionProtocol::Http);
+    dev_orders_prefixed.auth_profile = Some("orders_oauth".to_string());
+    dev_orders_prefixed.base_url = Some(format!("http://127.0.0.1:{port}/dev"));
+    profile_store
+        .update_connection(Some("dev"), "orders_api", dev_orders_prefixed)
+        .unwrap();
+
+    profile_store
+        .create_auth(
+            Some("stage"),
+            "orders_oauth",
+            AuthProfile::Oauth2ClientCredentials {
+                token_url: format!("http://127.0.0.1:{port}/oauth/token"),
+                client_id: "cb-stage".to_string(),
+                client_secret: "cb-stage-secret".to_string(),
+                scope: None,
+                audience: None,
+                auth_method: Some(OAuth2AuthMethod::ClientSecretPost),
+                refresh_margin_secs: Some(30),
+                tls_profile: None,
+                retry_on_401: Some(true),
+            },
+        )
+        .unwrap();
+    let mut stage_orders = blank_conn(ConnectionProtocol::Http);
+    stage_orders.auth_profile = Some("orders_oauth".to_string());
+    stage_orders.base_url = Some(format!("http://127.0.0.1:{port}/stage"));
+    profile_store
+        .create_connection(Some("stage"), "orders_api", stage_orders)
+        .unwrap();
+
+    let mut shared_audit = blank_conn(ConnectionProtocol::Http);
+    shared_audit.auth_profile = Some("admin_api_key".to_string());
+    shared_audit.base_url = Some(format!("http://127.0.0.1:{port}"));
+    profile_store
+        .create_connection(None, "shared_audit", shared_audit)
+        .unwrap();
+
+    let (state3_dev, res3_dev) = exec_yaml_with_env(
+        "cookbook/recipes/10_profiles/03_multi_env_dev_stage_switching.yaml",
+        Some("dev"),
+        Arc::clone(&reg),
+    )
+    .await;
+    assert_all_steps_succeeded(
+        "10_profiles/03_multi_env_dev_stage_switching[dev]",
+        &state3_dev,
+        &res3_dev,
+    );
+    let dev_fetch = res3_dev
+        .iter()
+        .find(|r| r.step_name == "fetch_env_orders")
+        .unwrap();
+    assert_eq!(
+        dev_fetch
+            .context_after
+            .get("active_env")
+            .map(String::as_str),
+        Some("dev")
+    );
+    assert_eq!(
+        dev_fetch.context_after.get("auth_mode").map(String::as_str),
+        Some("basic")
+    );
+
+    let (state3_stage, res3_stage) = exec_yaml_with_env(
+        "cookbook/recipes/10_profiles/03_multi_env_dev_stage_switching.yaml",
+        Some("stage"),
+        Arc::clone(&reg),
+    )
+    .await;
+    assert_all_steps_succeeded(
+        "10_profiles/03_multi_env_dev_stage_switching[stage]",
+        &state3_stage,
+        &res3_stage,
+    );
+    let stage_fetch = res3_stage
+        .iter()
+        .find(|r| r.step_name == "fetch_env_orders")
+        .unwrap();
+    assert_eq!(
+        stage_fetch
+            .context_after
+            .get("active_env")
+            .map(String::as_str),
+        Some("stage")
+    );
+    assert_eq!(
+        stage_fetch
+            .context_after
+            .get("auth_mode")
+            .map(String::as_str),
+        Some("post")
+    );
+    assert_eq!(post_hits.load(Ordering::SeqCst), 1);
+
+    // Execute Recipe 10.4 (custom token_endpoint + single-flight 401 refresh)
+    profile_store
+        .create_auth(
+            None,
+            "custom_idp_jwt",
+            AuthProfile::TokenEndpoint {
+                token_url: format!("http://127.0.0.1:{port}/custom/login"),
+                method: Some("POST".to_string()),
+                headers: None,
+                body: Some(json!({ "apiKey": "custom-key-123" })),
+                token_json_path: "data.jwt".to_string(),
+                expires_in_json_path: Some("data.ttl".to_string()),
+                default_ttl_secs: None,
+                refresh_margin_secs: Some(30),
+                tls_profile: None,
+                retry_on_401: Some(true),
+                token_prefix: None,
+            },
+        )
+        .unwrap();
+    let mut custom_api = blank_conn(ConnectionProtocol::Http);
+    custom_api.auth_profile = Some("custom_idp_jwt".to_string());
+    custom_api.base_url = Some(format!("http://127.0.0.1:{port}"));
+    profile_store
+        .create_connection(None, "custom_api", custom_api)
+        .unwrap();
+
+    let (state4, res4) = exec_yaml_with_env(
+        "cookbook/recipes/10_profiles/04_custom_token_endpoint_and_401_refresh.yaml",
+        None,
+        Arc::clone(&reg),
+    )
+    .await;
+    assert_all_steps_succeeded(
+        "10_profiles/04_custom_token_endpoint_and_401_refresh",
+        &state4,
+        &res4,
+    );
+    assert_eq!(custom_hits.load(Ordering::SeqCst), 1);
+    let refresh_step = res4
+        .iter()
+        .find(|r| r.step_name == "recover_from_401_with_token_refresh")
+        .unwrap();
+    assert_eq!(
+        refresh_step
+            .context_after
+            .get("refreshed_flag")
+            .map(String::as_str),
+        Some("true")
+    );
+
+    // Execute Recipe 10.5 (6 VUs sharing max_connections=2 semaphore + per_vu cookie isolation)
+    let mut pooled_api = blank_conn(ConnectionProtocol::Http);
+    pooled_api.base_url = Some(format!("http://127.0.0.1:{port}"));
+    pooled_api.pool = Some(PoolConfig {
+        max_connections: Some(2),
+        cookie_mode: Some(HttpCookieMode::PerVu),
+        ..Default::default()
+    });
+    profile_store
+        .create_connection(Some("dev"), "pooled_api", pooled_api)
+        .unwrap();
+
+    let (state5, res5) = exec_yaml_with_env(
+        "cookbook/recipes/10_profiles/05_http_pool_cap_and_cookie_isolation.yaml",
+        None,
+        Arc::clone(&reg),
+    )
+    .await;
+    assert_all_steps_succeeded(
+        "10_profiles/05_http_pool_cap_and_cookie_isolation",
+        &state5,
+        &res5,
+    );
+    assert_eq!(res5.len(), 12);
+    assert!(
+        peak_in_flight.load(Ordering::SeqCst) <= 2,
+        "PoolManager must cap HTTP concurrency at <= 2 (observed peak {})",
+        peak_in_flight.load(Ordering::SeqCst)
+    );
+    let unique_sids: HashSet<&str> = res5
+        .iter()
+        .filter(|r| r.step_name == "verify_isolated_session_cookie")
+        .filter_map(|r| r.context_after.get("echoed_sid").map(String::as_str))
+        .collect();
+    assert_eq!(unique_sids.len(), 6, "All 6 VUs must keep distinct cookies");
+
+    // Execute Recipe 10.6 (Postgres profile step with deterministic mock fallback)
+    profile_store
+        .create_auth(
+            None,
+            "db_directory_creds",
+            AuthProfile::Credentials {
+                username: "appuser".to_string(),
+                password: "appsecret123".to_string(),
+            },
+        )
+        .unwrap();
+    let mut analytics_pg = blank_conn(ConnectionProtocol::Postgres);
+    analytics_pg.auth_profile = Some("db_directory_creds".to_string());
+    analytics_pg.url = Some("postgres://127.0.0.1:5442/appdb".to_string());
+    analytics_pg.pool = Some(PoolConfig {
+        max_connections: Some(3),
+        ..Default::default()
+    });
+    profile_store
+        .create_connection(None, "analytics_pg", analytics_pg)
+        .unwrap();
+
+    let (state6, res6) = exec_yaml_with_env(
+        "cookbook/recipes/10_profiles/06_profile_driven_postgres_and_data_source.yaml",
+        None,
+        reg,
+    )
+    .await;
+    assert_all_steps_succeeded(
+        "10_profiles/06_profile_driven_postgres_and_data_source",
+        &state6,
+        &res6,
+    );
+    assert_eq!(res6.len(), 2);
+
+    server_handle.stop(true).await;
+}
+
+#[tokio::test]
+async fn cookbook_chapter_10_profile_guardrails() {
+    use evento::engine::compiler::validate_profile_references;
+    use evento::profiles::{
+        AuthProfile, ConnectionProfile, ConnectionProtocol, ProfileError, ProfileKind,
+        ProfileRegistry, SledProfileStore, TlsProfile,
+    };
+
+    let (store, _tmp) = make_temp_store();
+    let profile_store = Arc::new(SledProfileStore::new(store.clone()).unwrap());
+
+    // 1. Unknown connection reference fails loudly before launching VUs
+    let bad_plan_yaml = r#"
+test: cookbook.profiles.unknown_guardrail
+config:
+  env: dev
+  connection: missing_conn_profile
+scenario:
+  - name: step1
+    protocol: https
+    path: /v1/orders
+    method: GET
+"#;
+    let bad_plan = TestPlan::from_yaml_str(bad_plan_yaml).unwrap();
+    let bad_exec = Compiler::compile(&bad_plan).unwrap();
+    let reg = Arc::new(ProfileRegistry::new(Some(Arc::clone(&profile_store)), None));
+    let err = validate_profile_references(&bad_exec, &reg).unwrap_err();
+    assert!(
+        err.to_string().contains("missing_conn_profile"),
+        "expected missing_conn_profile error, got: {err}"
+    );
+
+    // 2. Partial mTLS and invalid PEM are rejected loudly
+    let partial_tls = TlsProfile {
+        client_cert_pem: Some(
+            "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----".to_string(),
+        ),
+        ..Default::default()
+    };
+    assert!(matches!(
+        partial_tls.validate(),
+        Err(ProfileError::Validation(_))
+    ));
+
+    let bad_pem = TlsProfile {
+        ca_cert_pem: Some("not-a-pem".to_string()),
+        ..Default::default()
+    };
+    assert!(matches!(
+        bad_pem.validate(),
+        Err(ProfileError::Validation(_))
+    ));
+
+    // 3. Ciphertext stored at rest (enc:v1:, zero plaintext secret) & 409 referential delete guard
+    let secret_literal = "ultra-secret-cookbook-token-999";
+    profile_store
+        .create_auth(
+            Some("dev"),
+            "guarded_auth",
+            AuthProfile::Bearer {
+                token: secret_literal.to_string(),
+            },
+        )
+        .unwrap();
+
+    let raw_pairs = store.scan_prefix_raw("profile:").unwrap();
+    assert!(!raw_pairs.is_empty());
+    let joined_raw = raw_pairs
+        .iter()
+        .map(|(_, v)| String::from_utf8_lossy(v).into_owned())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        joined_raw.contains("enc:v1:"),
+        "expected enc:v1 ciphertext in Sled"
+    );
+    assert!(
+        !joined_raw.contains(secret_literal),
+        "plaintext secret must never exist in Sled"
+    );
+
+    profile_store
+        .create_connection(
+            Some("dev"),
+            "dependent_conn",
+            ConnectionProfile {
+                protocol: ConnectionProtocol::Http,
+                auth_profile: Some("guarded_auth".to_string()),
+                auth: None,
+                tls_profile: None,
+                tls: None,
+                pool: None,
+                base_url: Some("https://api.dev.local".to_string()),
+                headers: None,
+                timeout: None,
+                endpoint: None,
+                proto: None,
+                proto_includes: None,
+                descriptor_set: None,
+                metadata: None,
+                url: None,
+                host: None,
+                port: None,
+                database: None,
+                bind_dn: None,
+                base_dn: None,
+                brokers: None,
+                topic: None,
+                nodes: None,
+                keyspace: None,
+            },
+        )
+        .unwrap();
+
+    assert!(matches!(
+        profile_store.delete(Some("dev"), ProfileKind::Auth, "guarded_auth", false),
+        Err(ProfileError::Conflict { .. })
+    ));
+    profile_store
+        .delete(Some("dev"), ProfileKind::Auth, "guarded_auth", true)
+        .expect("force delete should bypass conflict guard");
 }

@@ -22,6 +22,8 @@ fn create_mock_state(
         ..Default::default()
     };
     let sled_store = Arc::new(SledStore::new(&config).unwrap());
+    let profile_store =
+        Arc::new(evento::profiles::SledProfileStore::new(sled_store.clone()).unwrap());
 
     let state = web::Data::new(AppState {
         status: Arc::new(RwLock::new(SystemStatus {
@@ -34,6 +36,7 @@ fn create_mock_state(
         })),
         metrics_history: Arc::new(RwLock::new(VecDeque::<SystemMetricSnapshot>::new())),
         sled: sled_store,
+        profiles: profile_store,
         postgres: Arc::new(RwLock::new(None)),
         limiter: Arc::new(RunLimiter::new(max_concurrent_runs, max_active_vus)),
     });
@@ -1215,4 +1218,292 @@ scenario:
         sat_batch_json["results"][0]["code"],
         "concurrency_limit_exceeded"
     );
+}
+
+#[actix_web::test]
+async fn test_admin_api_and_mcp_profiles_crud_conflict_validate_tls_and_env_replay() {
+    use evento::mcp::server::McpBackend;
+    use std::collections::HashMap;
+    use std::process::Command;
+
+    let (state, _temp) = create_mock_state(10, 100);
+    let app = test::init_service(
+        App::new()
+            .app_data(state.clone())
+            .configure(configure_admin_routes),
+    )
+    .await;
+
+    // Generate ephemeral X.509 v3 cert/key pair in tempdir for validate-tls endpoint
+    let pki_dir = tempdir().unwrap();
+    let p = pki_dir.path();
+    let run_ssl = |args: &[&str]| {
+        let out = Command::new("openssl")
+            .args(args)
+            .current_dir(p)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "openssl failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_ssl(&[
+        "req",
+        "-x509",
+        "-newkey",
+        "rsa:2048",
+        "-nodes",
+        "-days",
+        "10",
+        "-subj",
+        "/CN=Admin API Test CA",
+        "-keyout",
+        "ca.key",
+        "-out",
+        "ca.crt",
+    ]);
+    let ca_pem = std::fs::read_to_string(p.join("ca.crt")).unwrap();
+
+    // 1. Validate TLS endpoint (valid + invalid)
+    let val_ok_req = test::TestRequest::post()
+        .uri("/api/v1/profiles/validate-tls")
+        .set_json(serde_json::json!({ "ca_cert_pem": ca_pem }))
+        .to_request();
+    let val_ok_resp = test::call_service(&app, val_ok_req).await;
+    assert_eq!(val_ok_resp.status(), StatusCode::OK);
+    let val_ok_json: Value = test::read_body_json(val_ok_resp).await;
+    assert_eq!(val_ok_json["valid"], true);
+    assert!(
+        val_ok_json["metadata"]["subject"]
+            .as_str()
+            .unwrap()
+            .contains("Admin API Test CA")
+    );
+
+    let val_bad_req = test::TestRequest::post()
+        .uri("/api/v1/profiles/validate-tls")
+        .set_json(serde_json::json!({ "ca_cert_pem": "bad-pem" }))
+        .to_request();
+    let val_bad_resp = test::call_service(&app, val_bad_req).await;
+    assert_eq!(val_bad_resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    // 2. Create auth + tls + connection in `dev`, verify secret masking and PUT preservation
+    let create_auth = test::TestRequest::post()
+        .uri("/api/v1/environments/dev/auth")
+        .set_json(serde_json::json!({
+            "name": "dev_bearer",
+            "type": "bearer",
+            "token": "secret-token-xyz"
+        }))
+        .to_request();
+    let resp = test::call_service(&app, create_auth).await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let auth_view: Value = test::read_body_json(resp).await;
+    assert_eq!(auth_view["token"], "[REDACTED]");
+    assert_eq!(auth_view["has_secret"], true);
+
+    let update_auth = test::TestRequest::put()
+        .uri("/api/v1/environments/dev/auth/dev_bearer")
+        .set_json(serde_json::json!({
+            "type": "bearer",
+            "token": "[REDACTED]"
+        }))
+        .to_request();
+    let upd_resp = test::call_service(&app, update_auth).await;
+    assert_eq!(upd_resp.status(), StatusCode::OK);
+    let upd_json: Value = test::read_body_json(upd_resp).await;
+    assert_eq!(upd_json["version"], 2);
+    // Secret was preserved in Sled
+    let decrypted = state
+        .profiles
+        .get_auth_decrypted("dev", "dev_bearer")
+        .unwrap();
+    assert_eq!(
+        decrypted.spec,
+        evento::profiles::AuthProfile::Bearer {
+            token: "secret-token-xyz".to_string()
+        }
+    );
+
+    // Create connection referencing dev_bearer
+    let create_conn = test::TestRequest::post()
+        .uri("/api/v1/environments/dev/connections")
+        .set_json(serde_json::json!({
+            "name": "orders_svc",
+            "protocol": "http",
+            "base_url": "http://127.0.0.1:9999",
+            "auth_profile": "dev_bearer"
+        }))
+        .to_request();
+    assert_eq!(
+        test::call_service(&app, create_conn).await.status(),
+        StatusCode::CREATED
+    );
+
+    // 3. Delete guard returns 409 Conflict unless ?force=true
+    let del_conflict = test::TestRequest::delete()
+        .uri("/api/v1/environments/dev/auth/dev_bearer")
+        .to_request();
+    let conflict_resp = test::call_service(&app, del_conflict).await;
+    assert_eq!(conflict_resp.status(), StatusCode::CONFLICT);
+    let conflict_json: Value = test::read_body_json(conflict_resp).await;
+    assert_eq!(conflict_json["code"], "profile_in_use");
+    assert_eq!(
+        conflict_json["referencing_connections"][0],
+        "dev/orders_svc"
+    );
+
+    // 4. List environments shows counts
+    let envs_resp = test::call_service(
+        &app,
+        test::TestRequest::get()
+            .uri("/api/v1/environments")
+            .to_request(),
+    )
+    .await;
+    assert_eq!(envs_resp.status(), StatusCode::OK);
+    let envs: Vec<Value> = test::read_body_json(envs_resp).await;
+    assert!(
+        envs.iter()
+            .any(|e| e["name"] == "dev" && e["auth_count"] == 1 && e["connection_count"] == 1)
+    );
+
+    // 5. Submit run with unknown env fails loudly (422)
+    let bad_run_req = test::TestRequest::post()
+        .uri("/api/v1/tests/run")
+        .set_json(serde_json::json!({
+            "yaml_content": "test: api.env_check\nconfig:\n  connection: orders_svc\n  mock_strategy: required\nscenario:\n  - name: s1\n    protocol: https\n    path: /ok\n    mock:\n      response:\n        status: 200\n",
+            "env": "missing_env"
+        }))
+        .to_request();
+    assert_eq!(
+        test::call_service(&app, bad_run_req).await.status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+
+    // 6. Submit run with env="dev", then replay with config.env="stage" (after creating stage profile)
+    let ok_run_req = test::TestRequest::post()
+        .uri("/api/v1/tests/run")
+        .set_json(serde_json::json!({
+            "yaml_content": "test: api.env_check\nconfig:\n  connection: orders_svc\n  mock_strategy: required\nscenario:\n  - name: s1\n    protocol: https\n    path: /ok\n    mock:\n      response:\n        status: 200\n",
+            "env": "dev"
+        }))
+        .to_request();
+    let ok_run_resp = test::call_service(&app, ok_run_req).await;
+    assert_eq!(ok_run_resp.status(), StatusCode::ACCEPTED);
+    let ok_run_json: Value = test::read_body_json(ok_run_resp).await;
+    let dev_run_id = ok_run_json["run_id"].as_str().unwrap().to_string();
+
+    for _ in 0..40 {
+        let get_r = test::call_service(
+            &app,
+            test::TestRequest::get()
+                .uri(&format!("/api/v1/tests/runs/{dev_run_id}"))
+                .to_request(),
+        )
+        .await;
+        let body: Value = test::read_body_json(get_r).await;
+        if body["state"] == "Completed" {
+            break;
+        }
+        sleep(Duration::from_millis(25)).await;
+    }
+
+    // Create stage connection via MCP tool and replay into `stage`
+    let backend = McpBackend::Embedded {
+        sled: state.sled.clone(),
+        profiles: state.profiles.clone(),
+        postgres: state.postgres.clone(),
+        limiter: state.limiter.clone(),
+    };
+    let mcp_create: HashMap<String, Value> = [
+        ("env".to_string(), Value::String("stage".to_string())),
+        ("kind".to_string(), Value::String("connections".to_string())),
+        ("name".to_string(), Value::String("orders_svc".to_string())),
+        (
+            "config".to_string(),
+            serde_json::json!({
+                "protocol": "http",
+                "base_url": "http://127.0.0.1:8888"
+            }),
+        ),
+    ]
+    .into_iter()
+    .collect();
+    let mcp_created: Value =
+        serde_json::from_str(&backend.handle_tool("create_profile", &mcp_create).await).unwrap();
+    assert_eq!(mcp_created["env"], "stage");
+
+    // Replaying with "Keep original" (no config.env) preserves source run's `dev` env
+    let keep_replay_req = test::TestRequest::post()
+        .uri(&format!("/api/v1/tests/runs/{dev_run_id}/replay"))
+        .set_json(serde_json::json!({}))
+        .to_request();
+    let keep_replay_resp = test::call_service(&app, keep_replay_req).await;
+    assert_eq!(keep_replay_resp.status(), StatusCode::ACCEPTED);
+    let keep_replay_json: Value = test::read_body_json(keep_replay_resp).await;
+    let keep_run_id = replay_resp_id(&keep_replay_json);
+    let keep_get: Value = test::read_body_json(
+        test::call_service(
+            &app,
+            test::TestRequest::get()
+                .uri(&format!("/api/v1/tests/runs/{keep_run_id}"))
+                .to_request(),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(keep_get["plan"]["config"]["env"], "dev");
+
+    // Batch replay with "Keep original" also preserves `dev` env
+    let batch_keep_req = test::TestRequest::post()
+        .uri("/api/v1/tests/runs/replay")
+        .set_json(serde_json::json!({ "run_ids": [dev_run_id] }))
+        .to_request();
+    let batch_keep_resp = test::call_service(&app, batch_keep_req).await;
+    assert_eq!(batch_keep_resp.status(), StatusCode::ACCEPTED);
+    let batch_keep_json: Value = test::read_body_json(batch_keep_resp).await;
+    assert_eq!(batch_keep_json["succeeded"], 1);
+
+    let replay_req = test::TestRequest::post()
+        .uri(&format!("/api/v1/tests/runs/{dev_run_id}/replay"))
+        .set_json(serde_json::json!({
+            "config": { "env": "stage" }
+        }))
+        .to_request();
+    let replay_resp = test::call_service(&app, replay_req).await;
+    assert_eq!(replay_resp.status(), StatusCode::ACCEPTED);
+    let replay_json: Value = test::read_body_json(replay_resp).await;
+    let stage_run_id = replay_resp_id(&replay_json);
+    let stage_get: Value = test::read_body_json(
+        test::call_service(
+            &app,
+            test::TestRequest::get()
+                .uri(&format!("/api/v1/tests/runs/{stage_run_id}"))
+                .to_request(),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(stage_get["plan"]["config"]["env"], "stage");
+
+    // Force delete via REST succeeds
+    let force_del = test::TestRequest::delete()
+        .uri("/api/v1/environments/dev/auth/dev_bearer?force=true")
+        .to_request();
+    assert_eq!(
+        test::call_service(&app, force_del).await.status(),
+        StatusCode::OK
+    );
+
+    // /profiles SPA route returns 200 HTML
+    let spa_resp =
+        test::call_service(&app, test::TestRequest::get().uri("/profiles").to_request()).await;
+    assert_eq!(spa_resp.status(), StatusCode::OK);
+}
+
+fn replay_resp_id(v: &Value) -> String {
+    v["run_id"].as_str().unwrap().to_string()
 }

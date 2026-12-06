@@ -166,10 +166,43 @@ impl Compiler {
             .and_then(|c| c.strict_variables)
             .unwrap_or(false);
 
+        let env = plan
+            .config
+            .as_ref()
+            .and_then(|c| c.env.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("default")
+            .to_string();
+        let default_connection = plan
+            .config
+            .as_ref()
+            .and_then(|c| c.connection.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let default_auth_profile = plan
+            .config
+            .as_ref()
+            .and_then(|c| c.auth_profile.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let default_tls_profile = plan
+            .config
+            .as_ref()
+            .and_then(|c| c.tls_profile.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         let grpc = plan.config.as_ref().and_then(|c| c.grpc.clone());
         let ldap = plan.config.as_ref().and_then(|c| c.ldap.clone());
 
         let config = ExecutionConfig {
+            env,
+            connection: default_connection,
+            auth_profile: default_auth_profile,
+            tls_profile: default_tls_profile,
             virtual_users,
             timeout_ms,
             run_duration_ms,
@@ -598,6 +631,267 @@ fn validate_step_track_metrics(step: &Step) -> Result<()> {
     Ok(())
 }
 
+/// Validates all `connection`, `auth_profile`, and `tls_profile` references in `plan` against `registry`.
+pub fn validate_profile_references(
+    plan: &ExecutionPlan,
+    registry: &crate::profiles::ProfileRegistry,
+) -> Result<()> {
+    let env = plan.config.env.as_str();
+
+    if let Some(auth_name) = &plan.config.auth_profile {
+        ensure_auth_exists(registry, env, auth_name, "config.auth_profile")?;
+    }
+    if let Some(tls_name) = &plan.config.tls_profile {
+        ensure_tls_exists(registry, env, tls_name, "config.tls_profile")?;
+    }
+    if let Some(conn_name) = &plan.config.connection {
+        ensure_connection_exists(registry, env, conn_name, "config.connection")?;
+    }
+
+    for ds in &plan.data_sources {
+        if ds
+            .source
+            .as_deref()
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("database"))
+            && let Some(conn_raw) = ds.connection.as_deref()
+            && crate::engine::pool::looks_like_profile_name(conn_raw)
+        {
+            let conn = ensure_connection_exists(
+                registry,
+                env,
+                conn_raw,
+                &format!("data_sources.{}.connection", ds.name),
+            )?;
+            if conn.spec.protocol != crate::profiles::ConnectionProtocol::Postgres {
+                bail!(
+                    "data_sources.{}.connection '{}' uses protocol '{}', expected 'postgres'",
+                    ds.name,
+                    conn_raw,
+                    conn.spec.protocol.as_str()
+                );
+            }
+        }
+    }
+
+    for task in &plan.tasks {
+        validate_step_profile_refs(
+            &task.step_definition,
+            env,
+            registry,
+            plan.config.connection.as_deref(),
+        )?;
+    }
+
+    Ok(())
+}
+
+fn ensure_auth_exists(
+    registry: &crate::profiles::ProfileRegistry,
+    env: &str,
+    name: &str,
+    origin: &str,
+) -> Result<crate::profiles::StoredProfile<crate::profiles::AuthProfile>> {
+    let found = registry
+        .resolve_auth(env, name)
+        .map_err(|e| anyhow::anyhow!("{origin} ('{name}') failed to resolve: {e}"))?
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "{origin} references unknown auth_profile '{name}' in environment '{env}' (or 'default')"
+            )
+        })?;
+    if let Some(tls_ref) = found.spec.referenced_tls_profile() {
+        ensure_tls_exists(
+            registry,
+            env,
+            tls_ref,
+            &format!("auth_profile '{name}'.tls_profile"),
+        )?;
+    }
+    Ok(found)
+}
+
+fn ensure_tls_exists(
+    registry: &crate::profiles::ProfileRegistry,
+    env: &str,
+    name: &str,
+    origin: &str,
+) -> Result<crate::profiles::StoredProfile<crate::profiles::TlsProfile>> {
+    registry
+        .resolve_tls(env, name)
+        .map_err(|e| anyhow::anyhow!("{origin} ('{name}') failed to resolve: {e}"))?
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "{origin} references unknown tls_profile '{name}' in environment '{env}' (or 'default')"
+            )
+        })
+}
+
+fn ensure_connection_exists(
+    registry: &crate::profiles::ProfileRegistry,
+    env: &str,
+    name: &str,
+    origin: &str,
+) -> Result<crate::profiles::StoredProfile<crate::profiles::ConnectionProfile>> {
+    let conn = registry
+        .resolve_connection(env, name)
+        .map_err(|e| anyhow::anyhow!("{origin} ('{name}') failed to resolve: {e}"))?
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "{origin} references unknown connection '{name}' in environment '{env}' (or 'default')"
+            )
+        })?;
+    if let Some(auth_ref) = &conn.spec.auth_profile {
+        ensure_auth_exists(
+            registry,
+            env,
+            auth_ref,
+            &format!("connection '{name}'.auth_profile"),
+        )?;
+    }
+    if let Some(inline_auth) = &conn.spec.auth
+        && let Some(tls_ref) = inline_auth.referenced_tls_profile()
+    {
+        ensure_tls_exists(
+            registry,
+            env,
+            tls_ref,
+            &format!("connection '{name}'.auth.tls_profile"),
+        )?;
+    }
+    if let Some(tls_ref) = &conn.spec.tls_profile {
+        ensure_tls_exists(
+            registry,
+            env,
+            tls_ref,
+            &format!("connection '{name}'.tls_profile"),
+        )?;
+    }
+    Ok(conn)
+}
+
+fn validate_step_profile_refs(
+    step: &Step,
+    env: &str,
+    registry: &crate::profiles::ProfileRegistry,
+    default_conn: Option<&str>,
+) -> Result<()> {
+    if let Some(auth_name) = &step.auth_profile {
+        ensure_auth_exists(
+            registry,
+            env,
+            auth_name,
+            &format!("step '{}'.auth_profile", step.name),
+        )?;
+    }
+    if let Some(tls_name) = &step.tls_profile {
+        ensure_tls_exists(
+            registry,
+            env,
+            tls_name,
+            &format!("step '{}'.tls_profile", step.name),
+        )?;
+    }
+    if let Some(conn_raw) = &step.connection {
+        if registry
+            .resolve_connection(env, conn_raw)
+            .map_err(|e| anyhow::anyhow!("step '{}'.connection failed to resolve: {e}", step.name))?
+            .is_some()
+        {
+            ensure_connection_exists(
+                registry,
+                env,
+                conn_raw,
+                &format!("step '{}'.connection", step.name),
+            )?;
+        } else if crate::engine::pool::looks_like_profile_name(conn_raw) {
+            bail!(
+                "step '{}'.connection references unknown connection '{}' in environment '{}' (or 'default')",
+                step.name,
+                conn_raw,
+                env
+            );
+        }
+    } else if step.path.is_some() && step.endpoint.is_none() && default_conn.is_none() {
+        bail!(
+            "step '{}' specifies 'path' without 'connection' or 'config.connection'",
+            step.name
+        );
+    }
+
+    if let Some(branches) = &step.parallel {
+        for branch in branches {
+            for inner in branch {
+                validate_step_profile_refs(inner, env, registry, default_conn)?;
+            }
+        }
+    }
+    if let Some(do_block) = &step.do_steps {
+        match do_block {
+            DoBlock::Single(inner) => {
+                validate_step_profile_refs(inner, env, registry, default_conn)?;
+            }
+            DoBlock::Multiple(steps) => {
+                for inner in steps {
+                    validate_step_profile_refs(inner, env, registry, default_conn)?;
+                }
+            }
+            DoBlock::Inline(inline) => {
+                if let Some(auth_name) = &inline.auth_profile {
+                    ensure_auth_exists(
+                        registry,
+                        env,
+                        auth_name,
+                        &format!("step '{}'.do.auth_profile", step.name),
+                    )?;
+                }
+                if let Some(tls_name) = &inline.tls_profile {
+                    ensure_tls_exists(
+                        registry,
+                        env,
+                        tls_name,
+                        &format!("step '{}'.do.tls_profile", step.name),
+                    )?;
+                }
+                if let Some(conn_raw) = &inline.connection {
+                    if registry
+                        .resolve_connection(env, conn_raw)
+                        .map_err(|e| {
+                            anyhow::anyhow!(
+                                "step '{}'.do.connection failed to resolve: {e}",
+                                step.name
+                            )
+                        })?
+                        .is_some()
+                    {
+                        ensure_connection_exists(
+                            registry,
+                            env,
+                            conn_raw,
+                            &format!("step '{}'.do.connection", step.name),
+                        )?;
+                    } else if crate::engine::pool::looks_like_profile_name(conn_raw) {
+                        bail!(
+                            "step '{}'.do.connection references unknown connection '{}' in environment '{}' (or 'default')",
+                            step.name,
+                            conn_raw,
+                            env
+                        );
+                    }
+                } else if inline.path.is_some()
+                    && inline.endpoint.is_none()
+                    && default_conn.is_none()
+                {
+                    bail!(
+                        "step '{}'.do specifies 'path' without 'connection' or 'config.connection'",
+                        step.name
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn validate_business_rules_block(validation: &ValidationBlock) -> Result<()> {
     let Some(rules) = &validation.business_rules else {
         return Ok(());
@@ -643,6 +937,9 @@ mod tests {
             description: None,
             protocol: Some("http".to_string()),
             endpoint: None,
+            path: None,
+            auth_profile: None,
+            tls_profile: None,
             method: None,
             headers: None,
             params: None,

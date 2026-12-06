@@ -11,6 +11,7 @@ import type {
 } from '@/api/types';
 import { AppShell, type ActiveTab } from '@/components/AppShell';
 import { DashboardPage } from '@/pages/DashboardPage';
+import { ProfilesPage } from '@/pages/ProfilesPage';
 import { RunsPage } from '@/pages/RunsPage';
 
 interface RouteState {
@@ -20,6 +21,9 @@ interface RouteState {
 
 function parseLocationRoute(): RouteState {
   const path = window.location.pathname;
+  if (path === '/profiles') {
+    return { tab: 'profiles', runId: null };
+  }
   if (path === '/runs') {
     return { tab: 'runs', runId: null };
   }
@@ -32,6 +36,7 @@ function parseLocationRoute(): RouteState {
 
 function buildRoutePath(tab: ActiveTab, runId: string | null): string {
   if (tab === 'dashboard') return '/';
+  if (tab === 'profiles') return '/profiles';
   if (runId) return `/runs/${encodeURIComponent(runId)}`;
   return '/runs';
 }
@@ -215,6 +220,8 @@ export function App() {
           onInspectRun={handleInspectRunFromDashboard}
           onViewAllRuns={() => handleSelectTab('runs')}
         />
+      ) : activeTab === 'profiles' ? (
+        <ProfilesPage />
       ) : (
         <RunsPage
           runs={runs}

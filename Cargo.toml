@@ -1,6 +1,6 @@
 [package]
 name = "evento"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2024"
 description = "AI-first, multi-protocol integration, chaos, and load testing platform with an embedded MCP server"
 license = "Apache-2.0"
@@ -58,6 +58,11 @@ tokio-stream = "0.1"
 url = "2"
 regex = "1"
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std"] }
+rustls-pemfile = "2"
+x509-parser = "0.16"
+aes-gcm = "0.10"
+base64 = "0.22"
+hex = "0.4"
 simple-ldap = { version = "11", default-features = false, features = ["pool", "tls-rustls"] }
 
 [dev-dependencies]

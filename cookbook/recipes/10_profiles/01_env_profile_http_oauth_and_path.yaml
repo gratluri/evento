@@ -1,0 +1,21 @@
+test: cookbook.profiles.http_oauth_and_path
+description: Environment-namespaced connection + OAuth2 client-credentials + relative path
+config:
+  env: dev
+  connection: orders_api
+  mock_strategy: disabled
+  virtual_users: 4
+  trace_mode: full
+scenario:
+  - name: fetch_orders_with_profile
+    protocol: https
+    path: /v1/orders
+    method: GET
+    params:
+      status: open
+    extract:
+      env_echo: json.env
+      auth_header: json.headers.authorization
+    validate:
+      - response.status == 200
+      - json.env != ""

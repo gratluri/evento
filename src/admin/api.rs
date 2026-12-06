@@ -1,13 +1,17 @@
 use crate::admin::server::AppState;
 use crate::dsl::dsl_parser::TestPlan;
-use crate::engine::compiler::Compiler;
+use crate::engine::compiler::{Compiler, validate_profile_references};
 use crate::engine::context::redact_map;
 use crate::engine::manager::RunManager;
 use crate::engine::state::{RunOperationalStats, RunState, StepResult};
 use crate::metrics::summarize_results_with_meta;
-use actix_web::{HttpResponse, Responder, delete, get, http::StatusCode, post, web};
+use crate::profiles::{
+    AuthProfile, ConnectionProfile, ProfileError, ProfileKind, ProfileRegistry, TlsProfile,
+};
+use actix_web::{HttpResponse, Responder, delete, get, http::StatusCode, post, put, web};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::sync::Arc;
 use tokio::task;
 use tracing::error;
 
@@ -16,6 +20,8 @@ pub struct RunRequest {
     pub yaml_content: String,
     #[serde(default)]
     pub strict_variables: Option<bool>,
+    #[serde(default)]
+    pub env: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -42,6 +48,8 @@ pub struct ReplayConfigOverrides {
     pub timeout_ms: Option<u64>,
     #[serde(default)]
     pub step_timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub env: Option<String>,
 }
 
 /// Request payload for single-run replay.
@@ -179,6 +187,17 @@ async fn submit_run(data: web::Data<AppState>, req: web::Json<RunRequest>) -> im
     if let Some(strict) = req.strict_variables {
         exec_plan.config.strict_variables = strict;
     }
+    if let Some(env_name) = req.env.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        exec_plan.config.env = env_name.to_string();
+    }
+
+    let profile_registry = Arc::new(ProfileRegistry::new(Some(Arc::clone(&data.profiles)), None));
+    if let Err(e) = validate_profile_references(&exec_plan, &profile_registry) {
+        return HttpResponse::UnprocessableEntity().json(serde_json::json!({
+            "error": format!("Invalid profile reference: {}", e),
+            "code": "invalid_profile_reference"
+        }));
+    }
 
     // 3. Enforce concurrency and active VU limits
     let permit = match data.limiter.try_acquire(exec_plan.config.virtual_users) {
@@ -232,7 +251,8 @@ async fn submit_run(data: web::Data<AppState>, req: web::Json<RunRequest>) -> im
     let run_id_clone = run_id.clone();
     task::spawn(async move {
         let _permit = permit;
-        let manager = RunManager::with_postgres(exec_plan, sled_clone, pg_opt);
+        let manager = RunManager::with_postgres(exec_plan, sled_clone, pg_opt)
+            .with_profiles(profile_registry);
         if let Err(e) = manager.execute().await {
             error!(run_id = %run_id_clone, error = %format!("{e:#}"), "run manager failed");
         }
@@ -405,8 +425,8 @@ async fn execute_replay_one(
         ));
     }
 
-    match data.sled.get_run(source_run_id) {
-        Ok(Some(_)) => {}
+    let source_plan_json = match data.sled.get_run(source_run_id) {
+        Ok(Some(raw)) => raw,
         Ok(None) => {
             return Err(ReplayError::new(
                 StatusCode::NOT_FOUND,
@@ -421,7 +441,11 @@ async fn execute_replay_one(
                 format!("Storage error: {}", e),
             ));
         }
-    }
+    };
+    let source_env = serde_json::from_str::<crate::engine::state::ExecutionPlan>(&source_plan_json)
+        .ok()
+        .map(|p| p.config.env)
+        .filter(|s| !s.trim().is_empty());
 
     let yaml_content = match data.sled.get_run_yaml(source_run_id) {
         Ok(Some(yaml)) => yaml,
@@ -455,6 +479,11 @@ async fn execute_replay_one(
             format!("Compilation failed: {}", e),
         )
     })?;
+    // Preserve the source run's effective environment (e.g. from --env or API run override)
+    // when "Keep original" omits config.env from the replay request.
+    if let Some(env_name) = source_env {
+        exec_plan.config.env = env_name;
+    }
 
     if let Some(cfg) = &req.config {
         if let Some(vus) = cfg.virtual_users {
@@ -478,6 +507,18 @@ async fn execute_replay_one(
         if let Some(step_timeout_ms) = cfg.step_timeout_ms {
             exec_plan.config.step_timeout_ms = step_timeout_ms;
         }
+        if let Some(env_name) = cfg.env.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            exec_plan.config.env = env_name.to_string();
+        }
+    }
+
+    let profile_registry = Arc::new(ProfileRegistry::new(Some(Arc::clone(&data.profiles)), None));
+    if let Err(e) = validate_profile_references(&exec_plan, &profile_registry) {
+        return Err(ReplayError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_profile_reference",
+            format!("Invalid profile reference: {}", e),
+        ));
     }
 
     exec_plan.metadata.replayed_from_run_id = Some(source_run_id.to_string());
@@ -551,7 +592,8 @@ async fn execute_replay_one(
     let run_id_clone = new_run_id.clone();
     task::spawn(async move {
         let _permit = permit;
-        let manager = RunManager::with_postgres(exec_plan, sled_clone, pg_opt);
+        let manager = RunManager::with_postgres(exec_plan, sled_clone, pg_opt)
+            .with_profiles(profile_registry);
         if let Err(e) = manager.execute().await {
             error!(run_id = %run_id_clone, error = %format!("{e:#}"), "replayed run manager failed");
         }
@@ -723,6 +765,274 @@ async fn get_metrics_history(data: web::Data<AppState>) -> impl Responder {
     HttpResponse::Ok().json(metrics_vec)
 }
 
+#[derive(Debug, Deserialize)]
+struct DeleteProfileQuery {
+    #[serde(default)]
+    force: Option<bool>,
+}
+
+fn profile_error_response(err: ProfileError) -> HttpResponse {
+    match err {
+        ProfileError::NotFound { env, kind, name } => {
+            HttpResponse::NotFound().json(serde_json::json!({
+                "error": format!("profile '{name}' ({kind}) not found in environment '{env}'"),
+                "code": "profile_not_found"
+            }))
+        }
+        ProfileError::AlreadyExists { env, kind, name } => {
+            HttpResponse::Conflict().json(serde_json::json!({
+                "error": format!("profile '{name}' ({kind}) already exists in environment '{env}'"),
+                "code": "profile_already_exists"
+            }))
+        }
+        ProfileError::Conflict {
+            message,
+            referencing_connections,
+        } => HttpResponse::Conflict().json(serde_json::json!({
+            "error": message,
+            "code": "profile_in_use",
+            "referencing_connections": referencing_connections
+        })),
+        ProfileError::Validation(msg) | ProfileError::SecretResolution(msg) => {
+            HttpResponse::UnprocessableEntity().json(serde_json::json!({
+                "error": msg,
+                "code": "profile_validation_error"
+            }))
+        }
+        ProfileError::Crypto(msg) => HttpResponse::BadRequest().json(serde_json::json!({
+            "error": msg,
+            "code": "profile_crypto_error"
+        })),
+        ProfileError::Storage(msg) => HttpResponse::InternalServerError().json(serde_json::json!({
+            "error": msg,
+            "code": "profile_storage_error"
+        })),
+    }
+}
+
+fn strip_profile_envelope_fields(val: &mut serde_json::Value) {
+    if let Some(obj) = val.as_object_mut() {
+        for key in [
+            "name",
+            "env",
+            "version",
+            "updated_at",
+            "has_secret",
+            "tls_metadata",
+        ] {
+            obj.remove(key);
+        }
+    }
+}
+
+#[get("/api/v1/environments")]
+async fn list_environments(data: web::Data<AppState>) -> impl Responder {
+    match data.profiles.list_environments() {
+        Ok(envs) => HttpResponse::Ok().json(envs),
+        Err(e) => profile_error_response(e),
+    }
+}
+
+#[get("/api/v1/environments/{env}/{kind}")]
+async fn list_profiles_in_env(
+    data: web::Data<AppState>,
+    path: web::Path<(String, String)>,
+) -> impl Responder {
+    let (env, kind_raw) = path.into_inner();
+    let kind: ProfileKind = match kind_raw.parse() {
+        Ok(k) => k,
+        Err(e) => return profile_error_response(e),
+    };
+    match kind {
+        ProfileKind::Auth => match data.profiles.list_auth(Some(&env)) {
+            Ok(list) => HttpResponse::Ok().json(list),
+            Err(e) => profile_error_response(e),
+        },
+        ProfileKind::Tls => match data.profiles.list_tls(Some(&env)) {
+            Ok(list) => HttpResponse::Ok().json(list),
+            Err(e) => profile_error_response(e),
+        },
+        ProfileKind::Connections => match data.profiles.list_connections(Some(&env)) {
+            Ok(list) => HttpResponse::Ok().json(list),
+            Err(e) => profile_error_response(e),
+        },
+    }
+}
+
+#[post("/api/v1/environments/{env}/{kind}")]
+async fn create_profile_in_env(
+    data: web::Data<AppState>,
+    path: web::Path<(String, String)>,
+    mut body: web::Json<serde_json::Value>,
+) -> impl Responder {
+    let (env, kind_raw) = path.into_inner();
+    let kind: ProfileKind = match kind_raw.parse() {
+        Ok(k) => k,
+        Err(e) => return profile_error_response(e),
+    };
+    let Some(name) = body
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+    else {
+        return HttpResponse::UnprocessableEntity().json(serde_json::json!({
+            "error": "Profile payload requires a non-empty 'name' string",
+            "code": "missing_profile_name"
+        }));
+    };
+    strip_profile_envelope_fields(&mut body);
+
+    match kind {
+        ProfileKind::Auth => match serde_json::from_value::<AuthProfile>(body.into_inner()) {
+            Ok(spec) => match data.profiles.create_auth(Some(&env), &name, spec) {
+                Ok(view) => HttpResponse::Created().json(view),
+                Err(e) => profile_error_response(e),
+            },
+            Err(e) => HttpResponse::UnprocessableEntity().json(serde_json::json!({
+                "error": format!("Invalid auth profile payload: {}", e),
+                "code": "invalid_payload"
+            })),
+        },
+        ProfileKind::Tls => match serde_json::from_value::<TlsProfile>(body.into_inner()) {
+            Ok(spec) => match data.profiles.create_tls(Some(&env), &name, spec) {
+                Ok(view) => HttpResponse::Created().json(view),
+                Err(e) => profile_error_response(e),
+            },
+            Err(e) => HttpResponse::UnprocessableEntity().json(serde_json::json!({
+                "error": format!("Invalid TLS profile payload: {}", e),
+                "code": "invalid_payload"
+            })),
+        },
+        ProfileKind::Connections => {
+            match serde_json::from_value::<ConnectionProfile>(body.into_inner()) {
+                Ok(spec) => match data.profiles.create_connection(Some(&env), &name, spec) {
+                    Ok(view) => HttpResponse::Created().json(view),
+                    Err(e) => profile_error_response(e),
+                },
+                Err(e) => HttpResponse::UnprocessableEntity().json(serde_json::json!({
+                    "error": format!("Invalid connection profile payload: {}", e),
+                    "code": "invalid_payload"
+                })),
+            }
+        }
+    }
+}
+
+#[get("/api/v1/environments/{env}/{kind}/{name}")]
+async fn get_profile_in_env(
+    data: web::Data<AppState>,
+    path: web::Path<(String, String, String)>,
+) -> impl Responder {
+    let (env, kind_raw, name) = path.into_inner();
+    let kind: ProfileKind = match kind_raw.parse() {
+        Ok(k) => k,
+        Err(e) => return profile_error_response(e),
+    };
+    match kind {
+        ProfileKind::Auth => match data.profiles.get_auth_masked(Some(&env), &name) {
+            Ok(view) => HttpResponse::Ok().json(view),
+            Err(e) => profile_error_response(e),
+        },
+        ProfileKind::Tls => match data.profiles.get_tls_masked(Some(&env), &name) {
+            Ok(view) => HttpResponse::Ok().json(view),
+            Err(e) => profile_error_response(e),
+        },
+        ProfileKind::Connections => match data.profiles.get_connection_masked(Some(&env), &name) {
+            Ok(view) => HttpResponse::Ok().json(view),
+            Err(e) => profile_error_response(e),
+        },
+    }
+}
+
+#[put("/api/v1/environments/{env}/{kind}/{name}")]
+async fn update_profile_in_env(
+    data: web::Data<AppState>,
+    path: web::Path<(String, String, String)>,
+    mut body: web::Json<serde_json::Value>,
+) -> impl Responder {
+    let (env, kind_raw, name) = path.into_inner();
+    let kind: ProfileKind = match kind_raw.parse() {
+        Ok(k) => k,
+        Err(e) => return profile_error_response(e),
+    };
+    strip_profile_envelope_fields(&mut body);
+
+    match kind {
+        ProfileKind::Auth => match serde_json::from_value::<AuthProfile>(body.into_inner()) {
+            Ok(spec) => match data.profiles.update_auth(Some(&env), &name, spec) {
+                Ok(view) => HttpResponse::Ok().json(view),
+                Err(e) => profile_error_response(e),
+            },
+            Err(e) => HttpResponse::UnprocessableEntity().json(serde_json::json!({
+                "error": format!("Invalid auth profile payload: {}", e),
+                "code": "invalid_payload"
+            })),
+        },
+        ProfileKind::Tls => match serde_json::from_value::<TlsProfile>(body.into_inner()) {
+            Ok(spec) => match data.profiles.update_tls(Some(&env), &name, spec) {
+                Ok(view) => HttpResponse::Ok().json(view),
+                Err(e) => profile_error_response(e),
+            },
+            Err(e) => HttpResponse::UnprocessableEntity().json(serde_json::json!({
+                "error": format!("Invalid TLS profile payload: {}", e),
+                "code": "invalid_payload"
+            })),
+        },
+        ProfileKind::Connections => {
+            match serde_json::from_value::<ConnectionProfile>(body.into_inner()) {
+                Ok(spec) => match data.profiles.update_connection(Some(&env), &name, spec) {
+                    Ok(view) => HttpResponse::Ok().json(view),
+                    Err(e) => profile_error_response(e),
+                },
+                Err(e) => HttpResponse::UnprocessableEntity().json(serde_json::json!({
+                    "error": format!("Invalid connection profile payload: {}", e),
+                    "code": "invalid_payload"
+                })),
+            }
+        }
+    }
+}
+
+#[delete("/api/v1/environments/{env}/{kind}/{name}")]
+async fn delete_profile_in_env(
+    data: web::Data<AppState>,
+    path: web::Path<(String, String, String)>,
+    query: web::Query<DeleteProfileQuery>,
+) -> impl Responder {
+    let (env, kind_raw, name) = path.into_inner();
+    let kind: ProfileKind = match kind_raw.parse() {
+        Ok(k) => k,
+        Err(e) => return profile_error_response(e),
+    };
+    let force = query.force.unwrap_or(false);
+    match data.profiles.delete(Some(&env), kind, &name, force) {
+        Ok(()) => HttpResponse::Ok().json(serde_json::json!({
+            "deleted": true,
+            "env": env,
+            "kind": kind.as_str(),
+            "name": name
+        })),
+        Err(e) => profile_error_response(e),
+    }
+}
+
+#[post("/api/v1/profiles/validate-tls")]
+async fn validate_tls_profile_endpoint(body: web::Json<TlsProfile>) -> impl Responder {
+    match body.into_inner().validate() {
+        Ok(meta) => HttpResponse::Ok().json(serde_json::json!({
+            "valid": true,
+            "metadata": meta
+        })),
+        Err(e) => HttpResponse::UnprocessableEntity().json(serde_json::json!({
+            "valid": false,
+            "error": e.to_string(),
+            "code": "tls_validation_error"
+        })),
+    }
+}
+
 pub fn configure_api_routes(cfg: &mut web::ServiceConfig) {
     cfg.service(submit_run)
         .service(list_runs)
@@ -734,5 +1044,12 @@ pub fn configure_api_routes(cfg: &mut web::ServiceConfig) {
         .service(get_run_results)
         .service(get_run_summary)
         .service(cancel_run)
-        .service(get_metrics_history);
+        .service(get_metrics_history)
+        .service(list_environments)
+        .service(list_profiles_in_env)
+        .service(create_profile_in_env)
+        .service(get_profile_in_env)
+        .service(update_profile_in_env)
+        .service(delete_profile_in_env)
+        .service(validate_tls_profile_endpoint);
 }

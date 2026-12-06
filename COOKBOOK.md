@@ -1,7 +1,7 @@
 # <img src="./evento-asset-library/assets/icons/adaptive/yaml-dsl.svg" width="26" height="26" alt="eDSL Cookbook" /> evento eDSL Cookbook
 
 > **Audience:** Autonomous AI Agents (via MCP / CLI / REST) and Software / QA / SRE Engineers.  
-> **Status:** Complete Verified Library — **All 9 Chapters Verified (Iterations 1–10)** (`80` Verified Runnable Recipes + `1` Module Schema Fixture + `5` Negative Compile/Schema Fixtures across Chapters 1–9).  
+> **Status:** Complete Verified Library — **All 10 Chapters Verified (Iterations 1–11)** (`86` Verified Runnable Recipes + `1` Module Schema Fixture + `5` Negative Compile/Schema Fixtures + `1` Profiles Reference across Chapters 1–10).  
 > **Companion Reference:** [DSL_SPECIFICATION.md](./DSL_SPECIFICATION.md)  
 > **Automated Harness:** [`tests/cookbook_test.rs`](./tests/cookbook_test.rs)
 
@@ -50,6 +50,7 @@ Before authoring or modifying any eDSL plan, verify these high-impact rules:
 | 8 | **Mock vs Script steps** | Under `mock_strategy: required`, network/protocol steps MUST have a `mock:` block; pure `protocol: script` steps and `delay` steps are exempt. `mock.behavior.latency` accepts a string (`"20ms"`) or `{ distribution, ... }`. |
 | 9 | **Duration vs Timeout** | `config.duration` is steady-state load looping; `config.timeout` is the hard wall-clock ceiling. If both are set, `timeout` MUST be `>= ramp_up + duration`. |
 | 10 | **Validate before running** | Always run `evento validate --plan <file>` (or MCP `validate_dsl`) before `evento run` / `run_test` to catch schema, regex, and graph errors in milliseconds. |
+| 11 | **Validate profiles & TLS before running** | When scripts use `connection`, `auth_profile`, or `tls_profile`, pass `--profiles <file> --env <env>` (or configure server Sled profiles) and verify certs with `evento profiles validate-tls`. |
 
 ---
 
@@ -186,6 +187,18 @@ Before authoring or modifying any eDSL plan, verify these high-impact rules:
 | `9.A4` | Invalid Regex Syntax in `validate` | Compile-time regex check | [`04_invalid_validate_regex.yaml`](./cookbook/negative_fixtures/04_invalid_validate_regex.yaml) | `Verified-Reject` |
 | `9.A5` | Dangling `on_failure` Graph Target | Missing target step error | [`05_dangling_on_failure_target.yaml`](./cookbook/negative_fixtures/05_dangling_on_failure_target.yaml) | `Verified-Reject` |
 
+### [Chapter 10 — Environment-Namespaced Auth, TLS & Connection Profiles](./docs/cookbook/10_profiles_auth_and_tls.md) *(6/6 Verified + 1 Reference)*
+
+| ID | Recipe | Features Combined | YAML Fixture | Status |
+|----|--------|-------------------|--------------|--------|
+| `10.1` | Environment Profile + OAuth2 Single-Flight + Relative Path | `config.env`, `config.connection`, `step.path`, `oauth2_client_credentials`, `PoolManager` | [`01_env_profile_http_oauth_and_path.yaml`](./cookbook/recipes/10_profiles/01_env_profile_http_oauth_and_path.yaml) | `Verified` |
+| `10.2` | Step `auth_profile` Override & Secret Redaction | `config.connection` + `step.auth_profile` override (`api_key`), `[REDACTED]` telemetry | [`02_profile_override_and_mtls.yaml`](./cookbook/recipes/10_profiles/02_profile_override_and_mtls.yaml) | `Verified` |
+| `10.3` | Multi-Environment Switching (`dev` / `stage`) + `default` Fallback | Environment-agnostic YAML, `client_secret_basic` vs `client_secret_post`, `(env -> default)` fallback | [`03_multi_env_dev_stage_switching.yaml`](./cookbook/recipes/10_profiles/03_multi_env_dev_stage_switching.yaml) | `Verified` |
+| `10.4` | Custom `token_endpoint` Issuer + Single-Flight `401` Refresh | `type: token_endpoint` (`token_json_path`), HTTP `401` auto-invalidation & retry | [`04_custom_token_endpoint_and_401_refresh.yaml`](./cookbook/recipes/10_profiles/04_custom_token_endpoint_and_401_refresh.yaml) | `Verified` |
+| `10.5` | HTTP Semaphore Pool Cap & Per-VU Cookie Isolation | `pool.max_connections: 2`, `cookie_mode: per_vu`, 6-VU session isolation | [`05_http_pool_cap_and_cookie_isolation.yaml`](./cookbook/recipes/10_profiles/05_http_pool_cap_and_cookie_isolation.yaml) | `Verified` |
+| `10.6` | PostgreSQL Connection Profile (`credentials` + Capped `PgPool`) | `protocol: postgres`, `connection: analytics_pg`, deterministic offline mock fallback | [`06_profile_driven_postgres_and_data_source.yaml`](./cookbook/recipes/10_profiles/06_profile_driven_postgres_and_data_source.yaml) | `Verified` |
+| `10.P` | Enterprise Multi-Environment `profiles.yaml` Reference | `environments.{default,dev,stage}`, all 6 auth types, `tls_profiles`, all 6 protocols | [`profiles.sample.yml`](./cookbook/data/profiles.sample.yml) | `Reference` |
+
 ---
 
 ## How to Validate & Execute Recipes
@@ -200,10 +213,16 @@ evento run --plan cookbook/recipes/01_http/01_basic_http_get.yaml --format json
 
 # 3. Enforce strict unresolved-variable checks from CLI
 evento run --plan cookbook/recipes/01_http/01_basic_http_get.yaml --strict-vars --format json
+
+# 4. Validate TLS certs/keys and run environment-namespaced profile plans
+evento profiles validate-tls --ca-cert certs/ca.crt --client-cert certs/client.crt --client-key certs/client.key
+evento validate --profiles cookbook/data/profiles.sample.yml --env dev --plan cookbook/recipes/10_profiles/03_multi_env_dev_stage_switching.yaml
+evento run --profiles cookbook/data/profiles.sample.yml --env stage --plan cookbook/recipes/10_profiles/03_multi_env_dev_stage_switching.yaml
 ```
 
 ### AI Agent MCP Workflow
-1. Call `validate_dsl` with the generated YAML.
-2. If `unknown_keys` or compiler errors are returned, fix them using the structured diagnostics.
-3. Call `run_test` (with `strict_variables: true` recommended for deterministic agent runs).
-4. Call `get_run_results` and inspect `status`, `context_before`, `context_after`, `custom_metrics`, and `business_rules`.
+1. Optionally inspect or configure target profiles via `list_profiles`, `create_profile`, and `validate_tls_profile`.
+2. Call `validate_dsl` with the generated YAML (and optional `env`).
+3. If `unknown_keys`, profile, or compiler errors are returned, fix them using the structured diagnostics.
+4. Call `run_test` (with `strict_variables: true` recommended and optional `env` override).
+5. Call `get_run_results` and inspect `status`, `context_before`, `context_after`, `custom_metrics`, and `business_rules`.

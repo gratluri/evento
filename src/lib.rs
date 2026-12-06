@@ -4,6 +4,7 @@ pub mod dsl;
 pub mod engine;
 pub mod mcp;
 pub mod metrics;
+pub mod profiles;
 pub mod protocols;
 pub mod simulator;
 pub mod telemetry;

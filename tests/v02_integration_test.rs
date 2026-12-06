@@ -258,6 +258,7 @@ scenario:
 async fn test_mcp_backend_full_agent_workflow() {
     let (store, _tmp) = make_temp_store();
     let backend = McpBackend::Embedded {
+        profiles: Arc::new(evento::profiles::SledProfileStore::new(store.clone()).unwrap()),
         sled: store,
         postgres: Arc::new(RwLock::new(None)),
         limiter: Arc::new(RunLimiter::new(4, 50)),
@@ -3781,6 +3782,7 @@ scenario:
     let (store, _tmp) = make_temp_store();
     let backend = McpBackend::Embedded {
         sled: store.clone(),
+        profiles: Arc::new(evento::profiles::SledProfileStore::new(store.clone()).unwrap()),
         postgres: Arc::new(RwLock::new(None)),
         limiter: Arc::new(RunLimiter::new(10, 100)),
     };
@@ -4916,6 +4918,7 @@ scenario:
     // 4. MCP run_test strict_variables: true overrides YAML omitting strict_variables
     let (store_mcp, _tmp_mcp) = make_temp_store();
     let backend = McpBackend::Embedded {
+        profiles: Arc::new(evento::profiles::SledProfileStore::new(store_mcp.clone()).unwrap()),
         sled: store_mcp,
         postgres: Arc::new(RwLock::new(None)),
         limiter: Arc::new(RunLimiter::new(10, 100)),

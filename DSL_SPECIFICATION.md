@@ -30,6 +30,7 @@ The evento Domain-Specific Language (eDSL) provides a declarative, extensible, a
   - [3.5 HTTP Error Handling, Variable Strictness & Tracing Controls](#35-http-error-handling-variable-strictness--tracing-controls) *(Implemented)*
   - [3.6 gRPC Defaults (`config.grpc`)](#36-grpc-defaults-configgrpc) *(Implemented)*
   - [3.7 LDAP Defaults (`config.ldap`)](#37-ldap-defaults-configldap) *(Implemented)*
+  - [3.8 Environment-Namespaced Auth, TLS & Connection Profiles](#38-environment-namespaced-auth-tls--connection-profiles) *(Implemented)*
 - [4. Data Sources and Generation](#4-data-sources-and-generation) *(Implemented)*
   - [4.1 The Faker Integration (`$faker.*`)](#41-the-faker-integration-faker)
   - [4.2 Database and External File Feeds](#42-database-and-external-file-feeds)
@@ -291,6 +292,41 @@ CAUTION: Never enable `no_tls_verify: true` outside isolated local proxy or cont
 *   **Precedence & Env Fallbacks:** Resolution order per step is step (`endpoint` / `connection` / `ldap.*`) -> `config.ldap.*` -> environment variables (`LDAP_URL`, `LDAP_BIND_DN`, `LDAP_BIND_PASSWORD`, `LDAP_BASE_DN`, `LDAP_POOL_SIZE`, `LDAP_TIMEOUT_SECS`, `LDAP_TLS_NO_VERIFY`, `LDAP_STARTTLS`).
 *   **No-op Target:** Setting `endpoint` to `noop`, `ldap://noop`, `ldaps://noop`, or `noop://ldap` executes the LDAP step locally without opening a socket, returning `status_code: 0`.
 
+### 3.8 Environment-Namespaced Auth, TLS & Connection Profiles
+
+Reusable credentials, TLS/mTLS certificates, and protocol connection pools MAY be defined centrally in `~/.evento/profiles.yaml`, `--profiles <file>`, Sled (`evento profiles ...`), REST API (`/api/v1/environments/...`), MCP tools, or the Admin UI under named **Environment** namespaces (`default`, `dev`, `stage`, `prod`, etc.). Resolution checks `(env, name)` first and falls back to `("default", name)`.
+
+*   **Plan-Level Controls (`config`):**
+    *   `env` (optional string, default `"default"`): Active environment namespace; overridable via CLI `--env <name>`, REST `POST /api/v1/tests/run` (`env`), Replay (`config.env`), and MCP `run_test`/`validate_dsl`.
+    *   `connection` (optional string): Default named connection profile applied to steps unless overridden.
+    *   `auth_profile` (optional string): Default named auth profile applied to steps unless overridden.
+    *   `tls_profile` (optional string): Default named TLS profile applied to steps unless overridden.
+*   **Step-Level Controls:**
+    *   `connection` (optional string): Named connection profile (or raw inline URI for legacy plans).
+    *   `path` (optional string): Relative HTTP path joined onto `connection.base_url`.
+    *   `auth_profile` (optional string): Named auth profile override for this step.
+    *   `tls_profile` (optional string): Named TLS profile override for this step.
+*   **Override Precedence:** `Step inline > Step profile ref > Connection inline/ref > Plan config default`.
+*   **Mutual Exclusion:** A `connection` MUST NOT specify both `auth_profile` and inline `auth`, nor both `tls_profile` and inline `tls`. A `tls_profile` MUST NOT specify both `*_path` and `*_pem` for the same certificate/key slot, nor partial mTLS (`client_cert` without `client_key`).
+*   **Auth Profile Types (`auth_profiles`):** `bearer`, `basic`, `api_key` (`header` XOR `query_param`, optional `prefix`), `credentials`, `oauth2_client_credentials` (`client_secret_basic` | `client_secret_post`, proactive refresh, optional `tls_profile`, `retry_on_401`), and generic `token_endpoint` (custom HTTP login + `token_json_path`). Dynamic token issuers share a worker-wide single-flight `OAuthTokenCache` across all VUs.
+*   **Worker-Shared Pooling (`PoolManager`):** Protocol clients share run-scoped pools (`max_connections`, `acquire_timeout`, `idle_timeout`, `max_idle_per_host`, HTTP `cookie_mode: per_vu | none`, gRPC `channels`) keyed by `(env, connection_name, profile_version)`.
+*   **Strict Pre-Run Validation:** Unknown `connection`, `auth_profile`, or `tls_profile` references fail loudly before launching VUs.
+
+```yaml
+test: orders.profile_driven
+config:
+  env: dev
+  connection: orders_api
+  virtual_users: 20
+scenario:
+  - name: list_orders
+    protocol: https
+    path: /v1/orders
+    method: GET
+    validate:
+      - response.status == 200
+```
+
 ## 4. Data Sources and Generation
 
 Robust enterprise testing requires realistic data distributions, spanning synthetic mock data and genuine subsets of production data. 
@@ -317,7 +353,7 @@ data_sources:
 ```
 
 *   `source` (enum): Specifies the feed type (`database`, `csv`, `json`).
-*   `connection`: URI string pointing to the Postgres data source (supports `${ENV_VAR}` interpolation).
+*   `connection`: URI string pointing to the Postgres data source (supports `${ENV_VAR}` interpolation) OR the name of a `postgres` connection profile in the active environment (§3.8).
 *   `query` or `path`: SQL query string or file path (supports `${ENV_VAR}` interpolation).
 *   `sampling`: Determines how records are handed out per VU iteration (`sequential` default, `random`, or `shuffle`; `sequential` and `shuffle` wrap around cleanly on dataset exhaustion, re-shuffling each cycle).
 *   **Namespaced Variable Seeding & Redaction:** Each VU draws a fresh row on iteration `0` and at every subsequent iteration boundary into namespaced context variables `<name>.<column>` and `<name>` (full JSON row string). Both namespaced sensitive keys (e.g., `customers.password`) and nested sensitive JSON keys inside `<name>` are automatically redacted as `"[REDACTED]"` in traces and `context_before`/`context_after` snapshots (which power the Admin UI `Initial VU Variables` panel).
@@ -540,13 +576,16 @@ One of the defining features of eDSL is its multi-protocol abstraction. The `pro
 The foundational protocol for REST and web interactions.
 
 *   `endpoint`: The URL path or full URL.
+*   `path`: Relative path joined onto `connection.base_url` when using a named HTTP connection profile (§3.8).
+*   `connection`: Named HTTP connection profile (§3.8).
+*   `auth_profile` / `tls_profile`: Named auth and TLS profile overrides (§3.8).
 *   `method`: GET, POST, PUT, DELETE, PATCH (Default: GET).
 *   `headers`: Dictionary of HTTP headers.
 *   `params` (alias `query_params`): Dictionary of URL query parameters appended and URL-encoded onto `endpoint`.
 *   `body`: The payload (JSON, XML, plaintext).
 *   `expected_status`: Expected HTTP status code (e.g., `404`) or list of allowed codes (e.g., `[400, 404]`). Overrides the default `>= 400` error check and fails if the received status does not match.
 *   `fail_on_http_error` (boolean): Step-level override of `config.fail_on_http_error` (`true` by default). Set `false` to allow `4xx`/`5xx` responses to pass to `extract` and downstream script steps.
-*   `auth` (`OAuth2`, `mTLS`): `[PLANNED / NOT YET IMPLEMENTED]` — pass `Authorization` headers explicitly in `headers` today (values are automatically redacted as `"[REDACTED]"` in traces).
+*   `auth` (`OAuth2`, `mTLS`): Supported via centralized `auth_profiles` and `tls_profiles` (§3.8) with single-flight token caching and 401 refresh, or via explicit `Authorization` headers (automatically redacted as `"[REDACTED]"` in traces).
 
 ### 7.2 Kafka (Publishing and Observing)
 
@@ -1219,7 +1258,7 @@ Due to the powerful nature of eDSL (capable of arbitrary code execution via scri
 
 ### 13.1 Secrets Management
 
-eDSL files MUST NOT contain hardcoded credentials. The engine MUST evaluate environment variables transparently within context strings using the standard `${ENV_VAR}` syntax.
+eDSL files MUST NOT contain hardcoded credentials. The engine evaluates environment variables within context strings using `${ENV_VAR}` syntax, and named profiles (§3.8) support `env://VAR_NAME` / `${VAR_NAME}` secret references via a pluggable `SecretResolver`. When stored in Sled, sensitive profile fields (`token`, `password`, `client_secret`, `key`, `client_key_pem`) are encrypted at rest with AES-256-GCM (`enc:v1:...` envelopes using `EVENTO_MASTER_KEY` or a `0600` `<data_dir>/master.key`), masked as `"[REDACTED]"` on REST/MCP/UI reads, and never written in plaintext into `run:<id>:yaml` or step traces.
 
 ```yaml
 headers:

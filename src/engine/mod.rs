@@ -5,6 +5,7 @@ pub mod data_source;
 pub mod grpc;
 pub mod ldap;
 pub mod manager;
+pub mod pool;
 pub mod protocol;
 pub mod runner;
 pub mod state;

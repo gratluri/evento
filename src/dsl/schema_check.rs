@@ -83,6 +83,10 @@ const TEST_PLAN_KEYS: &[&str] = &[
 const METADATA_KEYS: &[&str] = &["author", "created", "tags"];
 
 const CONFIG_KEYS: &[&str] = &[
+    "env",
+    "connection",
+    "auth_profile",
+    "tls_profile",
     "mode",
     "source",
     "speed",
@@ -143,6 +147,9 @@ const STEP_KEYS: &[&str] = &[
     "description",
     "protocol",
     "endpoint",
+    "path",
+    "auth_profile",
+    "tls_profile",
     "method",
     "headers",
     "params",
@@ -191,6 +198,10 @@ const STEP_KEYS: &[&str] = &[
 const INLINE_STEP_BODY_KEYS: &[&str] = &[
     "protocol",
     "endpoint",
+    "path",
+    "connection",
+    "auth_profile",
+    "tls_profile",
     "method",
     "headers",
     "params",

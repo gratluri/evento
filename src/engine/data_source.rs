@@ -279,6 +279,16 @@ impl DataSourceRegistry {
 
     /// Loads and validates all configured `data_sources` before spawning VUs, optionally enforcing strict variables.
     pub async fn load_all_with_strict(defs: &[DataSource], strict_variables: bool) -> Result<Self> {
+        Self::load_all_with_options(defs, strict_variables, "default", None).await
+    }
+
+    /// Loads and validates all configured `data_sources`, resolving named Postgres connection profiles when `pool_manager` is supplied.
+    pub async fn load_all_with_options(
+        defs: &[DataSource],
+        strict_variables: bool,
+        env: &str,
+        pool_manager: Option<&crate::engine::pool::PoolManager>,
+    ) -> Result<Self> {
         validate_data_sources(defs)?;
         let env_ctx = VuContext::new("data-source-loader".to_string(), 0);
         let mut sources = Vec::with_capacity(defs.len());
@@ -336,9 +346,11 @@ impl DataSourceRegistry {
                             raw_query,
                             strict_variables,
                         )?;
-                        load_postgres_rows(&conn, &query).await.with_context(|| {
-                            format!("Failed to load database data_source '{}'", name)
-                        })?
+                        load_postgres_rows(&conn, &query, env, pool_manager)
+                            .await
+                            .with_context(|| {
+                                format!("Failed to load database data_source '{}'", name)
+                            })?
                     }
                     other => bail!("Unsupported source '{}' on data_source '{}'", other, name),
                 };
@@ -709,18 +721,69 @@ pub fn parse_json_rows(content: &str) -> Result<Vec<DataRow>> {
     }
 }
 
-async fn load_postgres_rows(connection: &str, query: &str) -> Result<Vec<DataRow>> {
+async fn load_postgres_rows(
+    connection: &str,
+    query: &str,
+    env: &str,
+    pool_manager: Option<&crate::engine::pool::PoolManager>,
+) -> Result<Vec<DataRow>> {
     use sqlx::{Column as _, Row as _};
 
-    let pool = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(2)
-        .acquire_timeout(Duration::from_secs(5))
-        .connect(connection)
-        .await
-        .with_context(|| "Failed to connect to Postgres data source")?;
+    let (pool, close_after) = if let Some(pm) = pool_manager
+        && let Some(conn_prof) = pm.registry.resolve_connection(env, connection)?
+    {
+        if conn_prof.spec.protocol != crate::profiles::ConnectionProtocol::Postgres {
+            bail!(
+                "Database data_source connection profile '{}' uses protocol '{}', expected 'postgres'",
+                connection,
+                conn_prof.spec.protocol.as_str()
+            );
+        }
+        let auth = if let Some(inline_auth) = &conn_prof.spec.auth {
+            Some(crate::engine::pool::ResolvedAuthSource::Inline {
+                env: conn_prof.env.clone(),
+                key: format!("conn:{}", conn_prof.name),
+                version: conn_prof.version,
+                auth: inline_auth.clone(),
+            })
+        } else if let Some(auth_name) = conn_prof.spec.auth_profile.as_deref() {
+            pm.registry
+                .resolve_auth(env, auth_name)?
+                .map(crate::engine::pool::ResolvedAuthSource::Profile)
+        } else {
+            None
+        };
+        let tls = if let Some(inline_tls) = &conn_prof.spec.tls {
+            Some(crate::profiles::StoredProfile {
+                name: format!("conn:{}", conn_prof.name),
+                env: conn_prof.env.clone(),
+                version: conn_prof.version,
+                updated_at: conn_prof.updated_at,
+                spec: inline_tls.clone(),
+            })
+        } else if let Some(tls_name) = conn_prof.spec.tls_profile.as_deref() {
+            pm.registry.resolve_tls(env, tls_name)?
+        } else {
+            None
+        };
+        let p = pm
+            .get_postgres_pool(Some(&conn_prof), None, auth.as_ref(), tls.as_ref())
+            .await?;
+        (p, false)
+    } else {
+        let p = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(2)
+            .acquire_timeout(Duration::from_secs(5))
+            .connect(connection)
+            .await
+            .with_context(|| "Failed to connect to Postgres data source")?;
+        (p, true)
+    };
 
     let rows_res = sqlx::query(query).fetch_all(&pool).await;
-    pool.close().await;
+    if close_after {
+        pool.close().await;
+    }
     let pg_rows = rows_res.with_context(|| "Failed to execute Postgres data source query")?;
 
     if pg_rows.is_empty() {

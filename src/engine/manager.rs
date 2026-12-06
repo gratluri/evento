@@ -1,4 +1,5 @@
 use crate::engine::data_source::DataSourceRegistry;
+use crate::engine::pool::{PoolManager, PoolScope};
 use crate::engine::state::{
     CompiledRampUp, ExecutionPlan, RampUpStrategy, ResourceUsageStats, RunOperationalStats,
     RunState, StepResult, StepStatus, VuStats,
@@ -8,6 +9,7 @@ use crate::engine::storage::postgres_store::PostgresStore;
 use crate::engine::storage::sled_store::SledStore;
 use crate::engine::worker::VuWorker;
 use crate::metrics::{evaluate_business_rules, summarize_results_with_meta};
+use crate::profiles::{ProfileRegistry, SledProfileStore};
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use std::collections::HashMap;
@@ -23,6 +25,7 @@ pub struct RunManager {
     pub plan: Arc<ExecutionPlan>,
     pub store: Arc<SledStore>,
     pub postgres: Option<Arc<PostgresStore>>,
+    pub profiles: Option<Arc<ProfileRegistry>>,
 }
 
 struct VuRunOutcome {
@@ -216,6 +219,7 @@ impl RunManager {
             plan: Arc::new(plan),
             store,
             postgres: None,
+            profiles: None,
         }
     }
 
@@ -228,7 +232,64 @@ impl RunManager {
             plan: Arc::new(plan),
             store,
             postgres,
+            profiles: None,
         }
+    }
+
+    /// Attaches an explicit [`ProfileRegistry`] (with optional CLI/file overlay) for profile resolution.
+    #[must_use]
+    pub fn with_profiles(mut self, profiles: Arc<ProfileRegistry>) -> Self {
+        self.profiles = Some(profiles);
+        self
+    }
+
+    async fn record_startup_failure(
+        &self,
+        sampler: ResourceSamplerHandle,
+        run_started_at: DateTime<Utc>,
+        run_instant: Instant,
+        reason: String,
+    ) -> Result<()> {
+        let resources = sampler.stop().await;
+        let run_id = &self.plan.run_id;
+        let vus = self.plan.config.virtual_users;
+        let parsed_run_uuid = Uuid::parse_str(run_id).ok();
+
+        let failed_state = serde_json::to_string(&RunState::Failed(reason.clone()))?;
+        self.store.set_run_state(run_id, &failed_state)?;
+
+        let run_completed_at = Utc::now();
+        let run_elapsed_ms = run_instant.elapsed().as_millis() as u64;
+        let vu_stats = (0..vus)
+            .map(|vu_id| VuStats {
+                vu_id,
+                state: "Failed".to_string(),
+                started_at: run_started_at,
+                completed_at: Some(run_completed_at),
+                elapsed_ms: run_elapsed_ms,
+                steps_passed: 0,
+                steps_failed: 0,
+                avg_latency_ms: 0.0,
+            })
+            .collect();
+        let final_meta = RunOperationalStats {
+            started_at: run_started_at,
+            completed_at: Some(run_completed_at),
+            elapsed_ms: run_elapsed_ms,
+            resources,
+            vu_stats,
+            business_rules: Vec::new(),
+            replayed_from_run_id: self.plan.metadata.replayed_from_run_id.clone(),
+        };
+        if let Ok(meta_json) = serde_json::to_string(&final_meta) {
+            let _ = self.store.set_run_meta(run_id, &meta_json);
+        }
+        if let (Some(pg), Some(uid)) = (&self.postgres, parsed_run_uuid) {
+            let _ = pg
+                .update_run_status(uid, &format!("Failed: {}", reason))
+                .await;
+        }
+        Ok(())
     }
 
     /// Spawns all virtual users and orchestrates the run
@@ -307,55 +368,68 @@ impl RunManager {
             );
         }
 
+        // 1a. Resolve profile registry and fail loudly if any profile reference is missing
+        let profile_registry = match &self.profiles {
+            Some(reg) => Arc::clone(reg),
+            None => match SledProfileStore::new(Arc::clone(&self.store)) {
+                Ok(sled_profiles) => {
+                    Arc::new(ProfileRegistry::new(Some(Arc::new(sled_profiles)), None))
+                }
+                Err(e) => {
+                    return self
+                        .record_startup_failure(
+                            sampler,
+                            run_started_at,
+                            run_instant,
+                            format!("Failed to initialize profile store: {e}"),
+                        )
+                        .await;
+                }
+            },
+        };
+
+        if let Err(e) =
+            crate::engine::compiler::validate_profile_references(&self.plan, &profile_registry)
+        {
+            return self
+                .record_startup_failure(
+                    sampler,
+                    run_started_at,
+                    run_instant,
+                    format!("Invalid profile reference: {e:#}"),
+                )
+                .await;
+        }
+
+        let pool_manager = Arc::new(PoolManager::new(
+            PoolScope::PerRun,
+            self.plan.config.env.clone(),
+            Arc::clone(&profile_registry),
+        ));
+
         // 1b. Load external and synthetic data sources before launching VUs
         let data_sources = if self.plan.data_sources.is_empty() {
             None
         } else {
-            match DataSourceRegistry::load_all_with_strict(
+            match DataSourceRegistry::load_all_with_options(
                 &self.plan.data_sources,
                 self.plan.config.strict_variables,
+                &self.plan.config.env,
+                Some(pool_manager.as_ref()),
             )
             .await
             {
                 Ok(registry) => Some(Arc::new(registry)),
                 Err(e) => {
-                    let resources = sampler.stop().await;
-                    let reason = format!("Failed to load data sources: {:#}", e);
-                    let failed_state = serde_json::to_string(&RunState::Failed(reason.clone()))?;
-                    self.store.set_run_state(&run_id, &failed_state)?;
-
-                    let run_completed_at = Utc::now();
-                    let run_elapsed_ms = run_instant.elapsed().as_millis() as u64;
-                    let vu_stats = (0..vus)
-                        .map(|vu_id| VuStats {
-                            vu_id,
-                            state: "Failed".to_string(),
-                            started_at: run_started_at,
-                            completed_at: Some(run_completed_at),
-                            elapsed_ms: run_elapsed_ms,
-                            steps_passed: 0,
-                            steps_failed: 0,
-                            avg_latency_ms: 0.0,
-                        })
-                        .collect();
-                    let final_meta = RunOperationalStats {
-                        started_at: run_started_at,
-                        completed_at: Some(run_completed_at),
-                        elapsed_ms: run_elapsed_ms,
-                        resources,
-                        vu_stats,
-                        business_rules: Vec::new(),
-                        replayed_from_run_id: self.plan.metadata.replayed_from_run_id.clone(),
-                    };
-                    if let Ok(meta_json) = serde_json::to_string(&final_meta) {
-                        let _ = self.store.set_run_meta(&run_id, &meta_json);
-                    }
-                    if let (Some(pg), Some(uid)) = (&self.postgres, parsed_run_uuid) {
-                        let _ = pg
-                            .update_run_status(uid, &format!("Failed: {}", reason))
-                            .await;
-                    }
-                    return Ok(());
+                    pool_manager.shutdown().await;
+                    return self
+                        .record_startup_failure(
+                            sampler,
+                            run_started_at,
+                            run_instant,
+                            format!("Failed to load data sources: {:#}", e),
+                        )
+                        .await;
                 }
             }
         };
@@ -382,6 +456,7 @@ impl RunManager {
             let plan_clone = self.plan.clone();
             let store_clone = self.store.clone();
             let data_sources_clone = data_sources.clone();
+            let pool_manager_clone = pool_manager.clone();
             let parent_span = tracing::Span::current();
             let start_delay =
                 compute_vu_start_delay(vu_id, vus, plan_clone.config.ramp_up.as_ref());
@@ -424,7 +499,8 @@ impl RunManager {
                     let vu_instant = Instant::now();
                     let mut worker =
                         VuWorker::with_deadline(vu_id, plan_clone, store_clone, run_deadline)
-                            .with_data_sources(data_sources_clone);
+                            .with_data_sources(data_sources_clone)
+                            .with_pool_manager(Some(pool_manager_clone));
 
                     let timeout_duration = hard_timeout_deadline
                         .saturating_duration_since(tokio::time::Instant::now());
@@ -515,6 +591,7 @@ impl RunManager {
         }
 
         let resources = sampler.stop().await;
+        pool_manager.shutdown().await;
 
         // 4. Aggregate step results & evaluate end-of-run business rules
         let current_state = self.store.get_run_state(&run_id)?;

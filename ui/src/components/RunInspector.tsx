@@ -234,8 +234,14 @@ export function RunInspector({
                 )}
               </Button>
             </div>
-            <p id="inspector-subtitle" className="text-xs text-muted-foreground truncate">
-              Namespace: <span className="font-medium text-foreground">{run.plan?.namespace ?? 'unknown'}</span>
+            <p id="inspector-subtitle" className="text-xs text-muted-foreground truncate flex items-center gap-2">
+              <span>
+                Namespace:{' '}
+                <span className="font-medium text-foreground">{run.plan?.namespace ?? 'unknown'}</span>
+              </span>
+              <Badge variant="outline" className="h-5 text-[10px] font-mono">
+                env: {run.plan?.config?.env ?? 'default'}
+              </Badge>
             </p>
             <p id="inspector-time" className="text-xs text-muted-foreground">
               Submitted: {formatTimestamp(run.plan?.metadata?.submitted_at)} · Result:{' '}

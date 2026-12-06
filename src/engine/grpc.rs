@@ -49,10 +49,18 @@ pub struct GrpcExecutor;
 impl ProtocolExecutor for GrpcExecutor {
     #[tracing::instrument(level = "debug", name = "evento.protocol.grpc", skip_all, fields(step_name = %step.name))]
     async fn execute(&self, step: &Step, ctx: &mut VuContext) -> Result<ProtocolResponse> {
+        let pm_opt = ctx.pool_manager.clone();
+        let eff_opt = match &pm_opt {
+            Some(pm) => Some(pm.resolve_step_profiles(step, &ctx.profile_defaults)?),
+            None => None,
+        };
+        let conn_prof = eff_opt.as_ref().and_then(|e| e.connection.as_ref());
+
         let grpc_defaults = ctx.grpc_defaults.clone();
         let raw_endpoint = step
             .endpoint
             .as_deref()
+            .or_else(|| conn_prof.and_then(|c| c.spec.endpoint.as_deref()))
             .or(step.connection.as_deref())
             .or_else(|| grpc_defaults.as_ref().and_then(|g| g.endpoint.as_deref()))
             .ok_or_else(|| anyhow!("gRPC step '{}' requires an 'endpoint'", step.name))?;
@@ -65,13 +73,44 @@ impl ProtocolExecutor for GrpcExecutor {
         let service_interpolated = ctx.interpolate(raw_service);
         let (service_name, method_name) = parse_service_method(&service_interpolated)?;
 
-        let effective_tls = step
+        let interpolated_inline_tls = step
             .tls
             .as_ref()
-            .or_else(|| grpc_defaults.as_ref().and_then(|g| g.tls.as_ref()));
+            .or_else(|| grpc_defaults.as_ref().and_then(|g| g.tls.as_ref()))
+            .map(|t| crate::dsl::dsl_parser::GrpcTlsConfig {
+                ca_cert: t.ca_cert.as_deref().map(|v| ctx.interpolate(v)),
+                client_cert: t.client_cert.as_deref().map(|v| ctx.interpolate(v)),
+                client_key: t.client_key.as_deref().map(|v| ctx.interpolate(v)),
+                domain_name: t.domain_name.as_deref().map(|v| ctx.interpolate(v)),
+            });
 
-        let channel = ctx.get_grpc_channel(&endpoint, effective_tls).await?;
-        let pool = resolve_descriptor_pool(step, ctx, &endpoint, &channel, &service_name).await?;
+        let channel = if let Some(pm) = &pm_opt {
+            let tls_prof = if step.tls.is_some() {
+                None
+            } else {
+                eff_opt.as_ref().and_then(|e| e.tls.as_ref())
+            };
+            let pool_cfg = conn_prof.and_then(|c| c.spec.pool.as_ref());
+            pm.get_grpc_channel(
+                &endpoint,
+                tls_prof,
+                interpolated_inline_tls.as_ref(),
+                pool_cfg,
+            )
+            .await?
+        } else {
+            ctx.get_grpc_channel(&endpoint, interpolated_inline_tls.as_ref())
+                .await?
+        };
+        let pool = resolve_descriptor_pool(
+            step,
+            ctx,
+            conn_prof.map(|c| &c.spec),
+            &endpoint,
+            &channel,
+            &service_name,
+        )
+        .await?;
 
         let service_desc = pool
             .get_service_by_name(&service_name)
@@ -121,6 +160,17 @@ impl ProtocolExecutor for GrpcExecutor {
             for (k, v) in default_meta {
                 merged_meta.insert(k.trim().to_ascii_lowercase(), ctx.interpolate(v));
             }
+        }
+        if let Some(conn_meta) = conn_prof.and_then(|c| c.spec.metadata.as_ref()) {
+            for (k, v) in conn_meta {
+                merged_meta.insert(k.trim().to_ascii_lowercase(), ctx.interpolate(v));
+            }
+        }
+        if let (Some(pm), Some(eff)) = (&pm_opt, &eff_opt)
+            && let Some(auth_src) = &eff.auth
+        {
+            let (k, v) = pm.resolve_grpc_auth_header(auth_src, &eff.env).await?;
+            merged_meta.insert(k, v);
         }
         if let Some(step_meta) = step.metadata.as_ref().or(step.headers.as_ref()) {
             for (k, v) in step_meta {
@@ -353,6 +403,7 @@ fn extract_metadata_headers(meta: &tonic::metadata::MetadataMap) -> HashMap<Stri
 async fn resolve_descriptor_pool(
     step: &Step,
     ctx: &VuContext,
+    conn_prof: Option<&crate::profiles::ConnectionProfile>,
     endpoint: &str,
     channel: &Channel,
     service_name: &str,
@@ -361,14 +412,17 @@ async fn resolve_descriptor_pool(
     let effective_descriptor_set = step
         .descriptor_set
         .as_ref()
+        .or_else(|| conn_prof.and_then(|c| c.descriptor_set.as_ref()))
         .or_else(|| defaults.and_then(|d| d.descriptor_set.as_ref()));
     let effective_proto = step
         .proto
         .as_ref()
+        .or_else(|| conn_prof.and_then(|c| c.proto.as_ref()))
         .or_else(|| defaults.and_then(|d| d.proto.as_ref()));
     let effective_includes = step
         .proto_includes
         .as_ref()
+        .or_else(|| conn_prof.and_then(|c| c.proto_includes.as_ref()))
         .or_else(|| defaults.and_then(|d| d.proto_includes.as_ref()));
 
     if let Some(desc_path_raw) = effective_descriptor_set {

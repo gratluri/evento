@@ -1,10 +1,14 @@
 use crate::dsl::dsl_parser::Step;
-use crate::engine::context::VuContext;
+use crate::engine::config::parse_duration;
+use crate::engine::context::{ResettableCookieJar, VuContext};
 pub use crate::engine::grpc::GrpcExecutor;
+use crate::engine::pool::{ResolvedAuthSource, ResolvedHttpAuth};
+use crate::profiles::{AuthProfile, HttpCookieMode};
 use anyhow::Result;
 use async_trait::async_trait;
 use reqwest::Method;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 /// Represents a standardized response from any protocol (HTTP, Kafka, DB, etc.)
 #[derive(Debug, Clone)]
@@ -176,6 +180,96 @@ pub fn build_url_with_params(
     url
 }
 
+/// Joins a connection `base_url` with a relative `path` cleanly.
+fn join_base_and_path(base: &str, path: &str) -> String {
+    if path.starts_with("http://") || path.starts_with("https://") {
+        return path.to_string();
+    }
+    let base_trimmed = base.trim_end_matches('/');
+    let path_trimmed = path.trim();
+    if path_trimmed.is_empty() {
+        base_trimmed.to_string()
+    } else if path_trimmed.starts_with('/') || path_trimmed.starts_with('?') {
+        format!("{base_trimmed}{path_trimmed}")
+    } else {
+        format!("{base_trimmed}/{path_trimmed}")
+    }
+}
+
+fn append_query_param(raw_url: &str, key: &str, val: &str) -> String {
+    if let Ok(mut parsed) = reqwest::Url::parse(raw_url) {
+        parsed.query_pairs_mut().append_pair(key, val);
+        return parsed.to_string();
+    }
+    let sep = if raw_url.contains('?') { '&' } else { '?' };
+    format!("{raw_url}{sep}{key}={val}")
+}
+
+fn build_http_request(
+    client: &reqwest::Client,
+    method: Method,
+    url: &str,
+    step: &Step,
+    conn_headers: Option<&HashMap<String, String>>,
+    auth_header: Option<(&str, &str)>,
+    ctx: &VuContext,
+) -> reqwest::RequestBuilder {
+    let mut request = client.request(method, url);
+
+    let step_has_key = |target: &str| -> bool {
+        step.headers
+            .as_ref()
+            .is_some_and(|hdrs| hdrs.keys().any(|k| k.eq_ignore_ascii_case(target)))
+    };
+    let conn_has_key = |target: &str| -> bool {
+        conn_headers.is_some_and(|hdrs| hdrs.keys().any(|k| k.eq_ignore_ascii_case(target)))
+    };
+
+    for (k, v) in crate::telemetry::current_trace_headers() {
+        if !step_has_key(&k) && !conn_has_key(&k) {
+            request = request.header(&k, v);
+        }
+    }
+
+    if let Some(hdrs) = conn_headers {
+        for (k, v) in hdrs {
+            if !step_has_key(k) {
+                request = request.header(k, ctx.interpolate(v));
+            }
+        }
+    }
+
+    if let Some((auth_k, auth_v)) = auth_header
+        && !step_has_key(auth_k)
+    {
+        request = request.header(auth_k, auth_v);
+    }
+
+    let has_content_type = step_has_key("content-type") || conn_has_key("content-type");
+
+    if let Some(headers) = &step.headers {
+        for (k, v) in headers {
+            request = request.header(k, ctx.interpolate(v));
+        }
+    }
+
+    if let Some(body_val) = &step.body {
+        if let Some(body_str) = body_val.as_str() {
+            request = request.body(ctx.interpolate(body_str));
+        } else {
+            let raw_json = serde_json::to_value(body_val).unwrap_or_default();
+            let interpolated = ctx.interpolate_json_value(&raw_json, &HashMap::new());
+            let body_str = serde_json::to_string(&interpolated).unwrap_or_default();
+            request = request.body(body_str);
+            if !has_content_type {
+                request = request.header("Content-Type", "application/json");
+            }
+        }
+    }
+
+    request
+}
+
 /// HTTP/HTTPS Protocol implementation
 pub struct HttpExecutor;
 
@@ -193,49 +287,190 @@ impl ProtocolExecutor for HttpExecutor {
             _ => Method::GET,
         };
 
-        let endpoint_str = step.endpoint.as_deref().unwrap_or("/");
-        let url = build_url_with_params(endpoint_str, step.params.as_ref(), ctx);
+        let pm_opt = ctx.pool_manager.clone();
+        let effective = match &pm_opt {
+            Some(pm) => Some(pm.resolve_step_profiles(step, &ctx.profile_defaults)?),
+            None => None,
+        };
 
-        let mut request = ctx.get_http_client().request(reqwest_method, &url);
+        let _permit = match (&pm_opt, &effective) {
+            (Some(pm), Some(eff)) => pm.acquire_http_permit(eff.connection.as_ref()).await?,
+            _ => None,
+        };
 
-        for (k, v) in crate::telemetry::current_trace_headers() {
-            let already_set = step
-                .headers
-                .as_ref()
-                .is_some_and(|hdrs| hdrs.keys().any(|hk| hk.eq_ignore_ascii_case(&k)));
-            if !already_set {
-                request = request.header(&k, v);
-            }
-        }
-
-        let has_content_type = step
-            .headers
-            .as_ref()
-            .is_some_and(|hdrs| hdrs.keys().any(|k| k.eq_ignore_ascii_case("content-type")));
-
-        if let Some(headers) = &step.headers {
-            for (k, v) in headers {
-                request = request.header(k, ctx.interpolate(v));
-            }
-        }
-
-        if let Some(body_val) = &step.body {
-            if let Some(body_str) = body_val.as_str() {
-                request = request.body(ctx.interpolate(body_str));
+        let mut base_endpoint = if let Some(ep) = step.endpoint.as_deref() {
+            if ep.starts_with("http://") || ep.starts_with("https://") {
+                ep.to_string()
+            } else if let Some(eff) = &effective
+                && let Some(conn) = &eff.connection
+                && let Some(base_url) = conn.spec.base_url.as_deref()
+            {
+                let resolved_base = if let Some(pm) = &pm_opt {
+                    pm.resolver.resolve_str(base_url).await?
+                } else {
+                    base_url.to_string()
+                };
+                join_base_and_path(&resolved_base, ep)
             } else {
-                let raw_json = serde_json::to_value(body_val).unwrap_or_default();
-                let interpolated = ctx.interpolate_json_value(&raw_json, &HashMap::new());
-                let body_str = serde_json::to_string(&interpolated).unwrap_or_default();
-                request = request.body(body_str);
-                if !has_content_type {
-                    request = request.header("Content-Type", "application/json");
+                ep.to_string()
+            }
+        } else if let Some(path) = step.path.as_deref() {
+            if let Some(eff) = &effective
+                && let Some(conn) = &eff.connection
+                && let Some(base_url) = conn.spec.base_url.as_deref()
+            {
+                let resolved_base = if let Some(pm) = &pm_opt {
+                    pm.resolver.resolve_str(base_url).await?
+                } else {
+                    base_url.to_string()
+                };
+                join_base_and_path(&resolved_base, path)
+            } else {
+                path.to_string()
+            }
+        } else if let Some(eff) = &effective
+            && let Some(conn) = &eff.connection
+            && let Some(base_url) = conn.spec.base_url.as_deref()
+        {
+            if let Some(pm) = &pm_opt {
+                pm.resolver.resolve_str(base_url).await?
+            } else {
+                base_url.to_string()
+            }
+        } else {
+            "/".to_string()
+        };
+
+        if base_endpoint.contains("${")
+            && !step.endpoint.as_deref().is_some_and(|s| s == base_endpoint)
+        {
+            base_endpoint = ctx.interpolate(&base_endpoint);
+        }
+        let mut url = build_url_with_params(&base_endpoint, step.params.as_ref(), ctx);
+
+        let conn_headers = effective
+            .as_ref()
+            .and_then(|e| e.connection.as_ref())
+            .and_then(|c| c.spec.headers.as_ref());
+        let conn_timeout = effective
+            .as_ref()
+            .and_then(|e| e.connection.as_ref())
+            .and_then(|c| c.spec.timeout.as_deref())
+            .and_then(parse_duration);
+        let pool_cfg = effective
+            .as_ref()
+            .and_then(|e| e.connection.as_ref())
+            .and_then(|c| c.spec.pool.as_ref());
+        let cookie_mode = pool_cfg
+            .and_then(|p| p.cookie_mode)
+            .unwrap_or(HttpCookieMode::PerVu);
+
+        let client: reqwest::Client = match (&pm_opt, &effective) {
+            (Some(pm), Some(eff)) if cookie_mode == HttpCookieMode::None => {
+                pm.get_shared_http_client(eff.tls.as_ref(), pool_cfg, conn_timeout)
+                    .await?
+            }
+            (Some(pm), Some(eff))
+                if eff.tls.is_some() || pool_cfg.is_some() || conn_timeout.is_some() =>
+            {
+                let tls_key = eff
+                    .tls
+                    .as_ref()
+                    .map(|t| format!("{}:{}:{}", t.env, t.name, t.version))
+                    .unwrap_or_default();
+                let idle = pool_cfg.and_then(|p| p.max_idle_per_host).unwrap_or(0);
+                let to_ms = conn_timeout.map(|d| d.as_millis()).unwrap_or(30_000);
+                let cache_key = format!("tls={tls_key}|idle={idle}|to={to_ms}");
+                if let Some((cached_client, _)) = ctx.clients.http_by_profile.get(&cache_key) {
+                    cached_client.clone()
+                } else {
+                    let jar = Arc::new(ResettableCookieJar::default());
+                    let built = pm
+                        .build_per_vu_http_client(
+                            Arc::clone(&jar),
+                            eff.tls.as_ref(),
+                            pool_cfg,
+                            conn_timeout,
+                        )
+                        .await?;
+                    ctx.clients
+                        .http_by_profile
+                        .insert(cache_key, (built.clone(), jar));
+                    built
                 }
             }
+            _ => ctx.get_http_client().clone(),
+        };
+
+        // Step inline Authorization header takes precedence over profile auth
+        let step_has_inline_auth = step
+            .headers
+            .as_ref()
+            .is_some_and(|hdrs| hdrs.keys().any(|k| k.eq_ignore_ascii_case("authorization")));
+        let mut resolved_auth = if !step_has_inline_auth
+            && let (Some(pm), Some(eff)) = (&pm_opt, &effective)
+            && let Some(auth_src) = &eff.auth
+        {
+            Some(pm.resolve_http_auth(auth_src, &eff.env).await?)
+        } else {
+            None
+        };
+
+        if let Some(ResolvedHttpAuth::QueryParam { name, value }) = &resolved_auth {
+            url = append_query_param(&url, name, value);
         }
 
-        let start = std::time::Instant::now();
+        let auth_hdr_pair = match &resolved_auth {
+            Some(ResolvedHttpAuth::Header { name, value, .. }) => {
+                Some((name.as_str(), value.as_str()))
+            }
+            _ => None,
+        };
 
-        let response = request.send().await?;
+        let start = std::time::Instant::now();
+        let mut response = build_http_request(
+            &client,
+            reqwest_method.clone(),
+            &url,
+            step,
+            conn_headers,
+            auth_hdr_pair,
+            ctx,
+        )
+        .send()
+        .await?;
+
+        if response.status().as_u16() == 401
+            && let Some(ResolvedHttpAuth::Header {
+                is_dynamic: true,
+                retry_on_401: true,
+                raw_token: Some(failed_tok),
+                ..
+            }) = &resolved_auth
+            && let (Some(pm), Some(eff)) = (&pm_opt, &effective)
+            && let Some(auth_src) = &eff.auth
+        {
+            let refreshed = pm.refresh_http_auth(auth_src, failed_tok, &eff.env).await?;
+            resolved_auth = Some(refreshed);
+            let retry_pair = match &resolved_auth {
+                Some(ResolvedHttpAuth::Header { name, value, .. }) => {
+                    Some((name.as_str(), value.as_str()))
+                }
+                _ => None,
+            };
+            response = build_http_request(
+                &client,
+                reqwest_method,
+                &url,
+                step,
+                conn_headers,
+                retry_pair,
+                ctx,
+            )
+            .send()
+            .await?;
+        }
+
         let latency_ms = start.elapsed().as_millis() as u64;
         let status_code = response.status().as_u16();
 
@@ -275,14 +510,11 @@ pub struct PostgresExecutor;
 impl ProtocolExecutor for PostgresExecutor {
     #[tracing::instrument(level = "debug", name = "evento.protocol.postgres", skip_all, fields(step_name = %step.name))]
     async fn execute(&self, step: &Step, ctx: &mut VuContext) -> Result<ProtocolResponse> {
-        let endpoint_str = step
-            .connection
-            .as_deref()
-            .or(step.endpoint.as_deref())
-            .ok_or_else(|| {
-                anyhow::anyhow!("Postgres protocol requires an endpoint or connection")
-            })?;
-        let url = ctx.interpolate(endpoint_str);
+        let pm_opt = ctx.pool_manager.clone();
+        let eff_opt = match &pm_opt {
+            Some(pm) => Some(pm.resolve_step_profiles(step, &ctx.profile_defaults)?),
+            None => None,
+        };
 
         // Extract query from body or query
         let query_str = step
@@ -297,7 +529,35 @@ impl ProtocolExecutor for PostgresExecutor {
 
         let query_str = ctx.interpolate(query_str);
 
-        let pool = ctx.get_postgres_client(&url).await?.clone();
+        let pool = match (&pm_opt, &eff_opt) {
+            (Some(pm), Some(eff))
+                if eff.connection.is_some() || eff.auth.is_some() || eff.tls.is_some() =>
+            {
+                let raw_url = step
+                    .connection
+                    .as_deref()
+                    .or(step.endpoint.as_deref())
+                    .map(|s| ctx.interpolate(s));
+                pm.get_postgres_pool(
+                    eff.connection.as_ref(),
+                    raw_url.as_deref(),
+                    eff.auth.as_ref(),
+                    eff.tls.as_ref(),
+                )
+                .await?
+            }
+            _ => {
+                let endpoint_str = step
+                    .connection
+                    .as_deref()
+                    .or(step.endpoint.as_deref())
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("Postgres protocol requires an endpoint or connection")
+                    })?;
+                let url = ctx.interpolate(endpoint_str);
+                ctx.get_postgres_client(&url).await?.clone()
+            }
+        };
 
         use sqlx::{Column, Row};
         let start = std::time::Instant::now();
@@ -351,14 +611,30 @@ pub struct KafkaExecutor;
 impl ProtocolExecutor for KafkaExecutor {
     #[tracing::instrument(level = "debug", name = "evento.protocol.kafka", skip_all, fields(step_name = %step.name))]
     async fn execute(&self, step: &Step, ctx: &mut VuContext) -> Result<ProtocolResponse> {
-        let endpoint_str = step
-            .connection
-            .as_deref()
-            .or(step.endpoint.as_deref())
-            .ok_or_else(|| anyhow::anyhow!("Kafka protocol requires an endpoint (brokers)"))?;
-        let url = ctx.interpolate(endpoint_str);
+        let pm_opt = ctx.pool_manager.clone();
+        let eff_opt = match &pm_opt {
+            Some(pm) => Some(pm.resolve_step_profiles(step, &ctx.profile_defaults)?),
+            None => None,
+        };
 
-        let client = ctx.get_kafka_client(&url).await?;
+        let conn_prof = eff_opt.as_ref().and_then(|e| e.connection.as_ref());
+        let client = if let (Some(pm), Some(cp)) = (&pm_opt, conn_prof)
+            && let Some(brokers) = &cp.spec.brokers
+        {
+            pm.get_kafka_client(brokers).await?
+        } else {
+            let endpoint_str = step
+                .connection
+                .as_deref()
+                .or(step.endpoint.as_deref())
+                .ok_or_else(|| anyhow::anyhow!("Kafka protocol requires an endpoint (brokers)"))?;
+            let url = ctx.interpolate(endpoint_str);
+            if let Some(pm) = &pm_opt {
+                pm.get_kafka_client(&[url]).await?
+            } else {
+                ctx.get_kafka_client(&url).await?
+            }
+        };
 
         let topic_name = step
             .topic
@@ -368,6 +644,7 @@ impl ProtocolExecutor for KafkaExecutor {
                     .as_ref()
                     .and_then(|h| h.get("topic").map(String::as_str))
             })
+            .or_else(|| conn_prof.and_then(|c| c.spec.topic.as_deref()))
             .ok_or_else(|| {
                 anyhow::anyhow!("Kafka protocol requires a 'topic' field or 'headers.topic'")
             })?;
@@ -439,14 +716,11 @@ pub struct CassandraExecutor;
 impl ProtocolExecutor for CassandraExecutor {
     #[tracing::instrument(level = "debug", name = "evento.protocol.cassandra", skip_all, fields(step_name = %step.name))]
     async fn execute(&self, step: &Step, ctx: &mut VuContext) -> Result<ProtocolResponse> {
-        let endpoint_str = step
-            .connection
-            .as_deref()
-            .or(step.endpoint.as_deref())
-            .ok_or_else(|| {
-                anyhow::anyhow!("Cassandra protocol requires an endpoint or connection")
-            })?;
-        let url = ctx.interpolate(endpoint_str);
+        let pm_opt = ctx.pool_manager.clone();
+        let eff_opt = match &pm_opt {
+            Some(pm) => Some(pm.resolve_step_profiles(step, &ctx.profile_defaults)?),
+            None => None,
+        };
 
         // Extract query from body or query
         let query_str = step
@@ -461,7 +735,40 @@ impl ProtocolExecutor for CassandraExecutor {
 
         let query_str = ctx.interpolate(query_str);
 
-        let session = ctx.get_cassandra_client(&url).await?.clone();
+        let session = if let (Some(pm), Some(eff)) = (&pm_opt, &eff_opt)
+            && let Some(cp) = &eff.connection
+            && let Some(nodes) = &cp.spec.nodes
+        {
+            let creds = match &eff.auth {
+                Some(ResolvedAuthSource::Profile(p)) => {
+                    match pm.resolver.resolve_auth(&p.spec).await? {
+                        AuthProfile::Credentials { username, password }
+                        | AuthProfile::Basic { username, password } => Some((username, password)),
+                        _ => None,
+                    }
+                }
+                Some(ResolvedAuthSource::Inline { auth, .. }) => {
+                    match pm.resolver.resolve_auth(auth).await? {
+                        AuthProfile::Credentials { username, password }
+                        | AuthProfile::Basic { username, password } => Some((username, password)),
+                        _ => None,
+                    }
+                }
+                None => None,
+            };
+            pm.get_cassandra_session(nodes, cp.spec.keyspace.as_deref(), creds)
+                .await?
+        } else {
+            let endpoint_str = step
+                .connection
+                .as_deref()
+                .or(step.endpoint.as_deref())
+                .ok_or_else(|| {
+                    anyhow::anyhow!("Cassandra protocol requires an endpoint or connection")
+                })?;
+            let url = ctx.interpolate(endpoint_str);
+            ctx.get_cassandra_client(&url).await?.clone()
+        };
 
         let start = std::time::Instant::now();
         // Execute CQL
@@ -847,6 +1154,9 @@ mod tests {
             description: None,
             protocol: Some("script".to_string()),
             endpoint: None,
+            path: None,
+            auth_profile: None,
+            tls_profile: None,
             method: None,
             headers: None,
             params: None,

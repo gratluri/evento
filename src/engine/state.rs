@@ -2,6 +2,10 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+fn default_env() -> String {
+    "default".to_string()
+}
+
 fn default_timeout_ms() -> u64 {
     60_000
 }
@@ -54,6 +58,14 @@ pub struct ExecutionPlan {
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct ExecutionConfig {
+    #[serde(default = "default_env")]
+    pub env: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_profile: Option<String>,
     pub virtual_users: u32,
     #[serde(default = "default_timeout_ms", alias = "duration_ms")]
     pub timeout_ms: u64,

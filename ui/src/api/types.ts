@@ -34,6 +34,10 @@ export interface PlanMetadata {
 }
 
 export interface ExecutionConfig {
+  env?: string;
+  connection?: string | null;
+  auth_profile?: string | null;
+  tls_profile?: string | null;
   virtual_users: number;
   timeout_ms: number;
   run_duration_ms?: number | null;
@@ -226,6 +230,7 @@ export interface RunDetail {
 }
 
 export interface ReplayConfigOverrides {
+  env?: string;
   virtual_users?: number;
   mock_strategy?: string;
   trace_mode?: string;
@@ -269,4 +274,136 @@ export interface BatchReplayResponse {
   succeeded: number;
   failed: number;
   results: BatchReplayItemResult[];
+}
+
+export type ProfileKind = 'auth' | 'tls' | 'connections';
+
+export interface EnvironmentSummary {
+  name: string;
+  auth_count: number;
+  tls_count: number;
+  connection_count: number;
+}
+
+export interface TlsCertMetadata {
+  subject?: string | null;
+  issuer?: string | null;
+  not_after?: string | null;
+  expired: boolean;
+  cert_count: number;
+  client_subject?: string | null;
+  client_not_after?: string | null;
+  client_expired?: boolean | null;
+  warnings?: string[];
+}
+
+export interface TlsValidationResult {
+  valid: boolean;
+  metadata?: TlsCertMetadata;
+  error?: string;
+}
+
+export type AuthProfileType =
+  | 'bearer'
+  | 'basic'
+  | 'api_key'
+  | 'credentials'
+  | 'oauth2_client_credentials'
+  | 'token_endpoint';
+
+export interface AuthProfileView {
+  name: string;
+  env: string;
+  version: number;
+  updated_at: string;
+  has_secret: boolean;
+  type: AuthProfileType;
+  token?: string;
+  username?: string;
+  password?: string;
+  key?: string;
+  header?: string | null;
+  query_param?: string | null;
+  prefix?: string | null;
+  token_url?: string;
+  client_id?: string;
+  client_secret?: string;
+  scope?: string | null;
+  audience?: string | null;
+  auth_method?: 'client_secret_basic' | 'client_secret_post' | null;
+  refresh_margin_secs?: number | null;
+  tls_profile?: string | null;
+  retry_on_401?: boolean | null;
+  method?: string | null;
+  headers?: Record<string, string> | null;
+  body?: unknown;
+  token_json_path?: string;
+  expires_in_json_path?: string | null;
+  default_ttl_secs?: number | null;
+  token_prefix?: string | null;
+}
+
+export interface TlsProfileView {
+  name: string;
+  env: string;
+  version: number;
+  updated_at: string;
+  has_secret: boolean;
+  tls_metadata?: TlsCertMetadata | null;
+  ca_cert_path?: string | null;
+  ca_cert_pem?: string | null;
+  client_cert_path?: string | null;
+  client_cert_pem?: string | null;
+  client_key_path?: string | null;
+  client_key_pem?: string | null;
+  domain_name?: string | null;
+  insecure_skip_verify?: boolean | null;
+  starttls?: boolean | null;
+}
+
+export type ConnectionProtocol =
+  | 'http'
+  | 'grpc'
+  | 'postgres'
+  | 'ldap'
+  | 'kafka'
+  | 'cassandra';
+
+export interface PoolConfig {
+  max_connections?: number | null;
+  acquire_timeout?: string | null;
+  idle_timeout?: string | null;
+  max_idle_per_host?: number | null;
+  cookie_mode?: 'per_vu' | 'none' | null;
+  channels?: number | null;
+}
+
+export interface ConnectionProfileView {
+  name: string;
+  env: string;
+  version: number;
+  updated_at: string;
+  has_secret: boolean;
+  protocol: ConnectionProtocol;
+  auth_profile?: string | null;
+  tls_profile?: string | null;
+  pool?: PoolConfig | null;
+  base_url?: string | null;
+  headers?: Record<string, string> | null;
+  timeout?: string | null;
+  endpoint?: string | null;
+  proto?: string | string[] | null;
+  proto_includes?: string[] | null;
+  descriptor_set?: string | null;
+  metadata?: Record<string, string> | null;
+  url?: string | null;
+  host?: string | null;
+  port?: number | null;
+  database?: string | null;
+  bind_dn?: string | null;
+  base_dn?: string | null;
+  brokers?: string[] | null;
+  topic?: string | null;
+  nodes?: string[] | null;
+  keyspace?: string | null;
 }

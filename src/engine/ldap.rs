@@ -146,7 +146,7 @@ impl ProtocolExecutor for LdapExecutor {
     #[tracing::instrument(level = "debug", name = "evento.protocol.ldap", skip_all, fields(step_name = %step.name))]
     async fn execute(&self, step: &Step, ctx: &mut VuContext) -> Result<ProtocolResponse> {
         crate::telemetry::ensure_rustls_crypto_provider();
-        let settings = resolve_ldap_settings(step, ctx)?;
+        let settings = resolve_ldap_settings_with_profiles(step, ctx).await?;
         let ldap_cfg = step.ldap.as_ref();
 
         let raw_op = ldap_cfg
@@ -184,7 +184,27 @@ impl ProtocolExecutor for LdapExecutor {
                     .unwrap_or_default();
                 let page_size = ldap_cfg.and_then(|l| l.page_size).and_then(NonZeroU16::new);
 
-                let pool = get_or_build_pool(&parsed_url, &settings, &conn_settings).await?;
+                let pool = if let Some(pm) = &ctx.pool_manager {
+                    let key = format!(
+                        "{}|dn={}|sz={}|noverify={}|starttls={}",
+                        parsed_url.as_str(),
+                        settings.bind_dn,
+                        settings.pool_size,
+                        settings.no_tls_verify,
+                        settings.starttls
+                    );
+                    pm.get_ldap_pool(
+                        &key,
+                        &parsed_url,
+                        conn_settings.clone(),
+                        &settings.bind_dn,
+                        &settings.bind_password,
+                        settings.pool_size,
+                    )
+                    .await?
+                } else {
+                    get_or_build_pool(&parsed_url, &settings, &conn_settings).await?
+                };
                 let start = Instant::now();
                 let mut client = borrow_pooled_client(&pool, settings.timeout).await?;
 
@@ -320,7 +340,27 @@ impl ProtocolExecutor for LdapExecutor {
                 .await
             }
             "ping" => {
-                let pool = get_or_build_pool(&parsed_url, &settings, &conn_settings).await?;
+                let pool = if let Some(pm) = &ctx.pool_manager {
+                    let key = format!(
+                        "{}|dn={}|sz={}|noverify={}|starttls={}",
+                        parsed_url.as_str(),
+                        settings.bind_dn,
+                        settings.pool_size,
+                        settings.no_tls_verify,
+                        settings.starttls
+                    );
+                    pm.get_ldap_pool(
+                        &key,
+                        &parsed_url,
+                        conn_settings.clone(),
+                        &settings.bind_dn,
+                        &settings.bind_password,
+                        settings.pool_size,
+                    )
+                    .await?
+                } else {
+                    get_or_build_pool(&parsed_url, &settings, &conn_settings).await?
+                };
                 let start = Instant::now();
                 let _client = borrow_pooled_client(&pool, settings.timeout).await?;
                 let latency_ms = start.elapsed().as_millis() as u64;
@@ -394,7 +434,89 @@ fn execute_noop(
     })
 }
 
-pub(crate) fn resolve_ldap_settings(step: &Step, ctx: &VuContext) -> Result<LdapSettings> {
+pub(crate) async fn resolve_ldap_settings_with_profiles(
+    step: &Step,
+    ctx: &VuContext,
+) -> Result<LdapSettings> {
+    let mut settings = resolve_ldap_settings_base(step, ctx, true)?;
+    let step_ldap = step.ldap.as_ref();
+    let cfg = ctx.ldap_defaults.as_ref();
+
+    if let Some(pm) = &ctx.pool_manager {
+        let eff = pm.resolve_step_profiles(step, &ctx.profile_defaults)?;
+        if let Some(conn) = &eff.connection {
+            if step.endpoint.is_none()
+                && let Some(ep) = conn.spec.endpoint.as_deref()
+            {
+                settings.endpoint = pm.resolver.resolve_str(ep).await?;
+            }
+            if step_ldap.and_then(|l| l.bind_dn.as_ref()).is_none()
+                && let Some(bdn) = conn.spec.bind_dn.as_deref()
+            {
+                settings.bind_dn = pm.resolver.resolve_str(bdn).await?;
+            }
+            if (settings.base_dn.is_none() || cfg.and_then(|c| c.base_dn.as_ref()).is_none())
+                && let Some(base) = conn.spec.base_dn.as_deref()
+            {
+                settings.base_dn = Some(pm.resolver.resolve_str(base).await?);
+            }
+            if cfg.and_then(|c| c.pool_size).is_none()
+                && let Some(max_c) = conn.spec.pool.as_ref().and_then(|p| p.max_connections)
+            {
+                settings.pool_size = max_c.max(1) as usize;
+            }
+            if cfg.and_then(|c| c.timeout.as_ref()).is_none()
+                && let Some(to) = conn.spec.timeout.as_deref().and_then(parse_duration)
+            {
+                settings.timeout = to;
+            }
+        }
+        if let Some(auth_src) = &eff.auth {
+            let resolved_auth = pm.resolver.resolve_auth(auth_src.spec()).await?;
+            match resolved_auth {
+                crate::profiles::AuthProfile::Credentials { username, password }
+                | crate::profiles::AuthProfile::Basic { username, password } => {
+                    if step_ldap.and_then(|l| l.bind_dn.as_ref()).is_none()
+                        && settings.bind_dn.is_empty()
+                    {
+                        settings.bind_dn = username;
+                    }
+                    if step_ldap.and_then(|l| l.bind_password.as_ref()).is_none() {
+                        settings.bind_password = password;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(tls_prof) = &eff.tls {
+            if step_ldap.and_then(|l| l.no_tls_verify).is_none()
+                && let Some(v) = tls_prof.spec.insecure_skip_verify
+            {
+                settings.no_tls_verify = v;
+            }
+            if step_ldap.and_then(|l| l.starttls).is_none()
+                && let Some(v) = tls_prof.spec.starttls
+            {
+                settings.starttls = v;
+            }
+        }
+    }
+
+    if settings.endpoint.trim().is_empty() {
+        anyhow::bail!(
+            "LDAP step '{}' requires an 'endpoint' (or 'connection' profile / 'config.ldap.endpoint' / LDAP_URL)",
+            step.name
+        );
+    }
+
+    Ok(settings)
+}
+
+fn resolve_ldap_settings_base(
+    step: &Step,
+    ctx: &VuContext,
+    allow_empty_endpoint: bool,
+) -> Result<LdapSettings> {
     let env_defaults = LdapSettings::from_env();
     let cfg = ctx.ldap_defaults.as_ref();
     let step_ldap = step.ldap.as_ref();
@@ -402,13 +524,16 @@ pub(crate) fn resolve_ldap_settings(step: &Step, ctx: &VuContext) -> Result<Ldap
     let raw_endpoint = step
         .endpoint
         .as_deref()
-        .or(step.connection.as_deref())
+        .or(step
+            .connection
+            .as_deref()
+            .filter(|c| !crate::engine::pool::looks_like_profile_name(c)))
         .or_else(|| cfg.and_then(|c| c.endpoint.as_deref()))
         .map(|s| ctx.interpolate(s))
         .filter(|s| !s.trim().is_empty())
         .unwrap_or(env_defaults.endpoint);
 
-    if raw_endpoint.trim().is_empty() {
+    if !allow_empty_endpoint && raw_endpoint.trim().is_empty() {
         anyhow::bail!(
             "LDAP step '{}' requires an 'endpoint' (or 'config.ldap.endpoint' / LDAP_URL)",
             step.name

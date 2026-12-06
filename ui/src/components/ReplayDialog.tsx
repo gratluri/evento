@@ -7,7 +7,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { ReplayTrafficIcon } from '@/components/icons/evento-icons';
-import { batchReplayRuns, replayRun } from '@/api/client';
+import { batchReplayRuns, fetchEnvironments, replayRun } from '@/api/client';
 import type {
   BatchReplayItemResult,
   ReplayConfigOverrides,
@@ -55,6 +55,8 @@ export function ReplayDialog({
   onInspectRun,
 }: ReplayDialogProps) {
   const [virtualUsers, setVirtualUsers] = React.useState('');
+  const [envOverride, setEnvOverride] = React.useState('keep');
+  const [availableEnvs, setAvailableEnvs] = React.useState<string[]>(['default']);
   const [mockStrategy, setMockStrategy] = React.useState('keep');
   const [traceMode, setTraceMode] = React.useState('keep');
   const [strictVars, setStrictVars] = React.useState('keep');
@@ -70,6 +72,7 @@ export function ReplayDialog({
   React.useEffect(() => {
     if (open) {
       setVirtualUsers('');
+      setEnvOverride('keep');
       setMockStrategy('keep');
       setTraceMode('keep');
       setStrictVars('keep');
@@ -77,6 +80,14 @@ export function ReplayDialog({
       setSubmitting(false);
       setSubmitError(null);
       setBatchResults(null);
+      fetchEnvironments()
+        .then((envs) => {
+          const names = envs.map((e) => e.name);
+          if (names.length > 0) setAvailableEnvs(names);
+        })
+        .catch(() => {
+          // Keep default list when offline
+        });
     }
   }, [open]);
 
@@ -121,6 +132,9 @@ export function ReplayDialog({
       config.strict_variables = true;
     } else if (strictVars === 'false') {
       config.strict_variables = false;
+    }
+    if (envOverride !== 'keep') {
+      config.env = envOverride;
     }
 
     const variables: Record<string, string> = {};
@@ -292,6 +306,23 @@ export function ReplayDialog({
                     <SelectItem value="keep">Keep original</SelectItem>
                     <SelectItem value="true">Enabled</SelectItem>
                     <SelectItem value="false">Disabled</SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
+
+              <div className="space-y-1 sm:col-span-2">
+                <label className="text-xs font-medium">Environment Namespace</label>
+                <Select value={envOverride} onValueChange={setEnvOverride}>
+                  <SelectTrigger aria-label="Environment override">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="keep">Keep original</SelectItem>
+                    {availableEnvs.map((env) => (
+                      <SelectItem key={env} value={env}>
+                        {env}
+                      </SelectItem>
+                    ))}
                   </SelectContent>
                 </Select>
               </div>

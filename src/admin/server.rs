@@ -2,6 +2,7 @@ use crate::engine::config::StorageConfig;
 use crate::engine::storage::postgres_store::PostgresStore;
 use crate::engine::storage::sled_store::SledStore;
 use crate::mcp::server::{McpBackend, McpServer, McpTransport};
+use crate::profiles::SledProfileStore;
 use actix_web::{App, HttpResponse, HttpServer, Responder, get, http::header, web};
 use anyhow::Result;
 use rust_embed::Embed;
@@ -135,6 +136,7 @@ pub struct AppState {
     pub status: Arc<RwLock<SystemStatus>>,
     pub metrics_history: Arc<RwLock<VecDeque<SystemMetricSnapshot>>>,
     pub sled: Arc<SledStore>,
+    pub profiles: Arc<SledProfileStore>,
     pub postgres: Arc<RwLock<Option<Arc<PostgresStore>>>>,
     pub limiter: Arc<RunLimiter>,
 }
@@ -214,6 +216,7 @@ pub async fn start_admin_server(
     info!("Starting Evento Admin UI & API on http://{}:{}", host, port);
 
     let sled_store = Arc::new(SledStore::new(&config)?);
+    let profile_store = Arc::new(SledProfileStore::new(sled_store.clone())?);
     let limiter = Arc::new(RunLimiter::new(
         config.max_concurrent_runs,
         config.max_active_vus,
@@ -270,6 +273,7 @@ pub async fn start_admin_server(
     if let Some(mp) = mcp_port {
         let mcp_backend = McpBackend::Embedded {
             sled: sled_store.clone(),
+            profiles: profile_store.clone(),
             postgres: postgres_handle.clone(),
             limiter: limiter.clone(),
         };
@@ -297,6 +301,7 @@ pub async fn start_admin_server(
         status: shared_status.clone(),
         metrics_history: metrics_history.clone(),
         sled: sled_store.clone(),
+        profiles: profile_store.clone(),
         postgres: postgres_handle.clone(),
         limiter: limiter.clone(),
     });

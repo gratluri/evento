@@ -39,6 +39,7 @@ impl reqwest::cookie::CookieStore for ResettableCookieJar {
 pub struct ProtocolClients {
     pub http: Option<reqwest::Client>,
     pub http_cookies: Option<Arc<ResettableCookieJar>>,
+    pub http_by_profile: HashMap<String, (reqwest::Client, Arc<ResettableCookieJar>)>,
     // Postgres pool is Clone (internally Arc)
     pub postgres: Option<sqlx::PgPool>,
     // Kafka client is Clone (internally Arc)
@@ -61,6 +62,10 @@ pub struct VuContext {
     pub grpc_defaults: Option<crate::dsl::dsl_parser::GrpcDefaults>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ldap_defaults: Option<crate::dsl::dsl_parser::LdapDefaults>,
+    #[serde(skip)]
+    pub profile_defaults: crate::engine::pool::PlanProfileDefaults,
+    #[serde(skip)]
+    pub pool_manager: Option<Arc<crate::engine::pool::PoolManager>>,
     #[serde(skip)]
     pub data_sources: Option<Arc<crate::engine::data_source::DataSourceRegistry>>,
     #[serde(skip)]
@@ -237,6 +242,8 @@ impl VuContext {
             typed_values: HashMap::new(),
             grpc_defaults: None,
             ldap_defaults: None,
+            profile_defaults: crate::engine::pool::PlanProfileDefaults::default(),
+            pool_manager: None,
             data_sources: None,
             clients: ProtocolClients::default(),
         }
@@ -247,6 +254,9 @@ impl VuContext {
         self.variables.clear();
         self.typed_values.clear();
         if let Some(jar) = &self.clients.http_cookies {
+            jar.clear();
+        }
+        for (_, jar) in self.clients.http_by_profile.values() {
             jar.clear();
         }
     }

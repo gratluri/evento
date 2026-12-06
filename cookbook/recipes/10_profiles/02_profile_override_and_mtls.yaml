@@ -1,0 +1,23 @@
+test: cookbook.profiles.step_override_precedence
+description: Step-level auth_profile override with strict secret redaction
+config:
+  env: default
+  connection: orders_api
+  mock_strategy: disabled
+  virtual_users: 1
+  trace_mode: full
+scenario:
+  - name: call_with_default_connection_auth
+    protocol: https
+    path: /v1/orders
+    method: GET
+    validate:
+      - response.status == 200
+
+  - name: call_with_step_api_key_override
+    protocol: https
+    path: /v1/admin
+    auth_profile: admin_api_key
+    method: GET
+    validate:
+      - response.status == 200

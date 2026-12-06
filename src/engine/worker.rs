@@ -7,6 +7,7 @@ use crate::engine::context::{
 };
 use crate::engine::data_source::DataSourceRegistry;
 use crate::engine::ldap::LdapExecutor;
+use crate::engine::pool::{PlanProfileDefaults, PoolManager};
 use crate::engine::protocol::{
     CassandraExecutor, GrpcExecutor, HttpExecutor, KafkaExecutor, PostgresExecutor,
     ProtocolExecutor, ProtocolResponse, ScriptExecutor, build_url_with_params,
@@ -31,6 +32,7 @@ pub struct VuWorker {
     pub plan: Arc<ExecutionPlan>,
     pub store: Arc<SledStore>,
     pub data_sources: Option<Arc<DataSourceRegistry>>,
+    pub pool_manager: Option<Arc<PoolManager>>,
     pub async_tasks: HashMap<String, tokio::task::JoinHandle<()>>,
     pub mock_call_counts: HashMap<String, usize>,
 }
@@ -53,6 +55,7 @@ impl VuWorker {
             plan,
             store,
             data_sources: None,
+            pool_manager: None,
             async_tasks: HashMap::new(),
             mock_call_counts: HashMap::new(),
         }
@@ -62,6 +65,13 @@ impl VuWorker {
     #[must_use]
     pub fn with_data_sources(mut self, data_sources: Option<Arc<DataSourceRegistry>>) -> Self {
         self.data_sources = data_sources;
+        self
+    }
+
+    /// Attaches the run-scoped worker-shared [`PoolManager`].
+    #[must_use]
+    pub fn with_pool_manager(mut self, pool_manager: Option<Arc<PoolManager>>) -> Self {
+        self.pool_manager = pool_manager;
         self
     }
 
@@ -174,6 +184,13 @@ impl VuWorker {
         let mut context = VuContext::new(self.plan.run_id.clone(), self.vu_id);
         context.grpc_defaults = self.plan.config.grpc.clone();
         context.ldap_defaults = self.plan.config.ldap.clone();
+        context.profile_defaults = PlanProfileDefaults {
+            env: self.plan.config.env.clone(),
+            connection: self.plan.config.connection.clone(),
+            auth_profile: self.plan.config.auth_profile.clone(),
+            tls_profile: self.plan.config.tls_profile.clone(),
+        };
+        context.pool_manager = self.pool_manager.clone();
         context.data_sources = self.data_sources.clone();
 
         let num_tasks = self.plan.tasks.len();
@@ -482,6 +499,9 @@ impl VuWorker {
         let mut attempt = 1;
         let mut final_status = StepStatus::Success;
         let loop_start_time = std::time::Instant::now();
+        // Buffer attempt results until the retry loop completes so a run_deadline cancellation
+        // mid-retry never leaves an orphaned failed attempt 1 miscounted as unrecovered.
+        let mut pending_results: Vec<(String, String)> = Vec::new();
 
         loop {
             if attempt > max_attempts && within_duration.is_none() {
@@ -540,8 +560,7 @@ impl VuWorker {
 
             let result_json = serde_json::to_string(&result)?;
             let key = self.result_storage_key(&task.task_id, attempt);
-            self.store
-                .set_vu_context(&self.plan.run_id, self.vu_id, &key, &result_json)?;
+            pending_results.push((key, result_json));
 
             final_status = status.clone();
 
@@ -577,6 +596,11 @@ impl VuWorker {
                 break;
             }
             attempt += 1;
+        }
+
+        for (key, result_json) in pending_results {
+            self.store
+                .set_vu_context(&self.plan.run_id, self.vu_id, &key, &result_json)?;
         }
 
         Ok(final_status)
@@ -1516,6 +1540,9 @@ impl VuWorker {
                     description: None,
                     protocol: inline.protocol.clone(),
                     endpoint: inline.endpoint.clone(),
+                    path: inline.path.clone(),
+                    auth_profile: inline.auth_profile.clone(),
+                    tls_profile: inline.tls_profile.clone(),
                     method: inline.method.clone(),
                     headers: inline.headers.clone(),
                     params: inline.params.clone(),
@@ -1534,7 +1561,7 @@ impl VuWorker {
                     descriptor_set: inline.descriptor_set.clone(),
                     tls: inline.tls.clone(),
                     ldap: inline.ldap.clone(),
-                    connection: None,
+                    connection: inline.connection.clone(),
                     query: None,
                     r#async: None,
                     validate: None,
@@ -1635,6 +1662,7 @@ fn validate_step_strict_variables(
 
     for (field, opt) in [
         ("endpoint", step_def.endpoint.as_deref()),
+        ("path", step_def.path.as_deref()),
         ("method", step_def.method.as_deref()),
         ("connection", step_def.connection.as_deref()),
         ("topic", step_def.topic.as_deref()),
@@ -2116,6 +2144,36 @@ fn resolve_metric_expr(
     Some(trimmed.to_string())
 }
 
+fn resolve_http_target_for_trace(step_def: &Step, ctx: &VuContext) -> Option<String> {
+    if let Some(ep) = step_def.endpoint.as_deref() {
+        return Some(ep.to_string());
+    }
+    let path = step_def.path.as_deref();
+    if let Some(pm) = &ctx.pool_manager
+        && let Ok(eff) = pm.resolve_step_profiles(step_def, &ctx.profile_defaults)
+        && let Some(conn) = eff.connection
+        && let Some(base) = conn.spec.base_url.as_deref()
+    {
+        return Some(join_base_url_and_path(base, path.unwrap_or("")));
+    }
+    path.map(str::to_string)
+}
+
+fn join_base_url_and_path(base: &str, path: &str) -> String {
+    if path.starts_with("http://") || path.starts_with("https://") {
+        return path.to_string();
+    }
+    let base_trimmed = base.trim_end_matches('/');
+    let path_trimmed = path.trim();
+    if path_trimmed.is_empty() {
+        base_trimmed.to_string()
+    } else if path_trimmed.starts_with('/') || path_trimmed.starts_with('?') {
+        format!("{base_trimmed}{path_trimmed}")
+    } else {
+        format!("{base_trimmed}/{path_trimmed}")
+    }
+}
+
 fn build_request_trace(
     step_def: &Step,
     protocol: &str,
@@ -2136,10 +2194,8 @@ fn build_request_trace(
             ctx.interpolate(topic)
         ))
     } else if matches!(protocol, "http" | "https") {
-        step_def
-            .endpoint
-            .as_deref()
-            .map(|ep| build_url_with_params(ep, step_def.params.as_ref(), ctx))
+        let resolved_ep = resolve_http_target_for_trace(step_def, ctx);
+        resolved_ep.map(|ep| build_url_with_params(&ep, step_def.params.as_ref(), ctx))
     } else if protocol == "grpc" {
         let ep = step_def
             .endpoint

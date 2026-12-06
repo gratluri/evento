@@ -1,6 +1,10 @@
 import type {
+  AuthProfileView,
   BatchReplayRequest,
   BatchReplayResponse,
+  ConnectionProfileView,
+  EnvironmentSummary,
+  ProfileKind,
   ReplayRequest,
   ReplayRunResponse,
   RunDetail,
@@ -8,15 +12,26 @@ import type {
   StepResult,
   SystemMetricSnapshot,
   SystemStatus,
+  TlsProfileView,
+  TlsValidationResult,
 } from './types';
 
 export class ApiError extends Error {
   status: number;
+  code?: string;
+  referencingConnections?: string[];
 
-  constructor(status: number, message: string) {
+  constructor(
+    status: number,
+    message: string,
+    code?: string,
+    referencingConnections?: string[],
+  ) {
     super(message);
     this.name = 'ApiError';
     this.status = status;
+    this.code = code;
+    this.referencingConnections = referencingConnections;
   }
 }
 
@@ -185,4 +200,108 @@ export async function batchReplayRuns(
     );
   }
   throw new ApiError(response.status, 'Invalid response from batch replay');
+}
+
+async function fetchProfileJson<T>(url: string, init?: RequestInit): Promise<T> {
+  const response = await fetch(url, init);
+  const text = await response.text().catch(() => '');
+  if (!response.ok) {
+    let message = text || `Request failed with status ${response.status}`;
+    let code: string | undefined;
+    let refs: string[] | undefined;
+    try {
+      const parsed = JSON.parse(text) as {
+        error?: string;
+        code?: string;
+        referencing_connections?: string[];
+      };
+      if (parsed.error) message = parsed.error;
+      code = parsed.code;
+      refs = parsed.referencing_connections;
+    } catch {
+      // keep raw text
+    }
+    throw new ApiError(response.status, message, code, refs);
+  }
+  return (text ? JSON.parse(text) : {}) as T;
+}
+
+export function fetchEnvironments(signal?: AbortSignal): Promise<EnvironmentSummary[]> {
+  return fetchProfileJson<EnvironmentSummary[]>('/api/v1/environments', { signal });
+}
+
+export function fetchProfiles<T = AuthProfileView | TlsProfileView | ConnectionProfileView>(
+  env: string,
+  kind: ProfileKind,
+  signal?: AbortSignal,
+): Promise<T[]> {
+  return fetchProfileJson<T[]>(
+    `/api/v1/environments/${encodeURIComponent(env)}/${encodeURIComponent(kind)}`,
+    { signal },
+  );
+}
+
+export function createProfile<T>(
+  env: string,
+  kind: ProfileKind,
+  payload: Record<string, unknown>,
+): Promise<T> {
+  return fetchProfileJson<T>(
+    `/api/v1/environments/${encodeURIComponent(env)}/${encodeURIComponent(kind)}`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    },
+  );
+}
+
+export function updateProfile<T>(
+  env: string,
+  kind: ProfileKind,
+  name: string,
+  payload: Record<string, unknown>,
+): Promise<T> {
+  return fetchProfileJson<T>(
+    `/api/v1/environments/${encodeURIComponent(env)}/${encodeURIComponent(kind)}/${encodeURIComponent(name)}`,
+    {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    },
+  );
+}
+
+export function deleteProfile(
+  env: string,
+  kind: ProfileKind,
+  name: string,
+  force = false,
+): Promise<{ deleted: boolean }> {
+  return fetchProfileJson<{ deleted: boolean }>(
+    `/api/v1/environments/${encodeURIComponent(env)}/${encodeURIComponent(kind)}/${encodeURIComponent(name)}?force=${force}`,
+    { method: 'DELETE' },
+  );
+}
+
+export async function validateTlsProfile(
+  payload: Record<string, unknown>,
+): Promise<TlsValidationResult> {
+  const response = await fetch('/api/v1/profiles/validate-tls', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const text = await response.text().catch(() => '');
+  if (text) {
+    try {
+      return JSON.parse(text) as TlsValidationResult;
+    } catch {
+      // fall through
+    }
+  }
+  return {
+    valid: response.ok,
+    error: response.ok ? undefined : `TLS validation failed with status ${response.status}`,
+  };
 }

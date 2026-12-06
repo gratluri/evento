@@ -1,0 +1,31 @@
+test: cookbook.profiles.multi_env_switching
+description: Single environment-agnostic YAML run across dev and stage with default namespace fallback
+config:
+  connection: orders_api
+  mock_strategy: disabled
+  virtual_users: 4
+  strict_variables: true
+  trace_mode: full
+scenario:
+  - name: fetch_env_orders
+    protocol: https
+    path: /v1/orders
+    method: GET
+    extract:
+      active_env: json.env
+      auth_mode: json.auth_mode
+    validate:
+      - response.status == 200
+      - json.env != ""
+
+  - name: emit_shared_audit_event
+    protocol: https
+    connection: shared_audit
+    path: /v1/audit
+    method: POST
+    body:
+      env: "${active_env}"
+      auth_mode: "${auth_mode}"
+    validate:
+      - response.status == 200
+      - json.recorded == true

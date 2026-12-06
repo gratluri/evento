@@ -1,0 +1,120 @@
+# Enterprise multi-environment profiles reference (~/.evento/profiles.yaml or --profiles <file>)
+environments:
+  default:
+    tls_profiles:
+      idp_ca:
+        ca_cert_path: certs/ca.crt
+      internal_mtls:
+        ca_cert_path: certs/ca.crt
+        client_cert_path: certs/client.crt
+        client_key_path: certs/client.key
+
+    auth_profiles:
+      admin_api_key:
+        type: api_key
+        key: "${EVENTO_ADMIN_API_KEY}"
+        header: X-API-Key
+      service_bearer:
+        type: bearer
+        token: env://SERVICE_BEARER_TOKEN
+      basic_legacy:
+        type: basic
+        username: legacy_svc
+        password: env://LEGACY_BASIC_PASS
+      db_directory_creds:
+        type: credentials
+        username: appuser
+        password: env://EVENTO_PG_PASS
+      custom_idp_jwt:
+        type: token_endpoint
+        token_url: https://idp.internal.example/custom/login
+        method: POST
+        body:
+          apiKey: env://CUSTOM_IDP_KEY
+        token_json_path: data.jwt
+        expires_in_json_path: data.ttl
+        tls_profile: idp_ca
+
+    connections:
+      shared_audit:
+        protocol: http
+        base_url: https://audit.internal.example
+        auth_profile: admin_api_key
+        tls_profile: internal_mtls
+        pool:
+          max_connections: 4
+          cookie_mode: none
+      orders_grpc:
+        protocol: grpc
+        endpoint: https://orders-grpc.internal.example:9090
+        tls_profile: internal_mtls
+        pool:
+          channels: 2
+      analytics_pg:
+        protocol: postgres
+        url: postgres://db.internal.example:5432/appdb
+        auth_profile: db_directory_creds
+        pool:
+          max_connections: 5
+      corp_ldap:
+        protocol: ldap
+        endpoint: ldaps://ldap.internal.example:636
+        bind_dn: cn=admin,dc=example,dc=org
+        base_dn: dc=example,dc=org
+        auth_profile: db_directory_creds
+        tls_profile: idp_ca
+        pool:
+          max_connections: 4
+      events_kafka:
+        protocol: kafka
+        brokers:
+          - kafka-1.internal.example:9092
+        topic: orders.events
+        pool:
+          max_connections: 4
+      ledger_cassandra:
+        protocol: cassandra
+        nodes:
+          - cassandra-1.internal.example:9042
+        keyspace: orders_ks
+        auth_profile: db_directory_creds
+
+  dev:
+    auth_profiles:
+      orders_oauth:
+        type: oauth2_client_credentials
+        token_url: https://idp.dev.local/oauth/token
+        client_id: evento-dev
+        client_secret: env://DEV_OAUTH_SECRET
+        auth_method: client_secret_basic
+        scope: orders:read orders:write
+        tls_profile: idp_ca
+    connections:
+      orders_api:
+        protocol: http
+        base_url: https://api.dev.local
+        auth_profile: orders_oauth
+        tls_profile: internal_mtls
+        pool:
+          max_connections: 10
+          cookie_mode: per_vu
+
+  stage:
+    auth_profiles:
+      orders_oauth:
+        type: oauth2_client_credentials
+        token_url: https://idp.stage.local/oauth/token
+        client_id: evento-stage
+        client_secret: "${STAGE_OAUTH_SECRET}"
+        auth_method: client_secret_post
+        scope: orders:read
+        tls_profile: idp_ca
+    connections:
+      orders_api:
+        protocol: http
+        base_url: https://api.stage.local
+        auth_profile: orders_oauth
+        tls_profile: internal_mtls
+        pool:
+          max_connections: 10
+          cookie_mode: per_vu

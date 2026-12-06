@@ -1,11 +1,14 @@
 use crate::admin::server::RunLimiter;
 use crate::dsl::dsl_parser::TestPlan;
-use crate::engine::compiler::Compiler;
+use crate::engine::compiler::{Compiler, validate_profile_references};
 use crate::engine::manager::RunManager;
 use crate::engine::state::{RunOperationalStats, RunState, StepResult};
 use crate::engine::storage::postgres_store::PostgresStore;
 use crate::engine::storage::sled_store::SledStore;
 use crate::metrics::summarize_results_with_meta;
+use crate::profiles::{
+    AuthProfile, ConnectionProfile, ProfileKind, ProfileRegistry, SledProfileStore, TlsProfile,
+};
 use anyhow::Result;
 use mcp_core::{
     server::Server,
@@ -73,6 +76,31 @@ fn tool_list_runs(req: CallToolRequest) -> Pin<Box<dyn Future<Output = CallToolR
 fn tool_cancel_run(req: CallToolRequest) -> Pin<Box<dyn Future<Output = CallToolResponse> + Send>> {
     dispatch_tool("cancel_run", req)
 }
+fn tool_list_profiles(
+    req: CallToolRequest,
+) -> Pin<Box<dyn Future<Output = CallToolResponse> + Send>> {
+    dispatch_tool("list_profiles", req)
+}
+fn tool_create_profile(
+    req: CallToolRequest,
+) -> Pin<Box<dyn Future<Output = CallToolResponse> + Send>> {
+    dispatch_tool("create_profile", req)
+}
+fn tool_update_profile(
+    req: CallToolRequest,
+) -> Pin<Box<dyn Future<Output = CallToolResponse> + Send>> {
+    dispatch_tool("update_profile", req)
+}
+fn tool_delete_profile(
+    req: CallToolRequest,
+) -> Pin<Box<dyn Future<Output = CallToolResponse> + Send>> {
+    dispatch_tool("delete_profile", req)
+}
+fn tool_validate_tls_profile(
+    req: CallToolRequest,
+) -> Pin<Box<dyn Future<Output = CallToolResponse> + Send>> {
+    dispatch_tool("validate_tls_profile", req)
+}
 
 pub const DSL_SPEC: &str = include_str!("../../DSL_SPECIFICATION.md");
 
@@ -86,6 +114,7 @@ pub enum McpTransport {
 pub enum McpBackend {
     Embedded {
         sled: Arc<SledStore>,
+        profiles: Arc<SledProfileStore>,
         postgres: Arc<RwLock<Option<Arc<PostgresStore>>>>,
         limiter: Arc<RunLimiter>,
     },
@@ -107,7 +136,10 @@ impl McpBackend {
                 build_templates_payload(category)
             }
             "validate_dsl" => match args.get("yaml_content").and_then(|v| v.as_str()) {
-                Some(yaml_str) => validate_dsl_payload(yaml_str).to_string(),
+                Some(yaml_str) => {
+                    let env_override = args.get("env").and_then(|v| v.as_str());
+                    self.validate_dsl(yaml_str, env_override).to_string()
+                }
                 None => json!({
                     "valid": false,
                     "errors": ["Missing required 'yaml_content' string argument."]
@@ -123,7 +155,11 @@ impl McpBackend {
                 };
                 let wait = args.get("wait").and_then(|v| v.as_bool()).unwrap_or(true);
                 let strict_variables = args.get("strict_variables").and_then(|v| v.as_bool());
-                match self.run_test(yaml_str, wait, strict_variables).await {
+                let env_override = args.get("env").and_then(|v| v.as_str());
+                match self
+                    .run_test(yaml_str, wait, strict_variables, env_override)
+                    .await
+                {
                     Ok(val) => val.to_string(),
                     Err(e) => json!({ "error": e.to_string() }).to_string(),
                 }
@@ -152,8 +188,101 @@ impl McpBackend {
                     Err(e) => json!({ "error": e.to_string() }).to_string(),
                 }
             }
+            "list_profiles" => {
+                let env = args.get("env").and_then(|v| v.as_str());
+                let kind = args.get("kind").and_then(|v| v.as_str());
+                match self.list_profiles(env, kind).await {
+                    Ok(val) => val.to_string(),
+                    Err(e) => json!({ "error": e.to_string() }).to_string(),
+                }
+            }
+            "create_profile" => {
+                let env = args.get("env").and_then(|v| v.as_str());
+                let Some(kind) = args.get("kind").and_then(|v| v.as_str()) else {
+                    return json!({ "error": "Missing required 'kind' argument ('auth', 'tls', or 'connections')." }).to_string();
+                };
+                let Some(name) = args.get("name").and_then(|v| v.as_str()) else {
+                    return json!({ "error": "Missing required 'name' argument." }).to_string();
+                };
+                let Some(config) = args.get("config").cloned() else {
+                    return json!({ "error": "Missing required 'config' object argument." })
+                        .to_string();
+                };
+                match self.create_profile(env, kind, name, config).await {
+                    Ok(val) => val.to_string(),
+                    Err(e) => json!({ "error": e.to_string() }).to_string(),
+                }
+            }
+            "update_profile" => {
+                let env = args.get("env").and_then(|v| v.as_str());
+                let Some(kind) = args.get("kind").and_then(|v| v.as_str()) else {
+                    return json!({ "error": "Missing required 'kind' argument ('auth', 'tls', or 'connections')." }).to_string();
+                };
+                let Some(name) = args.get("name").and_then(|v| v.as_str()) else {
+                    return json!({ "error": "Missing required 'name' argument." }).to_string();
+                };
+                let Some(config) = args.get("config").cloned() else {
+                    return json!({ "error": "Missing required 'config' object argument." })
+                        .to_string();
+                };
+                match self.update_profile(env, kind, name, config).await {
+                    Ok(val) => val.to_string(),
+                    Err(e) => json!({ "error": e.to_string() }).to_string(),
+                }
+            }
+            "delete_profile" => {
+                let env = args.get("env").and_then(|v| v.as_str());
+                let Some(kind) = args.get("kind").and_then(|v| v.as_str()) else {
+                    return json!({ "error": "Missing required 'kind' argument ('auth', 'tls', or 'connections')." }).to_string();
+                };
+                let Some(name) = args.get("name").and_then(|v| v.as_str()) else {
+                    return json!({ "error": "Missing required 'name' argument." }).to_string();
+                };
+                let force = args.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
+                match self.delete_profile(env, kind, name, force).await {
+                    Ok(val) => val.to_string(),
+                    Err(e) => json!({ "error": e.to_string() }).to_string(),
+                }
+            }
+            "validate_tls_profile" => {
+                let Some(config) = args.get("config").cloned() else {
+                    return json!({ "valid": false, "error": "Missing required 'config' object argument." }).to_string();
+                };
+                match self.validate_tls_profile(config).await {
+                    Ok(val) => val.to_string(),
+                    Err(e) => json!({ "valid": false, "error": e.to_string() }).to_string(),
+                }
+            }
             other => json!({ "error": format!("Unknown tool: {}", other) }).to_string(),
         }
+    }
+
+    fn validate_dsl(&self, yaml_str: &str, env_override: Option<&str>) -> Value {
+        let mut base = validate_dsl_payload(yaml_str);
+        if !base.get("valid").and_then(|v| v.as_bool()).unwrap_or(false) {
+            return base;
+        }
+        if let McpBackend::Embedded { profiles, .. } = self
+            && let Ok(plan) = TestPlan::from_yaml_str(yaml_str)
+            && let Ok(mut exec) = Compiler::compile(&plan)
+        {
+            if let Some(env_name) = env_override.map(str::trim).filter(|s| !s.is_empty()) {
+                exec.config.env = env_name.to_string();
+            }
+            let registry = ProfileRegistry::new(Some(Arc::clone(profiles)), None);
+            if let Err(err) = validate_profile_references(&exec, &registry)
+                && let Some(obj) = base.as_object_mut()
+            {
+                obj.insert("valid".to_string(), json!(false));
+                obj.insert(
+                    "errors".to_string(),
+                    json!([format!("Profile error: {err}")]),
+                );
+            } else if let Some(obj) = base.as_object_mut() {
+                obj.insert("env".to_string(), json!(exec.config.env));
+            }
+        }
+        base
     }
 
     async fn run_test(
@@ -161,10 +290,12 @@ impl McpBackend {
         yaml_content: &str,
         wait: bool,
         strict_variables: Option<bool>,
+        env_override: Option<&str>,
     ) -> Result<Value> {
         match self {
             McpBackend::Embedded {
                 sled,
+                profiles,
                 postgres,
                 limiter,
             } => {
@@ -173,6 +304,12 @@ impl McpBackend {
                 if let Some(strict) = strict_variables {
                     exec_plan.config.strict_variables = strict;
                 }
+                if let Some(env_name) = env_override.map(str::trim).filter(|s| !s.is_empty()) {
+                    exec_plan.config.env = env_name.to_string();
+                }
+                let profile_registry =
+                    Arc::new(ProfileRegistry::new(Some(Arc::clone(profiles)), None));
+                validate_profile_references(&exec_plan, &profile_registry)?;
                 let permit = limiter
                     .try_acquire(exec_plan.config.virtual_users)
                     .map_err(|e| anyhow::anyhow!("Concurrency limit exceeded: {}", e))?;
@@ -189,14 +326,16 @@ impl McpBackend {
 
                 if wait {
                     let _permit = permit;
-                    let manager = RunManager::with_postgres(exec_plan, sled_clone, pg_opt);
+                    let manager = RunManager::with_postgres(exec_plan, sled_clone, pg_opt)
+                        .with_profiles(profile_registry);
                     manager.execute().await?;
                     self.get_run_results(&run_id).await
                 } else {
                     let run_id_bg = run_id.clone();
                     tokio::spawn(async move {
                         let _permit = permit;
-                        let manager = RunManager::with_postgres(exec_plan, sled_clone, pg_opt);
+                        let manager = RunManager::with_postgres(exec_plan, sled_clone, pg_opt)
+                            .with_profiles(profile_registry);
                         if let Err(e) = manager.execute().await {
                             error!(run_id = %run_id_bg, error = %format!("{e:#}"), "mcp background run failed");
                         }
@@ -212,10 +351,13 @@ impl McpBackend {
                 let base = server_url.trim_end_matches('/');
                 let submit_url = format!("{}/api/v1/tests/run", base);
                 let mut payload = json!({ "yaml_content": yaml_content });
-                if let Some(strict) = strict_variables
-                    && let Some(obj) = payload.as_object_mut()
-                {
-                    obj.insert("strict_variables".to_string(), json!(strict));
+                if let Some(obj) = payload.as_object_mut() {
+                    if let Some(strict) = strict_variables {
+                        obj.insert("strict_variables".to_string(), json!(strict));
+                    }
+                    if let Some(env_name) = env_override.map(str::trim).filter(|s| !s.is_empty()) {
+                        obj.insert("env".to_string(), json!(env_name));
+                    }
                 }
                 let resp = client.post(&submit_url).json(&payload).send().await?;
                 if !resp.status().is_success() {
@@ -424,6 +566,256 @@ impl McpBackend {
                     anyhow::bail!("Failed to cancel run ({}): {}", status, body);
                 }
                 Ok(resp.json().await?)
+            }
+        }
+    }
+
+    async fn list_profiles(&self, env: Option<&str>, kind: Option<&str>) -> Result<Value> {
+        match self {
+            McpBackend::Embedded { profiles, .. } => {
+                let k_opt = kind.map(str::parse::<ProfileKind>).transpose()?;
+                let mut out = Vec::new();
+                if k_opt.is_none() || k_opt == Some(ProfileKind::Auth) {
+                    for p in profiles.list_auth(env)? {
+                        let mut v = serde_json::to_value(p)?;
+                        if let Some(obj) = v.as_object_mut() {
+                            obj.insert("kind".to_string(), json!("auth"));
+                        }
+                        out.push(v);
+                    }
+                }
+                if k_opt.is_none() || k_opt == Some(ProfileKind::Tls) {
+                    for p in profiles.list_tls(env)? {
+                        let mut v = serde_json::to_value(p)?;
+                        if let Some(obj) = v.as_object_mut() {
+                            obj.insert("kind".to_string(), json!("tls"));
+                        }
+                        out.push(v);
+                    }
+                }
+                if k_opt.is_none() || k_opt == Some(ProfileKind::Connections) {
+                    for p in profiles.list_connections(env)? {
+                        let mut v = serde_json::to_value(p)?;
+                        if let Some(obj) = v.as_object_mut() {
+                            obj.insert("kind".to_string(), json!("connections"));
+                        }
+                        out.push(v);
+                    }
+                }
+                Ok(json!({
+                    "environments": profiles.list_environments()?,
+                    "profiles": out
+                }))
+            }
+            McpBackend::Remote { server_url, client } => {
+                let base = server_url.trim_end_matches('/');
+                let envs: Vec<Value> = client
+                    .get(format!("{base}/api/v1/environments"))
+                    .send()
+                    .await?
+                    .error_for_status()?
+                    .json()
+                    .await?;
+                let target_envs: Vec<String> = match env {
+                    Some(e) => vec![e.to_string()],
+                    None => envs
+                        .iter()
+                        .filter_map(|e| e.get("name").and_then(|v| v.as_str()).map(str::to_string))
+                        .collect(),
+                };
+                let kinds: Vec<ProfileKind> = match kind {
+                    Some(k) => vec![k.parse()?],
+                    None => vec![
+                        ProfileKind::Auth,
+                        ProfileKind::Tls,
+                        ProfileKind::Connections,
+                    ],
+                };
+                let mut out = Vec::new();
+                for env_name in target_envs {
+                    for k in &kinds {
+                        let resp = client
+                            .get(format!(
+                                "{base}/api/v1/environments/{env_name}/{}",
+                                k.as_str()
+                            ))
+                            .send()
+                            .await?;
+                        if resp.status().is_success() {
+                            let arr: Vec<Value> = resp.json().await?;
+                            for mut item in arr {
+                                if let Some(obj) = item.as_object_mut() {
+                                    obj.insert("kind".to_string(), json!(k.as_str()));
+                                }
+                                out.push(item);
+                            }
+                        }
+                    }
+                }
+                Ok(json!({
+                    "environments": envs,
+                    "profiles": out
+                }))
+            }
+        }
+    }
+
+    async fn create_profile(
+        &self,
+        env: Option<&str>,
+        kind_raw: &str,
+        name: &str,
+        mut config: Value,
+    ) -> Result<Value> {
+        let kind: ProfileKind = kind_raw.parse()?;
+        match self {
+            McpBackend::Embedded { profiles, .. } => {
+                let view = match kind {
+                    ProfileKind::Auth => {
+                        let spec: AuthProfile = serde_json::from_value(config)?;
+                        serde_json::to_value(profiles.create_auth(env, name, spec)?)?
+                    }
+                    ProfileKind::Tls => {
+                        let spec: TlsProfile = serde_json::from_value(config)?;
+                        serde_json::to_value(profiles.create_tls(env, name, spec)?)?
+                    }
+                    ProfileKind::Connections => {
+                        let spec: ConnectionProfile = serde_json::from_value(config)?;
+                        serde_json::to_value(profiles.create_connection(env, name, spec)?)?
+                    }
+                };
+                Ok(view)
+            }
+            McpBackend::Remote { server_url, client } => {
+                let env_name = env.unwrap_or("default");
+                if let Some(obj) = config.as_object_mut() {
+                    obj.insert("name".to_string(), json!(name));
+                }
+                let resp = client
+                    .post(format!(
+                        "{}/api/v1/environments/{env_name}/{}",
+                        server_url.trim_end_matches('/'),
+                        kind.as_str()
+                    ))
+                    .json(&config)
+                    .send()
+                    .await?;
+                let status = resp.status();
+                let text = resp.text().await?;
+                if !status.is_success() {
+                    anyhow::bail!("HTTP {}: {}", status.as_u16(), text);
+                }
+                Ok(serde_json::from_str(&text)?)
+            }
+        }
+    }
+
+    async fn update_profile(
+        &self,
+        env: Option<&str>,
+        kind_raw: &str,
+        name: &str,
+        config: Value,
+    ) -> Result<Value> {
+        let kind: ProfileKind = kind_raw.parse()?;
+        match self {
+            McpBackend::Embedded { profiles, .. } => {
+                let view = match kind {
+                    ProfileKind::Auth => {
+                        let spec: AuthProfile = serde_json::from_value(config)?;
+                        serde_json::to_value(profiles.update_auth(env, name, spec)?)?
+                    }
+                    ProfileKind::Tls => {
+                        let spec: TlsProfile = serde_json::from_value(config)?;
+                        serde_json::to_value(profiles.update_tls(env, name, spec)?)?
+                    }
+                    ProfileKind::Connections => {
+                        let spec: ConnectionProfile = serde_json::from_value(config)?;
+                        serde_json::to_value(profiles.update_connection(env, name, spec)?)?
+                    }
+                };
+                Ok(view)
+            }
+            McpBackend::Remote { server_url, client } => {
+                let env_name = env.unwrap_or("default");
+                let resp = client
+                    .put(format!(
+                        "{}/api/v1/environments/{env_name}/{}/{name}",
+                        server_url.trim_end_matches('/'),
+                        kind.as_str()
+                    ))
+                    .json(&config)
+                    .send()
+                    .await?;
+                let status = resp.status();
+                let text = resp.text().await?;
+                if !status.is_success() {
+                    anyhow::bail!("HTTP {}: {}", status.as_u16(), text);
+                }
+                Ok(serde_json::from_str(&text)?)
+            }
+        }
+    }
+
+    async fn delete_profile(
+        &self,
+        env: Option<&str>,
+        kind_raw: &str,
+        name: &str,
+        force: bool,
+    ) -> Result<Value> {
+        let kind: ProfileKind = kind_raw.parse()?;
+        match self {
+            McpBackend::Embedded { profiles, .. } => {
+                profiles.delete(env, kind, name, force)?;
+                Ok(json!({
+                    "deleted": true,
+                    "env": env.unwrap_or("default"),
+                    "kind": kind.as_str(),
+                    "name": name
+                }))
+            }
+            McpBackend::Remote { server_url, client } => {
+                let env_name = env.unwrap_or("default");
+                let resp = client
+                    .delete(format!(
+                        "{}/api/v1/environments/{env_name}/{}/{name}?force={force}",
+                        server_url.trim_end_matches('/'),
+                        kind.as_str()
+                    ))
+                    .send()
+                    .await?;
+                let status = resp.status();
+                let text = resp.text().await?;
+                if !status.is_success() {
+                    anyhow::bail!("HTTP {}: {}", status.as_u16(), text);
+                }
+                Ok(serde_json::from_str(&text)?)
+            }
+        }
+    }
+
+    async fn validate_tls_profile(&self, config: Value) -> Result<Value> {
+        match self {
+            McpBackend::Embedded { .. } => {
+                let tls: TlsProfile = serde_json::from_value(config)?;
+                let meta = tls.validate()?;
+                Ok(json!({
+                    "valid": true,
+                    "metadata": meta
+                }))
+            }
+            McpBackend::Remote { server_url, client } => {
+                let resp = client
+                    .post(format!(
+                        "{}/api/v1/profiles/validate-tls",
+                        server_url.trim_end_matches('/')
+                    ))
+                    .json(&config)
+                    .send()
+                    .await?;
+                let text = resp.text().await?;
+                Ok(serde_json::from_str(&text)?)
             }
         }
     }
@@ -753,13 +1145,17 @@ impl McpServer {
 
         let validate_dsl_tool = Tool {
             name: "validate_dsl".to_string(),
-            description: Some("Parse and compile an Evento YAML test plan to verify syntax, durations, branch targets, and mock strategy without executing requests.".to_string()),
+            description: Some("Parse and compile an Evento YAML test plan to verify syntax, durations, branch targets, profile references, and mock strategy without executing requests.".to_string()),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "yaml_content": {
                         "type": "string",
                         "description": "Raw YAML string representing the Evento test plan."
+                    },
+                    "env": {
+                        "type": "string",
+                        "description": "Optional environment namespace override for validating profile references."
                     }
                 },
                 "required": ["yaml_content"]
@@ -784,6 +1180,10 @@ impl McpServer {
                     "strict_variables": {
                         "type": "boolean",
                         "description": "Fail steps cleanly when any ${...} interpolation expression is unresolved (overrides config.strict_variables)."
+                    },
+                    "env": {
+                        "type": "string",
+                        "description": "Optional environment namespace override (e.g. 'dev', 'stage', 'prod')."
                     }
                 },
                 "required": ["yaml_content"]
@@ -836,6 +1236,83 @@ impl McpServer {
             annotations: None,
         };
 
+        let list_profiles_tool = Tool {
+            name: "list_profiles".to_string(),
+            description: Some(
+                "List environment namespaces and secret-masked auth, TLS, and connection profiles."
+                    .to_string(),
+            ),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "env": { "type": "string", "description": "Optional environment filter (e.g. 'dev', 'stage', 'default')." },
+                    "kind": { "type": "string", "enum": ["auth", "tls", "connections"], "description": "Optional profile kind filter." }
+                }
+            }),
+            annotations: None,
+        };
+
+        let create_profile_tool = Tool {
+            name: "create_profile".to_string(),
+            description: Some("Create an auth, TLS, or connection profile in an environment namespace (runs full X.509/key-match validation on TLS profiles).".to_string()),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "env": { "type": "string", "description": "Environment namespace (defaults to 'default')." },
+                    "kind": { "type": "string", "enum": ["auth", "tls", "connections"] },
+                    "name": { "type": "string", "description": "Unique profile name." },
+                    "config": { "type": "object", "description": "Profile configuration payload." }
+                },
+                "required": ["kind", "name", "config"]
+            }),
+            annotations: None,
+        };
+
+        let update_profile_tool = Tool {
+            name: "update_profile".to_string(),
+            description: Some("Update an existing auth, TLS, or connection profile (preserves existing secrets when omitted or '[REDACTED]').".to_string()),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "env": { "type": "string", "description": "Environment namespace (defaults to 'default')." },
+                    "kind": { "type": "string", "enum": ["auth", "tls", "connections"] },
+                    "name": { "type": "string", "description": "Profile name." },
+                    "config": { "type": "object", "description": "Updated profile configuration payload." }
+                },
+                "required": ["kind", "name", "config"]
+            }),
+            annotations: None,
+        };
+
+        let delete_profile_tool = Tool {
+            name: "delete_profile".to_string(),
+            description: Some("Delete an auth, TLS, or connection profile. Fails with conflict listing referencers unless force=true.".to_string()),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "env": { "type": "string", "description": "Environment namespace (defaults to 'default')." },
+                    "kind": { "type": "string", "enum": ["auth", "tls", "connections"] },
+                    "name": { "type": "string", "description": "Profile name." },
+                    "force": { "type": "boolean", "description": "Force delete even if referenced by connections." }
+                },
+                "required": ["kind", "name"]
+            }),
+            annotations: None,
+        };
+
+        let validate_tls_profile_tool = Tool {
+            name: "validate_tls_profile".to_string(),
+            description: Some("Validate a TLS/mTLS profile (PEM parsing, private-key-to-cert cryptographic verification, and X.509 subject/expiry inspection).".to_string()),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "config": { "type": "object", "description": "TlsProfile configuration payload." }
+                },
+                "required": ["config"]
+            }),
+            annotations: None,
+        };
+
         *backend_slot().write().await = Some(self.backend.clone());
 
         let protocol = Server::builder(
@@ -856,6 +1333,11 @@ impl McpServer {
         .register_tool(get_run_results_tool, tool_get_run_results)
         .register_tool(list_runs_tool, tool_list_runs)
         .register_tool(cancel_run_tool, tool_cancel_run)
+        .register_tool(list_profiles_tool, tool_list_profiles)
+        .register_tool(create_profile_tool, tool_create_profile)
+        .register_tool(update_profile_tool, tool_update_profile)
+        .register_tool(delete_profile_tool, tool_delete_profile)
+        .register_tool(validate_tls_profile_tool, tool_validate_tls_profile)
         .build();
 
         match &self.transport {

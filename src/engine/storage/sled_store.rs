@@ -1,10 +1,12 @@
 use crate::engine::config::StorageConfig;
 use anyhow::{Context, Result};
 use std::fs;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug)]
 pub struct SledStore {
     db: sled::Db,
+    data_dir: PathBuf,
 }
 
 impl SledStore {
@@ -24,7 +26,43 @@ impl SledStore {
             .open()
             .with_context(|| format!("Failed to open Sled database at {:?}", dir))?;
 
-        Ok(Self { db })
+        Ok(Self {
+            db,
+            data_dir: config.data_dir.clone(),
+        })
+    }
+
+    /// Returns the root data directory backing this Sled store.
+    #[must_use]
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    /// Inserts raw bytes under `key`.
+    pub fn put_raw(&self, key: &str, value: &[u8]) -> Result<()> {
+        self.db.insert(key, value)?;
+        Ok(())
+    }
+
+    /// Retrieves raw bytes stored under `key`.
+    pub fn get_raw(&self, key: &str) -> Result<Option<Vec<u8>>> {
+        Ok(self.db.get(key)?.map(|ivec| ivec.to_vec()))
+    }
+
+    /// Removes `key`, returning `true` if a value existed.
+    pub fn delete_raw(&self, key: &str) -> Result<bool> {
+        Ok(self.db.remove(key)?.is_some())
+    }
+
+    /// Scans all key-value pairs whose UTF-8 key begins with `prefix`.
+    pub fn scan_prefix_raw(&self, prefix: &str) -> Result<Vec<(String, Vec<u8>)>> {
+        let mut out = Vec::new();
+        for entry in self.db.scan_prefix(prefix) {
+            let (k, v) = entry?;
+            let key = String::from_utf8(k.to_vec())?;
+            out.push((key, v.to_vec()));
+        }
+        Ok(out)
     }
 
     /// Store a run state machine entry

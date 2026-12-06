@@ -1,0 +1,1094 @@
+use crate::dsl::dsl_parser::ProtoFiles;
+use crate::engine::config::parse_duration;
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::fmt;
+use std::str::FromStr;
+use thiserror::Error;
+
+/// Default environment namespace when none is specified.
+pub const DEFAULT_ENV: &str = "default";
+
+/// Sentinel string returned for masked secret fields in API/UI/MCP responses.
+pub const REDACTED_SENTINEL: &str = "[REDACTED]";
+
+/// Kind of profile stored under an environment namespace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProfileKind {
+    Auth,
+    Tls,
+    Connections,
+}
+
+impl ProfileKind {
+    /// Returns the canonical key segment used in Sled and REST paths.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auth => "auth",
+            Self::Tls => "tls",
+            Self::Connections => "connections",
+        }
+    }
+}
+
+impl fmt::Display for ProfileKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ProfileKind {
+    type Err = ProfileError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auth" | "auth_profile" | "auth_profiles" => Ok(Self::Auth),
+            "tls" | "tls_profile" | "tls_profiles" => Ok(Self::Tls),
+            "connections" | "connection" => Ok(Self::Connections),
+            other => Err(ProfileError::Validation(format!(
+                "invalid profile kind '{other}': expected 'auth', 'tls', or 'connections'"
+            ))),
+        }
+    }
+}
+
+/// Domain errors returned by profile storage, validation, crypto, and secret resolution.
+#[derive(Debug, Error)]
+pub enum ProfileError {
+    #[error("profile '{name}' ({kind}) not found in environment '{env}'")]
+    NotFound {
+        env: String,
+        kind: String,
+        name: String,
+    },
+
+    #[error("profile '{name}' ({kind}) already exists in environment '{env}'")]
+    AlreadyExists {
+        env: String,
+        kind: String,
+        name: String,
+    },
+
+    #[error("{0}")]
+    Validation(String),
+
+    #[error("{message}")]
+    Conflict {
+        message: String,
+        referencing_connections: Vec<String>,
+    },
+
+    #[error("profile encryption error: {0}")]
+    Crypto(String),
+
+    #[error("secret resolution error: {0}")]
+    SecretResolution(String),
+
+    #[error("profile storage error: {0}")]
+    Storage(String),
+}
+
+/// Validates an environment or profile identifier (`[A-Za-z0-9._-]+`).
+pub fn validate_profile_identifier(label: &str, value: &str) -> Result<String, ProfileError> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(ProfileError::Validation(format!(
+            "{label} must not be empty"
+        )));
+    }
+    if trimmed.len() > 128 {
+        return Err(ProfileError::Validation(format!(
+            "{label} '{trimmed}' exceeds maximum length of 128 characters"
+        )));
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        return Err(ProfileError::Validation(format!(
+            "{label} '{trimmed}' may only contain ASCII letters, digits, '-', '_', and '.'"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Normalizes an optional environment name, falling back to [`DEFAULT_ENV`].
+#[must_use]
+pub fn normalize_env(env: Option<&str>) -> String {
+    env.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_ENV)
+        .to_string()
+}
+
+/// Client authentication method for RFC 6749 OAuth2 client-credentials token requests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OAuth2AuthMethod {
+    #[default]
+    ClientSecretBasic,
+    ClientSecretPost,
+}
+
+/// Reusable authentication profile definition.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AuthProfile {
+    Bearer {
+        #[serde(default)]
+        token: String,
+    },
+    Basic {
+        username: String,
+        #[serde(default)]
+        password: String,
+    },
+    ApiKey {
+        #[serde(default)]
+        key: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        header: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        query_param: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prefix: Option<String>,
+    },
+    Credentials {
+        username: String,
+        #[serde(default)]
+        password: String,
+    },
+    Oauth2ClientCredentials {
+        token_url: String,
+        client_id: String,
+        #[serde(default)]
+        client_secret: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scope: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        audience: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        auth_method: Option<OAuth2AuthMethod>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        refresh_margin_secs: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tls_profile: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retry_on_401: Option<bool>,
+    },
+    TokenEndpoint {
+        token_url: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        method: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        headers: Option<HashMap<String, String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        body: Option<serde_json::Value>,
+        token_json_path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expires_in_json_path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        default_ttl_secs: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        refresh_margin_secs: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tls_profile: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retry_on_401: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        token_prefix: Option<String>,
+    },
+}
+
+impl fmt::Debug for AuthProfile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Bearer { .. } => f
+                .debug_struct("Bearer")
+                .field("token", &REDACTED_SENTINEL)
+                .finish(),
+            Self::Basic { username, .. } => f
+                .debug_struct("Basic")
+                .field("username", username)
+                .field("password", &REDACTED_SENTINEL)
+                .finish(),
+            Self::ApiKey {
+                header,
+                query_param,
+                prefix,
+                ..
+            } => f
+                .debug_struct("ApiKey")
+                .field("key", &REDACTED_SENTINEL)
+                .field("header", header)
+                .field("query_param", query_param)
+                .field("prefix", prefix)
+                .finish(),
+            Self::Credentials { username, .. } => f
+                .debug_struct("Credentials")
+                .field("username", username)
+                .field("password", &REDACTED_SENTINEL)
+                .finish(),
+            Self::Oauth2ClientCredentials {
+                token_url,
+                client_id,
+                scope,
+                audience,
+                auth_method,
+                refresh_margin_secs,
+                tls_profile,
+                retry_on_401,
+                ..
+            } => f
+                .debug_struct("Oauth2ClientCredentials")
+                .field("token_url", token_url)
+                .field("client_id", client_id)
+                .field("client_secret", &REDACTED_SENTINEL)
+                .field("scope", scope)
+                .field("audience", audience)
+                .field("auth_method", auth_method)
+                .field("refresh_margin_secs", refresh_margin_secs)
+                .field("tls_profile", tls_profile)
+                .field("retry_on_401", retry_on_401)
+                .finish(),
+            Self::TokenEndpoint {
+                token_url,
+                method,
+                token_json_path,
+                expires_in_json_path,
+                default_ttl_secs,
+                refresh_margin_secs,
+                tls_profile,
+                retry_on_401,
+                token_prefix,
+                ..
+            } => f
+                .debug_struct("TokenEndpoint")
+                .field("token_url", token_url)
+                .field("method", method)
+                .field("headers", &REDACTED_SENTINEL)
+                .field("body", &REDACTED_SENTINEL)
+                .field("token_json_path", token_json_path)
+                .field("expires_in_json_path", expires_in_json_path)
+                .field("default_ttl_secs", default_ttl_secs)
+                .field("refresh_margin_secs", refresh_margin_secs)
+                .field("tls_profile", tls_profile)
+                .field("retry_on_401", retry_on_401)
+                .field("token_prefix", token_prefix)
+                .finish(),
+        }
+    }
+}
+
+fn validate_http_url(label: &str, raw: &str) -> Result<(), ProfileError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ProfileError::Validation(format!(
+            "{label} must not be empty"
+        )));
+    }
+    if trimmed.contains("${") {
+        return Ok(());
+    }
+    let parsed = url::Url::parse(trimmed)
+        .map_err(|e| ProfileError::Validation(format!("invalid {label} '{trimmed}': {e}")))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(ProfileError::Validation(format!(
+            "invalid {label} '{trimmed}': scheme must be http or https"
+        )));
+    }
+    Ok(())
+}
+
+fn is_preserve_sentinel(value: &str) -> bool {
+    let trimmed = value.trim();
+    trimmed.is_empty() || trimmed == REDACTED_SENTINEL
+}
+
+fn is_sensitive_header_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("authorization")
+        || lower.contains("token")
+        || lower.contains("secret")
+        || lower.contains("password")
+        || lower.contains("api-key")
+        || lower.contains("api_key")
+        || lower.contains("cookie")
+}
+
+fn mask_json_secrets(val: &mut serde_json::Value) -> bool {
+    let mut masked = false;
+    match val {
+        serde_json::Value::Object(map) => {
+            for (k, child) in map.iter_mut() {
+                if is_sensitive_header_name(k) {
+                    if !matches!(child, serde_json::Value::String(s) if s.is_empty()) {
+                        *child = serde_json::Value::String(REDACTED_SENTINEL.to_string());
+                        masked = true;
+                    }
+                } else if mask_json_secrets(child) {
+                    masked = true;
+                }
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items.iter_mut() {
+                if mask_json_secrets(item) {
+                    masked = true;
+                }
+            }
+        }
+        _ => {}
+    }
+    masked
+}
+
+fn restore_json_secrets(incoming: &mut serde_json::Value, existing: &serde_json::Value) {
+    match (incoming, existing) {
+        (serde_json::Value::Object(in_map), serde_json::Value::Object(ex_map)) => {
+            for (k, in_val) in in_map.iter_mut() {
+                if let Some(ex_val) = ex_map.get(k) {
+                    if is_sensitive_header_name(k)
+                        && let Some(s) = in_val.as_str()
+                        && is_preserve_sentinel(s)
+                    {
+                        *in_val = ex_val.clone();
+                        continue;
+                    }
+                    restore_json_secrets(in_val, ex_val);
+                }
+            }
+        }
+        (serde_json::Value::Array(in_arr), serde_json::Value::Array(ex_arr)) => {
+            for (in_item, ex_item) in in_arr.iter_mut().zip(ex_arr.iter()) {
+                restore_json_secrets(in_item, ex_item);
+            }
+        }
+        _ => {}
+    }
+}
+
+impl AuthProfile {
+    /// Validates structural correctness and required fields of this auth profile.
+    pub fn validate(&self) -> Result<(), ProfileError> {
+        match self {
+            Self::Bearer { token } => {
+                if token.trim().is_empty() || token.trim() == REDACTED_SENTINEL {
+                    return Err(ProfileError::Validation(
+                        "bearer auth profile requires a non-empty 'token'".to_string(),
+                    ));
+                }
+            }
+            Self::Basic { username, password } => {
+                if username.trim().is_empty() {
+                    return Err(ProfileError::Validation(
+                        "basic auth profile requires a non-empty 'username'".to_string(),
+                    ));
+                }
+                if password.trim().is_empty() || password.trim() == REDACTED_SENTINEL {
+                    return Err(ProfileError::Validation(
+                        "basic auth profile requires a non-empty 'password'".to_string(),
+                    ));
+                }
+            }
+            Self::ApiKey {
+                key,
+                header,
+                query_param,
+                ..
+            } => {
+                if key.trim().is_empty() || key.trim() == REDACTED_SENTINEL {
+                    return Err(ProfileError::Validation(
+                        "api_key auth profile requires a non-empty 'key'".to_string(),
+                    ));
+                }
+                let has_header = header.as_deref().is_some_and(|s| !s.trim().is_empty());
+                let has_query = query_param.as_deref().is_some_and(|s| !s.trim().is_empty());
+                if has_header == has_query {
+                    return Err(ProfileError::Validation(
+                        "api_key auth profile must specify exactly one of 'header' or 'query_param'"
+                            .to_string(),
+                    ));
+                }
+            }
+            Self::Credentials { username, password } => {
+                if username.trim().is_empty() {
+                    return Err(ProfileError::Validation(
+                        "credentials auth profile requires a non-empty 'username'".to_string(),
+                    ));
+                }
+                if password.trim().is_empty() || password.trim() == REDACTED_SENTINEL {
+                    return Err(ProfileError::Validation(
+                        "credentials auth profile requires a non-empty 'password'".to_string(),
+                    ));
+                }
+            }
+            Self::Oauth2ClientCredentials {
+                token_url,
+                client_id,
+                client_secret,
+                tls_profile,
+                ..
+            } => {
+                validate_http_url("token_url", token_url)?;
+                if client_id.trim().is_empty() {
+                    return Err(ProfileError::Validation(
+                        "oauth2_client_credentials requires a non-empty 'client_id'".to_string(),
+                    ));
+                }
+                if client_secret.trim().is_empty() || client_secret.trim() == REDACTED_SENTINEL {
+                    return Err(ProfileError::Validation(
+                        "oauth2_client_credentials requires a non-empty 'client_secret'"
+                            .to_string(),
+                    ));
+                }
+                if let Some(tls) = tls_profile {
+                    validate_profile_identifier("tls_profile", tls)?;
+                }
+            }
+            Self::TokenEndpoint {
+                token_url,
+                method,
+                token_json_path,
+                tls_profile,
+                ..
+            } => {
+                validate_http_url("token_url", token_url)?;
+                if token_json_path.trim().is_empty() {
+                    return Err(ProfileError::Validation(
+                        "token_endpoint requires a non-empty 'token_json_path'".to_string(),
+                    ));
+                }
+                if let Some(m) = method {
+                    let upper = m.trim().to_ascii_uppercase();
+                    if !matches!(upper.as_str(), "GET" | "POST" | "PUT") {
+                        return Err(ProfileError::Validation(format!(
+                            "token_endpoint method '{m}' must be GET, POST, or PUT"
+                        )));
+                    }
+                }
+                if let Some(tls) = tls_profile {
+                    validate_profile_identifier("tls_profile", tls)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns the optional TLS profile referenced by dynamic token issuers.
+    #[must_use]
+    pub fn referenced_tls_profile(&self) -> Option<&str> {
+        match self {
+            Self::Oauth2ClientCredentials { tls_profile, .. }
+            | Self::TokenEndpoint { tls_profile, .. } => tls_profile.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// Returns a secret-masked copy of this auth profile and whether a secret was present.
+    #[must_use]
+    pub fn masked(&self) -> (Self, bool) {
+        let mut copy = self.clone();
+        let has_secret = match &mut copy {
+            Self::Bearer { token } => {
+                let present = !token.is_empty();
+                if present {
+                    *token = REDACTED_SENTINEL.to_string();
+                }
+                present
+            }
+            Self::Basic { password, .. } | Self::Credentials { password, .. } => {
+                let present = !password.is_empty();
+                if present {
+                    *password = REDACTED_SENTINEL.to_string();
+                }
+                present
+            }
+            Self::ApiKey { key, .. } => {
+                let present = !key.is_empty();
+                if present {
+                    *key = REDACTED_SENTINEL.to_string();
+                }
+                present
+            }
+            Self::Oauth2ClientCredentials { client_secret, .. } => {
+                let present = !client_secret.is_empty();
+                if present {
+                    *client_secret = REDACTED_SENTINEL.to_string();
+                }
+                present
+            }
+            Self::TokenEndpoint { headers, body, .. } => {
+                let mut present = false;
+                if let Some(hdrs) = headers {
+                    for (k, v) in hdrs.iter_mut() {
+                        if is_sensitive_header_name(k) && !v.is_empty() {
+                            *v = REDACTED_SENTINEL.to_string();
+                            present = true;
+                        }
+                    }
+                }
+                if let Some(body_val) = body
+                    && mask_json_secrets(body_val)
+                {
+                    present = true;
+                }
+                present
+            }
+        };
+        (copy, has_secret)
+    }
+
+    /// Restores omitted or `"[REDACTED]"` secret fields from `existing` during updates.
+    pub fn preserve_secrets_from(&mut self, existing: &Self) {
+        match (self, existing) {
+            (Self::Bearer { token }, Self::Bearer { token: old_tok }) => {
+                if is_preserve_sentinel(token) {
+                    *token = old_tok.clone();
+                }
+            }
+            (
+                Self::Basic { password, .. },
+                Self::Basic {
+                    password: old_pw, ..
+                },
+            )
+            | (
+                Self::Credentials { password, .. },
+                Self::Credentials {
+                    password: old_pw, ..
+                },
+            ) => {
+                if is_preserve_sentinel(password) {
+                    *password = old_pw.clone();
+                }
+            }
+            (Self::ApiKey { key, .. }, Self::ApiKey { key: old_key, .. }) => {
+                if is_preserve_sentinel(key) {
+                    *key = old_key.clone();
+                }
+            }
+            (
+                Self::Oauth2ClientCredentials { client_secret, .. },
+                Self::Oauth2ClientCredentials {
+                    client_secret: old_secret,
+                    ..
+                },
+            ) => {
+                if is_preserve_sentinel(client_secret) {
+                    *client_secret = old_secret.clone();
+                }
+            }
+            (
+                Self::TokenEndpoint { headers, body, .. },
+                Self::TokenEndpoint {
+                    headers: old_headers,
+                    body: old_body,
+                    ..
+                },
+            ) => {
+                if let (Some(hdrs), Some(old_hdrs)) = (headers.as_mut(), old_headers.as_ref()) {
+                    for (k, v) in hdrs.iter_mut() {
+                        if is_sensitive_header_name(k)
+                            && is_preserve_sentinel(v)
+                            && let Some(old_v) = old_hdrs.get(k)
+                        {
+                            *v = old_v.clone();
+                        }
+                    }
+                }
+                if let (Some(in_body), Some(ex_body)) = (body.as_mut(), old_body.as_ref()) {
+                    restore_json_secrets(in_body, ex_body);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Reusable TLS/mTLS profile supporting file paths (CLI/GitOps) and inline PEM strings (UI/MCP).
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TlsProfile {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca_cert_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca_cert_pem: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_cert_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_cert_pem: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_key_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_key_pem: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub insecure_skip_verify: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub starttls: Option<bool>,
+}
+
+impl fmt::Debug for TlsProfile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TlsProfile")
+            .field("ca_cert_path", &self.ca_cert_path)
+            .field(
+                "ca_cert_pem",
+                &self.ca_cert_pem.as_ref().map(|_| "<PEM_PRESENT>"),
+            )
+            .field("client_cert_path", &self.client_cert_path)
+            .field(
+                "client_cert_pem",
+                &self.client_cert_pem.as_ref().map(|_| "<PEM_PRESENT>"),
+            )
+            .field("client_key_path", &self.client_key_path)
+            .field(
+                "client_key_pem",
+                &self.client_key_pem.as_ref().map(|_| REDACTED_SENTINEL),
+            )
+            .field("domain_name", &self.domain_name)
+            .field("insecure_skip_verify", &self.insecure_skip_verify)
+            .field("starttls", &self.starttls)
+            .finish()
+    }
+}
+
+impl TlsProfile {
+    /// Returns a secret-masked copy (redacting inline `client_key_pem`) and `has_secret`.
+    #[must_use]
+    pub fn masked(&self) -> (Self, bool) {
+        let mut copy = self.clone();
+        let has_secret = copy
+            .client_key_pem
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+        if has_secret {
+            copy.client_key_pem = Some(REDACTED_SENTINEL.to_string());
+        }
+        (copy, has_secret)
+    }
+
+    /// Restores omitted or `"[REDACTED]"` `client_key_pem` from `existing` when updating.
+    pub fn preserve_secrets_from(&mut self, existing: &Self) {
+        let replace = match self.client_key_pem.as_deref() {
+            Some(s) => is_preserve_sentinel(s),
+            None => self
+                .client_key_path
+                .as_deref()
+                .is_none_or(|p| p.trim().is_empty()),
+        };
+        if replace && existing.client_key_pem.is_some() && self.client_key_path.is_none() {
+            self.client_key_pem = existing.client_key_pem.clone();
+        }
+    }
+}
+
+/// Cookie isolation mode for HTTP connection pools.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HttpCookieMode {
+    #[default]
+    PerVu,
+    None,
+}
+
+/// Shared pool tuning settings across protocol connections.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PoolConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_connections: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acquire_timeout: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_timeout: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_idle_per_host: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cookie_mode: Option<HttpCookieMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channels: Option<usize>,
+}
+
+impl PoolConfig {
+    /// Validates duration strings and positive numeric bounds.
+    pub fn validate(&self) -> Result<(), ProfileError> {
+        if self.max_connections == Some(0) {
+            return Err(ProfileError::Validation(
+                "pool.max_connections must be at least 1".to_string(),
+            ));
+        }
+        if self.channels == Some(0) {
+            return Err(ProfileError::Validation(
+                "pool.channels must be at least 1".to_string(),
+            ));
+        }
+        if let Some(acq) = &self.acquire_timeout {
+            match parse_duration(acq) {
+                Some(d) if !d.is_zero() => {}
+                _ => {
+                    return Err(ProfileError::Validation(format!(
+                        "invalid pool.acquire_timeout '{acq}': expected positive duration like '5s'"
+                    )));
+                }
+            }
+        }
+        if let Some(idle) = &self.idle_timeout {
+            match parse_duration(idle) {
+                Some(d) if !d.is_zero() => {}
+                _ => {
+                    return Err(ProfileError::Validation(format!(
+                        "invalid pool.idle_timeout '{idle}': expected positive duration like '60s'"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Supported target protocol types for named connection profiles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectionProtocol {
+    Http,
+    Grpc,
+    Postgres,
+    Ldap,
+    Kafka,
+    Cassandra,
+}
+
+impl ConnectionProtocol {
+    /// Returns the canonical lowercase protocol name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Http => "http",
+            Self::Grpc => "grpc",
+            Self::Postgres => "postgres",
+            Self::Ldap => "ldap",
+            Self::Kafka => "kafka",
+            Self::Cassandra => "cassandra",
+        }
+    }
+}
+
+/// Reusable connection profile combining endpoint settings, pool tuning, auth, and TLS.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectionProfile {
+    pub protocol: ConnectionProtocol,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth: Option<AuthProfile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls: Option<TlsProfile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool: Option<PoolConfig>,
+
+    // HTTP fields
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub headers: Option<HashMap<String, String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<String>,
+
+    // gRPC / LDAP shared endpoint field
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proto: Option<ProtoFiles>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proto_includes: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub descriptor_set: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<HashMap<String, String>>,
+
+    // Postgres fields
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub database: Option<String>,
+
+    // LDAP fields
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bind_dn: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_dn: Option<String>,
+
+    // Kafka fields
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brokers: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topic: Option<String>,
+
+    // Cassandra fields
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nodes: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keyspace: Option<String>,
+}
+
+impl ConnectionProfile {
+    /// Validates mutual-exclusion rules, protocol-required target fields, pool config, and inline auth/tls.
+    pub fn validate(&self) -> Result<(), ProfileError> {
+        if self.auth_profile.is_some() && self.auth.is_some() {
+            return Err(ProfileError::Validation(
+                "connection cannot specify both 'auth_profile' and inline 'auth'".to_string(),
+            ));
+        }
+        if self.tls_profile.is_some() && self.tls.is_some() {
+            return Err(ProfileError::Validation(
+                "connection cannot specify both 'tls_profile' and inline 'tls'".to_string(),
+            ));
+        }
+        if let Some(auth_ref) = &self.auth_profile {
+            validate_profile_identifier("auth_profile", auth_ref)?;
+        }
+        if let Some(tls_ref) = &self.tls_profile {
+            validate_profile_identifier("tls_profile", tls_ref)?;
+        }
+        if let Some(inline_auth) = &self.auth {
+            inline_auth.validate()?;
+        }
+        if let Some(inline_tls) = &self.tls {
+            inline_tls.validate()?;
+        }
+        if let Some(pool) = &self.pool {
+            pool.validate()?;
+        }
+        if let Some(t) = &self.timeout {
+            match parse_duration(t) {
+                Some(d) if !d.is_zero() => {}
+                _ => {
+                    return Err(ProfileError::Validation(format!(
+                        "invalid connection timeout '{t}': expected positive duration like '10s'"
+                    )));
+                }
+            }
+        }
+
+        match self.protocol {
+            ConnectionProtocol::Http => {
+                let base = self.base_url.as_deref().map(str::trim).unwrap_or("");
+                if base.is_empty() {
+                    return Err(ProfileError::Validation(
+                        "http connection requires 'base_url'".to_string(),
+                    ));
+                }
+                validate_http_url("base_url", base)?;
+            }
+            ConnectionProtocol::Grpc => {
+                if self
+                    .endpoint
+                    .as_deref()
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .is_empty()
+                {
+                    return Err(ProfileError::Validation(
+                        "grpc connection requires 'endpoint'".to_string(),
+                    ));
+                }
+            }
+            ConnectionProtocol::Postgres => {
+                let has_url = self.url.as_deref().is_some_and(|s| !s.trim().is_empty());
+                let has_host = self.host.as_deref().is_some_and(|s| !s.trim().is_empty());
+                if !has_url && !has_host {
+                    return Err(ProfileError::Validation(
+                        "postgres connection requires 'url' or 'host'".to_string(),
+                    ));
+                }
+            }
+            ConnectionProtocol::Ldap => {
+                if self
+                    .endpoint
+                    .as_deref()
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .is_empty()
+                {
+                    return Err(ProfileError::Validation(
+                        "ldap connection requires 'endpoint'".to_string(),
+                    ));
+                }
+            }
+            ConnectionProtocol::Kafka => {
+                let has_brokers = self
+                    .brokers
+                    .as_ref()
+                    .is_some_and(|b| b.iter().any(|item| !item.trim().is_empty()));
+                if !has_brokers {
+                    return Err(ProfileError::Validation(
+                        "kafka connection requires non-empty 'brokers'".to_string(),
+                    ));
+                }
+            }
+            ConnectionProtocol::Cassandra => {
+                let has_nodes = self
+                    .nodes
+                    .as_ref()
+                    .is_some_and(|n| n.iter().any(|item| !item.trim().is_empty()));
+                if !has_nodes {
+                    return Err(ProfileError::Validation(
+                        "cassandra connection requires non-empty 'nodes'".to_string(),
+                    ));
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Returns a secret-masked copy of this connection profile and `has_secret`.
+    #[must_use]
+    pub fn masked(&self) -> (Self, bool) {
+        let mut copy = self.clone();
+        let mut has_secret = false;
+
+        if let Some(auth) = &self.auth {
+            let (masked_auth, auth_secret) = auth.masked();
+            copy.auth = Some(masked_auth);
+            has_secret |= auth_secret;
+        }
+        if let Some(tls) = &self.tls {
+            let (masked_tls, tls_secret) = tls.masked();
+            copy.tls = Some(masked_tls);
+            has_secret |= tls_secret;
+        }
+        if let Some(hdrs) = &mut copy.headers {
+            for (k, v) in hdrs.iter_mut() {
+                if is_sensitive_header_name(k) && !v.is_empty() {
+                    *v = REDACTED_SENTINEL.to_string();
+                    has_secret = true;
+                }
+            }
+        }
+        if let Some(meta) = &mut copy.metadata {
+            for (k, v) in meta.iter_mut() {
+                if is_sensitive_header_name(k) && !v.is_empty() {
+                    *v = REDACTED_SENTINEL.to_string();
+                    has_secret = true;
+                }
+            }
+        }
+        if let Some(url) = &mut copy.url
+            && let Ok(mut parsed) = url::Url::parse(url)
+            && parsed.password().is_some()
+        {
+            let _ = parsed.set_password(Some(REDACTED_SENTINEL));
+            *url = parsed.to_string();
+            has_secret = true;
+        }
+
+        (copy, has_secret)
+    }
+
+    /// Restores omitted or `"[REDACTED]"` inline secrets from `existing`.
+    pub fn preserve_secrets_from(&mut self, existing: &Self) {
+        if let (Some(in_auth), Some(ex_auth)) = (&mut self.auth, &existing.auth) {
+            in_auth.preserve_secrets_from(ex_auth);
+        }
+        if let (Some(in_tls), Some(ex_tls)) = (&mut self.tls, &existing.tls) {
+            in_tls.preserve_secrets_from(ex_tls);
+        }
+        if let (Some(hdrs), Some(ex_hdrs)) = (&mut self.headers, &existing.headers) {
+            for (k, v) in hdrs.iter_mut() {
+                if is_sensitive_header_name(k)
+                    && is_preserve_sentinel(v)
+                    && let Some(old_v) = ex_hdrs.get(k)
+                {
+                    *v = old_v.clone();
+                }
+            }
+        }
+        if let (Some(meta), Some(ex_meta)) = (&mut self.metadata, &existing.metadata) {
+            for (k, v) in meta.iter_mut() {
+                if is_sensitive_header_name(k)
+                    && is_preserve_sentinel(v)
+                    && let Some(old_v) = ex_meta.get(k)
+                {
+                    *v = old_v.clone();
+                }
+            }
+        }
+        if let (Some(in_url), Some(ex_url)) = (&mut self.url, &existing.url)
+            && let (Ok(mut parsed_in), Ok(parsed_ex)) =
+                (url::Url::parse(in_url), url::Url::parse(ex_url))
+            && parsed_in
+                .password()
+                .is_some_and(|p| p == REDACTED_SENTINEL || p == "%5BREDACTED%5D")
+            && let Some(old_pw) = parsed_ex.password()
+        {
+            let _ = parsed_in.set_password(Some(old_pw));
+            *in_url = parsed_in.to_string();
+        }
+    }
+}
+
+/// Extracted X.509 certificate metadata and expiry diagnostics produced by [`TlsProfile::validate`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TlsCertMetadata {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issuer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_after: Option<String>,
+    pub expired: bool,
+    pub cert_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_subject: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_not_after: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_expired: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+/// Persisted profile envelope stored in Sled with version tracking.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredProfile<T> {
+    pub name: String,
+    pub env: String,
+    pub version: u64,
+    pub updated_at: DateTime<Utc>,
+    #[serde(flatten)]
+    pub spec: T,
+}
+
+/// Secret-masked API/CLI/MCP projection of a stored profile.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileView<T> {
+    pub name: String,
+    pub env: String,
+    pub version: u64,
+    pub updated_at: DateTime<Utc>,
+    pub has_secret: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_metadata: Option<TlsCertMetadata>,
+    #[serde(flatten)]
+    pub spec: T,
+}
+
+/// Environment summary returned by `GET /api/v1/environments`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnvironmentSummary {
+    pub name: String,
+    pub auth_count: usize,
+    pub tls_count: usize,
+    pub connection_count: usize,
+}

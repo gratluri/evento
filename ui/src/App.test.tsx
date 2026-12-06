@@ -299,6 +299,12 @@ describe('Evento Admin UI App', () => {
       const url = typeof input === 'string' ? input : input.toString();
       if (url === '/api/status') return jsonResponse(mockStatus);
       if (url === '/api/v1/system/metrics/history') return jsonResponse(mockMetrics);
+      if (url === '/api/v1/environments') {
+        return jsonResponse([
+          { name: 'default', auth_count: 1, tls_count: 1, connection_count: 1 },
+          { name: 'dev', auth_count: 1, tls_count: 0, connection_count: 1 },
+        ]);
+      }
       if (url === '/api/v1/tests/runs') {
         return jsonResponse([
           'run-completed-1111',
@@ -624,5 +630,162 @@ describe('Evento Admin UI App', () => {
     const failedPill = await screen.findByTestId('failed-status-pill');
     expect(failedPill).toHaveTextContent(/^Failed$/);
     expect(failedPill).not.toHaveTextContent('0%');
+  });
+
+  it('manages environment profiles, validates TLS, and handles 409 delete conflict', async () => {
+    const user = userEvent.setup();
+
+    let authItems = [
+      {
+        name: 'orders_bearer',
+        env: 'default',
+        version: 1,
+        updated_at: '2026-12-06T12:00:00Z',
+        has_secret: true,
+        type: 'bearer',
+        token: '[REDACTED]',
+      },
+    ];
+    let tlsItems = [
+      {
+        name: 'internal_mtls',
+        env: 'default',
+        version: 1,
+        updated_at: '2026-12-06T12:00:00Z',
+        has_secret: true,
+        tls_metadata: {
+          subject: 'CN=Evento Test CA',
+          not_after: '2027-01-01T00:00:00Z',
+          expired: false,
+          cert_count: 1,
+          client_subject: 'CN=evento-client',
+          client_not_after: '2027-01-01T00:00:00Z',
+          client_expired: false,
+          warnings: [],
+        },
+      },
+    ];
+    const connItems = [
+      {
+        name: 'orders_api',
+        env: 'default',
+        version: 1,
+        updated_at: '2026-12-06T12:00:00Z',
+        has_secret: false,
+        protocol: 'http',
+        base_url: 'https://orders.default.local',
+        auth_profile: 'orders_bearer',
+        tls_profile: 'internal_mtls',
+        pool: { max_connections: 10 },
+      },
+    ];
+
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const method = init?.method ?? 'GET';
+      if (url === '/api/status') return jsonResponse(mockStatus);
+      if (url === '/api/v1/system/metrics/history') return jsonResponse(mockMetrics);
+      if (url === '/api/v1/tests/runs') return jsonResponse([]);
+      if (url === '/api/v1/environments') {
+        return jsonResponse([
+          {
+            name: 'default',
+            auth_count: authItems.length,
+            tls_count: tlsItems.length,
+            connection_count: connItems.length,
+          },
+          { name: 'stage', auth_count: 0, tls_count: 0, connection_count: 0 },
+        ]);
+      }
+      if (url === '/api/v1/environments/default/connections') {
+        return jsonResponse(connItems);
+      }
+      if (url === '/api/v1/environments/default/auth' && method === 'GET') {
+        return jsonResponse(authItems);
+      }
+      if (url === '/api/v1/environments/default/tls' && method === 'GET') {
+        return jsonResponse(tlsItems);
+      }
+      if (url === '/api/v1/environments/default/auth/orders_bearer?force=false' && method === 'DELETE') {
+        return jsonResponse(
+          {
+            error: "cannot delete auth profile 'default/orders_bearer': still referenced by default/orders_api",
+            code: 'profile_in_use',
+            referencing_connections: ['default/orders_api'],
+          },
+          409,
+        );
+      }
+      if (url === '/api/v1/environments/default/auth/orders_bearer?force=true' && method === 'DELETE') {
+        authItems = [];
+        return jsonResponse({ deleted: true });
+      }
+      if (url === '/api/v1/profiles/validate-tls' && method === 'POST') {
+        return jsonResponse({
+          valid: true,
+          metadata: {
+            subject: 'CN=Demo Root CA',
+            not_after: '2027-06-01T00:00:00Z',
+            expired: false,
+            cert_count: 1,
+            warnings: [],
+          },
+        });
+      }
+      if (url === '/api/v1/environments/default/tls' && method === 'POST') {
+        tlsItems = [
+          ...tlsItems,
+          {
+            name: 'new_ca',
+            env: 'default',
+            version: 1,
+            updated_at: '2026-12-06T12:05:00Z',
+            has_secret: false,
+            tls_metadata: {
+              subject: 'CN=Demo Root CA',
+              not_after: '2027-06-01T00:00:00Z',
+              expired: false,
+              cert_count: 1,
+              client_subject: '',
+              client_not_after: '',
+              client_expired: false,
+              warnings: [],
+            },
+          },
+        ];
+        return jsonResponse(tlsItems[1], 201);
+      }
+      return jsonResponse({});
+    });
+
+    renderApp();
+    await user.click(screen.getByRole('button', { name: 'Profiles' }));
+    expect(await screen.findByText('orders_api')).toBeInTheDocument();
+
+    // Switch to Auth Profiles tab and test 409 Conflict -> Force Delete
+    await user.click(screen.getByRole('tab', { name: /Auth Profiles/i }));
+    expect(await screen.findByText('orders_bearer')).toBeInTheDocument();
+    expect(screen.getByText('[REDACTED]')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Delete auth orders_bearer' }));
+    await user.click(screen.getByRole('button', { name: 'Delete' }));
+    expect(await screen.findByText(/Profile In Use \(409 Conflict\)/)).toBeInTheDocument();
+    expect(screen.getByText(/Referenced by: default\/orders_api/)).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Force Delete' }));
+    await waitFor(() => {
+      expect(screen.queryByText('orders_bearer')).not.toBeInTheDocument();
+    });
+
+    // Switch to TLS Profiles tab, open New TLS Profile, run Validate TLS, and save
+    await user.click(screen.getByRole('tab', { name: /TLS Profiles/i }));
+    await user.click(screen.getByRole('button', { name: /New TLS Profile/i }));
+    await user.type(screen.getByLabelText('TLS profile name'), 'new_ca');
+    await user.type(screen.getByLabelText('CA Certificate PEM'), '-----BEGIN CERTIFICATE-----\nDEMO\n-----END CERTIFICATE-----');
+    await user.click(screen.getByRole('button', { name: 'Validate TLS' }));
+    expect(await screen.findByText('TLS Profile Valid')).toBeInTheDocument();
+    expect(screen.getByText('CN=Demo Root CA')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Create' }));
+    expect(await screen.findByText('new_ca')).toBeInTheDocument();
   });
 });

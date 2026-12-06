@@ -1,0 +1,31 @@
+test: cookbook.profiles.pool_cap_and_cookie_isolation
+description: Worker-shared PoolManager semaphore cap (max_connections=2) and strict per_vu cookie isolation across 6 VUs
+config:
+  env: dev
+  connection: pooled_api
+  mock_strategy: disabled
+  virtual_users: 6
+  strict_variables: true
+  trace_mode: failures_only
+scenario:
+  - name: login_per_vu_session
+    protocol: http
+    path: /session/login
+    method: POST
+    body:
+      request_id: "${$faker.uuid()}"
+    extract:
+      assigned_sid: json.assigned_sid
+    validate:
+      - response.status == 200
+      - json.assigned_sid != ""
+
+  - name: verify_isolated_session_cookie
+    protocol: http
+    path: /session/whoami
+    method: GET
+    extract:
+      echoed_sid: json.echoed_sid
+    validate:
+      - response.status == 200
+      - json.echoed_sid == "${assigned_sid}"

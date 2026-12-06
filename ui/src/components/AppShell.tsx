@@ -6,6 +6,7 @@ import {
   Menu,
   Moon,
   RefreshCw,
+  ShieldCheck,
   Sun,
   X,
 } from 'lucide-react';
@@ -22,7 +23,7 @@ import { Switch } from '@/components/ui/switch';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { cn } from '@/lib/utils';
 
-export type ActiveTab = 'dashboard' | 'runs';
+export type ActiveTab = 'dashboard' | 'runs' | 'profiles';
 
 interface AppShellProps {
   activeTab: ActiveTab;
@@ -81,6 +82,7 @@ export function AppShell({
   }> = [
     { id: 'dashboard', label: 'Dashboard', icon: AdminApiIcon },
     { id: 'runs', label: 'Test Runs', icon: ControlFlowDagIcon },
+    { id: 'profiles', label: 'Profiles', icon: ShieldCheck },
   ];
 
   const handleNavClick = (tab: ActiveTab) => {
@@ -316,7 +318,11 @@ export function AppShell({
               <Menu className="size-4" />
             </Button>
             <h1 className="text-base font-semibold tracking-tight">
-              {activeTab === 'dashboard' ? 'System Overview' : 'Test Executions'}
+              {activeTab === 'dashboard'
+                ? 'System Overview'
+                : activeTab === 'profiles'
+                  ? 'Profiles & Connections'
+                  : 'Test Executions'}
             </h1>
           </div>
 

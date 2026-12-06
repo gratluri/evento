@@ -1,0 +1,31 @@
+test: cookbook.profiles.custom_token_and_401_refresh
+description: Generic JSON token_endpoint auth combined with single-flight OAuth2 401 refresh recovery
+config:
+  env: dev
+  connection: orders_api
+  mock_strategy: disabled
+  virtual_users: 1
+  strict_variables: true
+  trace_mode: full
+scenario:
+  - name: fetch_profile_with_custom_token_endpoint
+    protocol: https
+    connection: custom_api
+    path: /custom/v1/profile
+    method: GET
+    extract:
+      custom_profile: json.profile
+    validate:
+      - response.status == 200
+      - json.profile == "verified"
+
+  - name: recover_from_401_with_token_refresh
+    protocol: https
+    path: /v1/expire-once
+    method: GET
+    extract:
+      refreshed_flag: json.refreshed
+    validate:
+      - response.status == 200
+      - json.refreshed == true
+      - json.ok == true

@@ -116,6 +116,22 @@ pub struct Metadata {
 /// Controls mode, concurrency, ramp-up strategy, and global timeouts.
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct Config {
+    /// Environment namespace for resolving named profiles (default: `"default"`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub env: Option<String>,
+
+    /// Default named connection profile applied to steps unless overridden.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub connection: Option<String>,
+
+    /// Default named auth profile applied to steps unless overridden.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auth_profile: Option<String>,
+
+    /// Default named TLS profile applied to steps unless overridden.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tls_profile: Option<String>,
+
     /// Execution mode: realtime (default), replay, scheduled (§3.1).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mode: Option<String>,
@@ -271,6 +287,18 @@ pub struct Step {
     /// URL path or full URL for HTTP steps (§7.1).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub endpoint: Option<String>,
+
+    /// Relative path appended to a named HTTP connection profile's `base_url`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+
+    /// Named auth profile override for this step.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auth_profile: Option<String>,
+
+    /// Named TLS profile override for this step.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tls_profile: Option<String>,
 
     /// HTTP method: GET, POST, PUT, DELETE, PATCH (§7.1).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -729,6 +757,14 @@ pub struct InlineStepBody {
     pub protocol: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub endpoint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub connection: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auth_profile: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tls_profile: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub method: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

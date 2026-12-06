@@ -1,20 +1,20 @@
 class Evento < Formula
   desc "AI-first multi-protocol integration, chaos, and load testing platform"
   homepage "https://github.com/gratluri/evento"
-  version "0.3.1"
+  version "0.4.0"
   license "Apache-2.0"
 
   on_macos do
     on_arm do
-      url "https://github.com/gratluri/evento/releases/download/v0.3.1/evento-v0.3.1-aarch64-apple-darwin.tar.gz"
-      sha256 "f260aaadc6593079cfeaa5fa1aebaa1cac5701670773d64cc9da213dc7eeca28"
+      url "https://github.com/gratluri/evento/releases/download/v0.4.0/evento-v0.4.0-aarch64-apple-darwin.tar.gz"
+      sha256 "888345bc8a31013321211c57c2675c347ad66649e7c1815ea7aca2ad5ef3a7a9"
     end
   end
 
   on_linux do
     on_intel do
-      url "https://github.com/gratluri/evento/releases/download/v0.3.1/evento-v0.3.1-x86_64-unknown-linux-gnu.tar.gz"
-      sha256 "2007a65630e711b74dbeb067515934905da2afc018827761d9b2ea4080f8b8b8"
+      url "https://github.com/gratluri/evento/releases/download/v0.4.0/evento-v0.4.0-x86_64-unknown-linux-gnu.tar.gz"
+      sha256 "6851500e66facbc343bd9beae23cc7fcd69c94522d940e91f00b74e289a6f80b"
     end
   end
 
@@ -23,6 +23,6 @@ class Evento < Formula
   end
 
   test do
-    assert_match "0.3.1", shell_output("#{bin}/evento --version")
+    assert_match "0.4.0", shell_output("#{bin}/evento --version")
   end
 end

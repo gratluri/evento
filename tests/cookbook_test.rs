@@ -3389,20 +3389,20 @@ scenario:
         StepStatus::Failed(msg) if msg.contains("is not a server-streaming RPC")
     ));
 
-    // 4. Kafka step missing topic fails cleanly
-    let kafka_missing_topic_yaml = r#"
-test: cookbook.multi.kafka_missing_topic
+    // 4. Kafka step missing endpoint fails cleanly before any network call
+    let kafka_missing_endpoint_yaml = r#"
+test: cookbook.multi.kafka_missing_endpoint
 config:
   mode: realtime
   virtual_users: 1
 scenario:
-  - name: missing_topic
+  - name: missing_endpoint
     protocol: kafka
-    endpoint: "127.0.0.1:9092"
+    topic: "cookbook.orders.events"
     body:
       hello: world
 "#;
-    let plan4 = TestPlan::from_yaml_str(kafka_missing_topic_yaml).unwrap();
+    let plan4 = TestPlan::from_yaml_str(kafka_missing_endpoint_yaml).unwrap();
     let exec4 = Compiler::compile(&plan4).unwrap();
     let run_id4 = exec4.run_id.clone();
     let (store4, _tmp4) = make_temp_store();
@@ -3421,7 +3421,7 @@ scenario:
         .collect();
     assert!(matches!(
         &results4[0].status,
-        StepStatus::Failed(msg) if msg.contains("topic")
+        StepStatus::Failed(msg) if msg.contains("Kafka protocol requires an endpoint")
     ));
 
     grpcbin_handle.abort();

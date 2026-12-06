@@ -1,0 +1,45 @@
+test: cookbook.load.linear_ramp_up
+description: "Layer 1: Shorthand linear ramp_up over 300ms with 400ms steady-state duration and jittered pacing"
+config:
+  mode: realtime
+  virtual_users: 6
+  ramp_up: 300ms
+  duration: 400ms
+  timeout: 15s
+  strict_variables: true
+  trace_mode: failures_only
+
+scenario:
+  - name: dispatch_linear_request
+    description: Sustain HTTP POST traffic across linearly staggered virtual users
+    protocol: http
+    endpoint: http://localhost:8082/post
+    method: POST
+    headers:
+      Content-Type: application/json
+    body:
+      vu_tag: "linear-load"
+    validate:
+      - response.status == 200
+      - json.json.vu_tag == "linear-load"
+
+  - name: pace_between_iterations
+    description: Jittered think-time delay to avoid synchronized thundering herds
+    delay:
+      duration: 40ms
+      jitter: 0.25
+
+validation:
+  business_rules:
+    - name: min_executed_steps
+      operator: ">="
+      threshold: 6.0
+      actual: "metrics.total_steps"
+    - name: zero_error_rate
+      operator: "=="
+      threshold: 0.0
+      actual: "metrics.error_rate"
+    - name: p95_latency_budget
+      operator: "<="
+      threshold: 2000.0
+      actual: "metrics.p95_latency_ms"

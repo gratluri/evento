@@ -1,0 +1,95 @@
+test: cookbook.rhai.multi_region_sla
+description: "Layer 9: Combine Rhai loop aggregator, stateful mocks, dimensional track_metric, and business_rules SLA gates"
+config:
+  mode: realtime
+  mock_strategy: required
+  virtual_users: 1
+  timeout: 20s
+  strict_variables: true
+  trace_mode: full
+
+scenario:
+  - name: init_region_probe
+    description: Seed target regions and accumulator state in typed context
+    protocol: script
+    script: |
+      typed.regions = ["us-east", "us-west", "eu-central", "ap-south"];
+      typed.score_sum = 0;
+      typed.min_score = 100;
+      typed.degraded_regions = [];
+
+  - name: probe_all_regions
+    description: Loop through each region, emit dimensional metric, and aggregate degraded regions in Rhai
+    loop:
+      over: region
+      from: "${$context.regions}"
+    do:
+      - name: probe_region
+        protocol: http
+        endpoint: "https://health.internal.example/regions/${region}"
+        method: GET
+        mock:
+          responses:
+            - status: 200
+              body:
+                region: "${region}"
+                score: 98
+            - status: 200
+              body:
+                region: "${region}"
+                score: 95
+            - status: 200
+              body:
+                region: "${region}"
+                score: 82
+            - status: 200
+              body:
+                region: "${region}"
+                score: 99
+          on_exhausted: repeat_last
+        extract:
+          last_region: json.region
+          last_score: json.score
+        validate:
+          - response.status == 200 && json.score >= 80
+        track_metric:
+          name: region_health
+          value: "json.score"
+          dimensions:
+            region: "${region}"
+
+      - name: aggregate_health
+        protocol: script
+        script: |
+          let s = as_int(typed.last_score);
+          typed.score_sum = as_int(typed.score_sum) + s;
+          if s < as_int(typed.min_score) {
+            typed.min_score = s;
+          }
+          if s < 90 {
+            let arr = typed.degraded_regions;
+            arr.push(context.last_region);
+            typed.degraded_regions = arr;
+          }
+
+  - name: finalize_sla_report
+    description: Compute average health score and verify degraded region identification
+    protocol: script
+    script: |
+      let avg = as_float(typed.score_sum) / 4.0;
+      if typed.degraded_regions.len() != 1 || typed.degraded_regions[0] != "eu-central" {
+        throw "Expected exactly eu-central degraded";
+      }
+      typed.avg_score = avg;
+      typed.sla_report_ready = true;
+
+validation:
+  business_rules:
+    - name: avg_region_health_sla
+      operator: ">="
+      threshold: 90.0
+      actual: "metrics.region_health_avg"
+    - name: min_region_health_sla
+      operator: ">="
+      threshold: 80.0
+      actual: "metrics.region_health_min"

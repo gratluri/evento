@@ -1,0 +1,28 @@
+test: cookbook.http.basic_get
+description: "Layer 1: Minimal HTTP GET with query params, headers, extraction, and compound validation"
+config:
+  mode: realtime
+  virtual_users: 1
+  timeout: 15s
+  trace_mode: full
+
+scenario:
+  - name: fetch_get_echo
+    description: Send a GET request with query parameters and inspect echoed response
+    protocol: http
+    endpoint: http://localhost:8082/get
+    method: GET
+    headers:
+      x-client: evento-cookbook
+      Accept: application/json
+    params:
+      env: staging
+      page: "1"
+    extract:
+      http_status: response.status
+      echo_env: json.args.env
+      echo_page: json.args.page
+    validate:
+      - response.status == 200 && json.args.env == "staging"
+      - json.args.page =~ /^[0-9]+$/
+      - json.url exists

@@ -19,24 +19,31 @@ export function RunStatusBadge({ run, summary, className }: RunStatusBadgeProps)
   if (stateInfo.isFailed) {
     const progress = computeStepSuccessPct(run, summary);
     if (progress !== null) {
+      const isZeroPct = progress.pct <= 0;
       return (
         <span
           data-testid="failed-status-pill"
           title={`${progress.passed}/${progress.total} steps succeeded (${progress.pct}%)`}
           style={{ backgroundImage: buildFailedGradientStyle(progress.pct) }}
           className={cn(
-            'inline-flex items-center justify-center rounded-full border border-rose-500/40 px-2.5 py-0.5 text-xs font-semibold whitespace-nowrap shrink-0 tabular-nums text-rose-800 dark:text-rose-100',
+            'inline-flex min-w-[104px] items-center justify-center rounded-full border px-2.5 py-0.5 text-xs font-semibold whitespace-nowrap shrink-0 tabular-nums',
+            isZeroPct
+              ? 'border-rose-500/30 text-rose-600 dark:text-rose-400'
+              : 'border-rose-500/40 text-rose-800 dark:text-rose-100',
             className,
           )}
         >
-          Failed · {progress.pct}%
+          {isZeroPct ? 'Failed' : `Failed · ${progress.pct}%`}
         </span>
       );
     }
   }
 
   return (
-    <Badge variant={stateInfo.variant} className={className}>
+    <Badge variant={stateInfo.variant} className={cn('min-w-[104px]', className)}>
+      {stateInfo.isActive && (
+        <span className="size-1.5 rounded-full bg-current animate-pulse" aria-hidden="true" />
+      )}
       {stateInfo.label}
     </Badge>
   );

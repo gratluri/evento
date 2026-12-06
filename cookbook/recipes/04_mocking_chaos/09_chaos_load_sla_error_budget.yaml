@@ -1,0 +1,78 @@
+test: cookbook.mock.chaos_load_sla
+description: "Layer 9: Multi-VU steady-state load under 20% chaos errors contrasting raw-attempt rate vs post-retry SLA"
+config:
+  mode: realtime
+  mock_strategy: required
+  virtual_users: 5
+  duration: 500ms
+  timeout: 15s
+  strict_variables: true
+  trace_mode: failures_only
+
+scenario:
+  - name: resilient_checkout_under_chaos
+    description: Sustain 20% upstream 503 chaos with uniform latency via exponential retry and track raw attempt rate
+    protocol: http
+    endpoint: https://checkout.internal.example/submit
+    method: POST
+    retry:
+      max_attempts: 6
+      backoff: exponential
+      delay: 5ms
+      retry_on:
+        - 503
+    mock:
+      behavior:
+        error_rate: 0.2
+        error_response:
+          status: 503
+          body:
+            err: transient
+        latency:
+          distribution: uniform
+          min: 10ms
+          max: 20ms
+      response:
+        status: 200
+        body:
+          ok: true
+    validate:
+      - response.status == 200
+    track_metric:
+      name: raw_attempt_ok
+      value: "response.status == 200"
+
+  - name: finalize_checkout
+    description: Post-retry step measuring end-to-end recovered checkout SLA
+    protocol: http
+    endpoint: https://checkout.internal.example/confirm
+    method: POST
+    mock:
+      response:
+        status: 200
+        body:
+          confirmed: true
+    validate:
+      - response.status == 200
+    track_metric:
+      name: checkout_sla_ok
+      value: "response.status == 200"
+
+  - name: pace
+    description: Pacing delay between steady-state VU iterations
+    delay: 50ms
+
+validation:
+  business_rules:
+    - name: checkout_sla_rate
+      operator: ">="
+      threshold: 0.95
+      actual: "metrics.checkout_sla_ok"
+    - name: raw_attempt_floor
+      operator: ">="
+      threshold: 0.50
+      actual: "metrics.raw_attempt_ok"
+    - name: chaos_p95_latency
+      operator: "<="
+      threshold: 1000.0
+      actual: "metrics.p95_latency_ms"

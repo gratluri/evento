@@ -1,0 +1,68 @@
+test: cookbook.mock.dynamic_request_echo
+description: "Layer 2: Offline mock echoing nested $request.body fields and tracking $mock.call_count across loops"
+config:
+  mode: realtime
+  mock_strategy: required
+  virtual_users: 1
+  timeout: 20s
+  strict_variables: true
+  trace_mode: full
+
+scenario:
+  - name: init_calls
+    description: Initialize call tracking array
+    protocol: script
+    script: |
+      typed.seen_counts = [];
+
+  - name: loop_dynamic_mock
+    description: Call mocked order API 3 times and capture incrementing $mock.call_count
+    loop:
+      count: 3
+    do:
+      - name: place_order_mock
+        protocol: http
+        endpoint: https://orders.internal.example/v1/orders
+        method: POST
+        body:
+          customer:
+            id: cust-42
+          items:
+            - sku: SKU-A
+              qty: 2
+        mock:
+          response:
+            status: 201
+            latency: 10ms
+            headers:
+              x-attempt: "${$mock.call_count}"
+            body:
+              customerId: "${$request.body.customer.id}"
+              firstSku: "${$request.body.items.0.sku}"
+              orderId: "${$faker.uuid()}"
+              callNumber: "${$mock.call_count}"
+        extract:
+          call_num: json.callNumber
+          echo_cust: json.customerId
+          echo_sku: json.firstSku
+        validate:
+          - response.status == 201
+          - json.customerId == "cust-42"
+          - json.firstSku == "SKU-A"
+
+      - name: record_call_count
+        protocol: script
+        script: |
+          let arr = typed.seen_counts;
+          arr.push(as_int(context.call_num));
+          typed.seen_counts = arr;
+
+  - name: assert_call_progression
+    description: Assert $mock.call_count incremented [1, 2, 3]
+    protocol: script
+    script: |
+      let c = typed.seen_counts;
+      if c.len() != 3 || c[0] != 1 || c[1] != 2 || c[2] != 3 {
+        throw "Unexpected call progression: " + as_str(c);
+      }
+      typed.dynamic_mock_ok = true;

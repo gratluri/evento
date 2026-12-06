@@ -1,0 +1,93 @@
+test: cookbook.data.full_dataset_access
+description: "Layer 6: Enumerate full tabular datasets in 1 VU via Rhai data_source_rows/data_source_len and direct loop.from $data_sources.<name>"
+config:
+  mode: realtime
+  virtual_users: 1
+  timeout: 15s
+  strict_variables: true
+  trace_mode: full
+
+data_sources:
+  - name: events
+    source: json
+    path: cookbook/data/events.ndjson
+    sampling: sequential
+
+  - name: orders
+    source: json
+    path: cookbook/data/orders.json
+    sampling: sequential
+
+scenario:
+  - name: aggregate_full_datasets
+    description: Inspect full NDJSON and JSON datasets inside Rhai without mutating sampling cursors
+    protocol: script
+    script: |
+      let event_len = data_source_len("events");
+      let order_len = data_source_len("orders");
+      let event_rows = data_source_rows("events");
+      let order_rows = data_source_rows("orders");
+
+      if event_len != 4 || order_len != 4 {
+        throw `Expected 4 events and 4 orders, got ${event_len} and ${order_len}`;
+      }
+
+      let p1_count = 0;
+      let p1_total = 0.0;
+      for ev in event_rows {
+        if as_int(ev.priority) == 1 {
+          p1_count += 1;
+          p1_total += as_float(ev.amount);
+        }
+      }
+
+      let orders_total = 0.0;
+      for ord in order_rows {
+        orders_total += as_float(ord.amount);
+      }
+
+      typed.p1_count = p1_count;
+      typed.p1_total = p1_total;
+      typed.orders_count = order_len;
+      typed.orders_total = orders_total;
+
+  - name: iterate_events_directly
+    description: Iterate deterministically over every NDJSON row directly via loop.from $data_sources.events
+    loop:
+      over: ev
+      from: "${$data_sources.events}"
+    do:
+      - name: post_single_event
+        protocol: http
+        endpoint: http://localhost:8082/post
+        method: POST
+        headers:
+          Content-Type: application/json
+        body: |
+          {
+            "event_id": "${ev.event_id}",
+            "region": "${ev.nested.region}",
+            "amount": ${ev.amount}
+          }
+        extract:
+          last_event_id: json.json.event_id
+          last_region: json.json.region
+        validate:
+          - response.status == 200
+          - json.json.event_id == "${ev.event_id}"
+          - json.json.region == "${ev.nested.region}"
+
+  - name: confirm_dataset_audit
+    description: Confirm full-dataset aggregation counts and final loop iteration state
+    protocol: script
+    script: |
+      if as_int(typed.p1_count) != 2 {
+        throw `Expected p1_count == 2, got ${typed.p1_count}`;
+      }
+      if as_int(typed.orders_count) != 4 {
+        throw `Expected orders_count == 4, got ${typed.orders_count}`;
+      }
+      if context.last_event_id != "evt-904" {
+        throw `Expected final loop item evt-904, got ${context.last_event_id}`;
+      }
+      typed.dataset_audit_ok = true;

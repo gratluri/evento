@@ -1,0 +1,95 @@
+test: cookbook.cfg.nested_parallel_loop
+description: "Layer 5: Bidirectional nesting — parallel inside loop AND loop inside parallel branches"
+config:
+  mode: realtime
+  mock_strategy: required
+  virtual_users: 1
+  timeout: 20s
+  strict_variables: true
+  trace_mode: full
+
+scenario:
+  - name: seed_branch_lists
+    description: Seed independent lists for parallel branch loops
+    protocol: script
+    script: |
+      typed.list_a = ["a1", "a2"];
+      typed.list_b = ["b1", "b2"];
+
+  - name: parallel_inside_loop
+    description: Execute a 2-branch parallel block on each loop iteration
+    loop:
+      count: 2
+    do:
+      - name: par_pair
+        parallel:
+          - - name: par_a
+              protocol: http
+              endpoint: https://svc-a.internal.example/ping
+              method: GET
+              mock:
+                response:
+                  status: 200
+                  body:
+                    ok: "true"
+              extract:
+                par_a_ok: json.ok
+          - - name: par_b
+              protocol: http
+              endpoint: https://svc-b.internal.example/ping
+              method: GET
+              mock:
+                response:
+                  status: 200
+                  body:
+                    ok: "true"
+              extract:
+                par_b_ok: json.ok
+
+  - name: loop_inside_parallel
+    description: Execute independent collection loops concurrently inside parallel branches
+    parallel:
+      - - name: branch_a_loop
+          loop:
+            over: a
+            from: "${$context.list_a}"
+          do:
+            - name: call_a
+              protocol: http
+              endpoint: "https://svc-a.internal.example/items/${a}"
+              method: POST
+              mock:
+                response:
+                  status: 200
+                  body:
+                    id: "${a}"
+              extract:
+                branch_a_last: json.id
+      - - name: branch_b_loop
+          loop:
+            over: b
+            from: "${$context.list_b}"
+          do:
+            - name: call_b
+              protocol: http
+              endpoint: "https://svc-b.internal.example/items/${b}"
+              method: POST
+              mock:
+                response:
+                  status: 200
+                  body:
+                    id: "${b}"
+              extract:
+                branch_b_last: json.id
+
+  - name: verify_nested_cfg
+    description: Confirm both parallel-in-loop and loop-in-parallel results merged cleanly
+    protocol: script
+    script: |
+      if context.par_a_ok != "true" || context.par_b_ok != "true" {
+        throw "Parallel-in-loop variables missing";
+      }
+      if context.branch_a_last != "a2" || context.branch_b_last != "b2" {
+        throw "Loop-in-parallel merged values mismatch";
+      }
+      typed.nested_cfg_ok = true;

@@ -1,0 +1,91 @@
+test: cookbook.http.offline_mocking
+description: "Layer 6: Fully offline step-level mocking (dynamic $faker/$request, stateful poll sequence, latency behavior, script exemption)"
+config:
+  mode: realtime
+  mock_strategy: required
+  virtual_users: 1
+  timeout: 20s
+  strict_variables: true
+  trace_mode: full
+
+scenario:
+  - name: create_session_mock
+    description: Mock POST response echoing request body and generating UUID token
+    protocol: http
+    endpoint: https://auth.internal.example/api/sessions
+    method: POST
+    body:
+      user: alice
+    mock:
+      response:
+        status: 201
+        body:
+          sessionToken: "${$faker.uuid()}"
+          user: "${$request.body.user}"
+    extract:
+      session_token: json.sessionToken
+      session_user: json.user
+    validate:
+      - response.status == 201
+      - json.user == "alice"
+      - json.sessionToken exists
+
+  - name: poll_job_mock
+    description: Bounded poll driving a stateful mock sequence from 202 pending to 200 completed
+    protocol: http
+    endpoint: https://jobs.internal.example/api/jobs/42
+    method: GET
+    headers:
+      Authorization: "Bearer ${session_token}"
+    poll:
+      interval: 100ms
+      within: 2s
+      max_attempts: 5
+      until:
+        - response.status == 200 && json.state == "completed"
+    mock:
+      responses:
+        - status: 202
+          body:
+            state: pending
+            progress: 50
+        - status: 200
+          body:
+            state: completed
+            progress: 100
+            result: job-ok-42
+      on_exhausted: repeat_last
+    extract:
+      job_state: json.state
+      job_result: json.result
+    validate:
+      - response.status == 200 && json.result == "job-ok-42"
+
+  - name: latency_behavior_mock
+    description: Simulate deterministic downstream latency under mock.behavior
+    protocol: http
+    endpoint: https://audit.internal.example/api/events
+    method: POST
+    body:
+      jobResult: "${job_result}"
+    mock:
+      behavior:
+        latency: 20ms
+      response:
+        status: 200
+        body:
+          recorded: true
+          jobResult: "${$request.body.jobResult}"
+    extract:
+      audit_recorded: json.recorded
+    validate:
+      - response.status == 200 && json.recorded == true
+
+  - name: summarize_offline_run
+    description: Pure script step is exempt from mock_strategy required
+    protocol: script
+    script: |
+      if !as_bool(typed.audit_recorded) {
+        throw "Expected audit_recorded to be true";
+      }
+      context.offline_summary = context.session_user + ":" + context.job_result;

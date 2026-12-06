@@ -1,0 +1,73 @@
+test: cookbook.http.redirects_and_retry_503
+description: "Layer 8: Multi-hop 302 redirects, selective retry_on [502,503,504] recovery, and fast-fail on non-retryable 400"
+config:
+  mode: realtime
+  mock_strategy: auto
+  virtual_users: 1
+  timeout: 20s
+  strict_variables: true
+  trace_mode: full
+
+scenario:
+  - name: follow_redirect_chain
+    description: Follow a 2-hop HTTP 302 redirect chain automatically to /get
+    protocol: http
+    endpoint: http://localhost:8082/redirect/2
+    method: GET
+    validate:
+      - response.status == 200
+      - json.url contains "/get"
+
+  - name: retry_transient_503
+    description: Retry transient 503 responses with exponential backoff and succeed on attempt 3
+    protocol: http
+    endpoint: https://payments.internal.example/charge
+    method: GET
+    retry:
+      max_attempts: 4
+      backoff: exponential
+      delay: 50ms
+      retry_on:
+        - 502
+        - 503
+        - 504
+    mock:
+      responses:
+        - status: 503
+          body:
+            error: upstream_unavailable
+        - status: 503
+          body:
+            error: upstream_unavailable
+        - status: 200
+          body:
+            settled: true
+      on_exhausted: repeat_last
+    extract:
+      settled: json.settled
+    validate:
+      - response.status == 200
+      - json.settled == true
+
+  - name: non_retryable_400_fast_fail
+    description: Verify HTTP 400 is NOT retried when retry_on lists only [503], routing straight to on_failure
+    protocol: http
+    endpoint: https://payments.internal.example/charge
+    method: POST
+    retry:
+      max_attempts: 4
+      delay: 50ms
+      retry_on:
+        - 503
+    mock:
+      response:
+        status: 400
+        body:
+          code: BAD_CARD
+    on_failure: handle_bad_request
+
+  - name: handle_bad_request
+    description: Compensation handler triggered immediately after fast-fail 400
+    protocol: script
+    script: |
+      typed.bad_request_handled = true;

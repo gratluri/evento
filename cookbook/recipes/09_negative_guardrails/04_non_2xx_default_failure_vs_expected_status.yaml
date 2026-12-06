@@ -1,0 +1,33 @@
+test: cookbook.guard.non_2xx_vs_expected
+description: "Layer 4: Contrast default fail_on_http_error (422 fails) against explicit expected_status: [422] (422 passes)"
+config:
+  mode: realtime
+  virtual_users: 1
+  timeout: 15s
+  strict_variables: true
+  trace_mode: full
+
+scenario:
+  - name: unexpected_422_fails_by_default
+    description: "Fails under default fail_on_http_error: true because 422 is omitted from expected_status"
+    protocol: http
+    endpoint: http://localhost:8082/status/422
+    method: GET
+    on_failure: expected_422_succeeds
+
+  - name: unreachable_if_422_did_not_fail
+    protocol: script
+    script: |
+      throw "422 must fail when expected_status is not configured";
+
+  - name: expected_422_succeeds
+    description: Declare expected_status [422] so the identical 422 response passes validation
+    protocol: http
+    endpoint: http://localhost:8082/status/422
+    method: GET
+    expected_status:
+      - 422
+    extract:
+      recovered_422_status: response.status
+    validate:
+      - response.status == 422

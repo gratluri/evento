@@ -1,10 +1,10 @@
 import * as React from 'react';
 import {
   AlertTriangle,
+  ChevronLeft,
+  ChevronRight,
   Menu,
   Moon,
-  PanelLeftClose,
-  PanelLeftOpen,
   RefreshCw,
   Sun,
   X,
@@ -111,11 +111,16 @@ export function AppShell({
         <div
           className={cn(
             'flex h-14 items-center border-b border-sidebar-border',
-            sidebarCollapsed ? 'justify-center px-2' : 'justify-between px-4',
+            sidebarCollapsed ? 'justify-between px-1.5 gap-1' : 'justify-between px-4',
           )}
         >
           <div className="flex items-center gap-2.5 min-w-0">
-            <div className="flex size-8 shrink-0 items-center justify-center rounded-md bg-orange-500/12 text-foreground border border-orange-500/25">
+            <div
+              className={cn(
+                'flex shrink-0 items-center justify-center rounded-md bg-orange-500/12 text-foreground border border-orange-500/25',
+                sidebarCollapsed ? 'size-7' : 'size-8',
+              )}
+            >
               <EventoMarkIcon className="size-4" />
             </div>
             {!sidebarCollapsed && (
@@ -128,18 +133,23 @@ export function AppShell({
             )}
           </div>
 
-          {!sidebarCollapsed && (
-            <Button
-              variant="ghost"
-              size="icon"
-              className="hidden lg:inline-flex size-7 text-muted-foreground hover:text-foreground"
-              onClick={toggleSidebarCollapsed}
-              aria-label="Collapse sidebar"
-              title="Collapse sidebar"
-            >
-              <PanelLeftClose className="size-4" />
-            </Button>
-          )}
+          <Button
+            variant="ghost"
+            size="icon"
+            className={cn(
+              'hidden lg:inline-flex shrink-0 text-muted-foreground hover:text-foreground',
+              sidebarCollapsed ? 'size-6' : 'size-7',
+            )}
+            onClick={toggleSidebarCollapsed}
+            aria-label={sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+            title={sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+          >
+            {sidebarCollapsed ? (
+              <ChevronRight className="size-4" />
+            ) : (
+              <ChevronLeft className="size-4" />
+            )}
+          </Button>
 
           <Button
             variant="ghost"
@@ -151,25 +161,6 @@ export function AppShell({
             <X className="size-4" />
           </Button>
         </div>
-
-        {sidebarCollapsed && (
-          <div className="hidden lg:flex justify-center pt-2">
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <Button
-                  variant="ghost"
-                  size="icon"
-                  className="size-8 text-muted-foreground hover:text-foreground"
-                  onClick={toggleSidebarCollapsed}
-                  aria-label="Expand sidebar"
-                >
-                  <PanelLeftOpen className="size-4" />
-                </Button>
-              </TooltipTrigger>
-              <TooltipContent side="right">Expand sidebar</TooltipContent>
-            </Tooltip>
-          </div>
-        )}
 
         <nav className="flex-1 p-2.5 space-y-1" aria-label="Primary Navigation">
           {navItems.map((item) => {

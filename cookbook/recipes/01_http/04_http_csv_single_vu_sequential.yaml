@@ -1,0 +1,38 @@
+test: cookbook.http.csv_single_vu_sequential
+description: "Layer 4a: Single Virtual User sequentially pulling rows from a CSV file across a duration window"
+config:
+  mode: realtime
+  virtual_users: 1
+  duration: 600ms
+  timeout: 15s
+  strict_variables: true
+  trace_mode: full
+
+data_sources:
+  - name: users
+    source: csv
+    path: cookbook/data/users.csv
+    sampling: sequential
+
+scenario:
+  - name: submit_csv_user
+    description: Send the next sequential CSV user row over HTTP POST
+    protocol: http
+    endpoint: http://localhost:8082/post
+    method: POST
+    body:
+      user_id: "${users.user_id}"
+      username: "${users.username}"
+      email: "${users.email}"
+      tier: "${users.tier}"
+      region: "${users.region}"
+    extract:
+      processed_user_id: json.json.user_id
+      processed_username: json.json.username
+    validate:
+      - response.status == 200 && json.json.user_id =~ /^u-10[1-5]$/
+      - json.json.email contains "@example.com"
+
+  - name: pace_iterations
+    description: Brief non-blocking pause between iterations
+    delay: 100ms

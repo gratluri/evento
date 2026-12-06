@@ -1,0 +1,91 @@
+test: cookbook.load.numeric_and_bool_metrics
+description: "Layer 4: Contrast numeric vs boolean track_metric aggregation suffixes (_sum, _count, _avg, _min, _max, _rate)"
+config:
+  mode: realtime
+  virtual_users: 4
+  timeout: 15s
+  strict_variables: true
+  trace_mode: full
+
+data_sources:
+  - name: orders
+    source: json
+    path: cookbook/data/orders.json
+    sampling: sequential
+
+scenario:
+  - name: submit_order_metrics
+    description: Track continuous numeric revenue per order with SKU dimension
+    protocol: http
+    endpoint: http://localhost:8082/post
+    method: POST
+    headers:
+      Content-Type: application/json
+    body:
+      order_id: "${orders.order_id}"
+      sku: "${orders.sku}"
+      amount: "${orders.amount}"
+    validate:
+      - response.status == 200
+    track_metric:
+      name: order_revenue
+      value: "json.json.amount"
+      dimensions:
+        sku: "${orders.sku}"
+
+  - name: evaluate_high_value_flag
+    description: Compute boolean >= 300 threshold in Rhai for boolean metric tracking
+    protocol: script
+    script: |
+      typed.high_value = as_float(typed["orders.amount"]) >= 300.0;
+
+  - name: record_high_value_sla
+    description: Emit boolean 1/0 custom metric so rate equals fraction of high-value orders
+    protocol: http
+    endpoint: http://localhost:8082/post
+    method: POST
+    headers:
+      Content-Type: application/json
+    body:
+      order_id: "${orders.order_id}"
+      high_value: "${high_value}"
+    validate:
+      - response.status == 200
+    track_metric:
+      name: high_value_order
+      value: "json.json.high_value == true"
+
+validation:
+  business_rules:
+    - name: revenue_default_sum
+      operator: ">="
+      threshold: 2258.0
+      actual: "metrics.order_revenue"
+    - name: revenue_explicit_sum
+      operator: ">="
+      threshold: 2258.0
+      actual: "metrics.order_revenue_sum"
+    - name: revenue_count
+      operator: "=="
+      threshold: 4.0
+      actual: "metrics.order_revenue_count"
+    - name: revenue_avg
+      operator: ">="
+      threshold: 564.0
+      actual: "metrics.order_revenue_avg"
+    - name: revenue_min
+      operator: "<="
+      threshold: 90.0
+      actual: "metrics.order_revenue_min"
+    - name: revenue_max
+      operator: ">="
+      threshold: 1299.0
+      actual: "metrics.order_revenue_max"
+    - name: high_value_default_rate
+      operator: "=="
+      threshold: 0.75
+      actual: "metrics.high_value_order"
+    - name: high_value_explicit_rate
+      operator: "=="
+      threshold: 0.75
+      actual: "metrics.high_value_order_rate"

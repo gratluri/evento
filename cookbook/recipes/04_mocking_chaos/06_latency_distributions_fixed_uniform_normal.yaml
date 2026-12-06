@@ -1,0 +1,86 @@
+test: cookbook.mock.latency_distributions
+description: "Layer 6: Exercise fixed, interpolated, uniform, and normal mock latency distributions"
+config:
+  mode: realtime
+  mock_strategy: required
+  virtual_users: 1
+  timeout: 20s
+  strict_variables: true
+  trace_mode: full
+
+scenario:
+  - name: seed_latency
+    description: Seed dynamic latency target in context
+    protocol: script
+    script: |
+      context.target_delay = "20ms";
+
+  - name: fixed_latency_mock
+    description: Fixed 25ms mock latency
+    protocol: http
+    endpoint: https://svc.internal.example/fixed
+    method: GET
+    mock:
+      behavior:
+        latency: 25ms
+      response:
+        status: 200
+        body:
+          mode: fixed
+    validate:
+      - response.status == 200
+
+  - name: interpolated_latency_mock
+    description: Context-interpolated fixed latency
+    protocol: http
+    endpoint: https://svc.internal.example/interp
+    method: GET
+    mock:
+      behavior:
+        latency: "${target_delay}"
+      response:
+        status: 200
+        body:
+          mode: interpolated
+    validate:
+      - response.status == 200
+
+  - name: uniform_latency_mock
+    description: Uniform latency distribution between 15ms and 35ms
+    protocol: http
+    endpoint: https://svc.internal.example/uniform
+    method: GET
+    mock:
+      behavior:
+        latency:
+          distribution: uniform
+          min: 15ms
+          max: 35ms
+      response:
+        status: 200
+        body:
+          mode: uniform
+    validate:
+      - response.status == 200
+
+  - name: normal_latency_mock
+    description: Normal latency distribution (mean 20ms, stddev 4ms) across 3 calls
+    loop:
+      count: 3
+    do:
+      - name: sample_normal_latency
+        protocol: http
+        endpoint: https://svc.internal.example/normal
+        method: GET
+        mock:
+          behavior:
+            latency:
+              distribution: normal
+              mean: 20ms
+              stddev: 4ms
+          response:
+            status: 200
+            body:
+              mode: normal
+        validate:
+          - response.status == 200

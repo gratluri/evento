@@ -1,0 +1,72 @@
+test: cookbook.load.dimensional_metrics
+description: "Layer 5: Multi-dimensional by_dimension breakdowns across region, tier, and SKU"
+config:
+  mode: realtime
+  virtual_users: 5
+  timeout: 15s
+  strict_variables: true
+  trace_mode: full
+
+data_sources:
+  - name: users
+    source: csv
+    path: cookbook/data/users.csv
+    sampling: sequential
+
+  - name: orders
+    source: json
+    path: cookbook/data/orders.json
+    sampling: sequential
+
+scenario:
+  - name: checkout_revenue_tagged
+    description: Emit numeric checkout revenue tagged with region, tier, and sku dimensions
+    protocol: http
+    endpoint: http://localhost:8082/post
+    method: POST
+    headers:
+      Content-Type: application/json
+    body:
+      user_id: "${users.user_id}"
+      region: "${users.region}"
+      tier: "${users.tier}"
+      sku: "${orders.sku}"
+      amount: "${orders.amount}"
+    validate:
+      - response.status == 200
+    track_metric:
+      name: checkout_value
+      value: "json.json.amount"
+      dimensions:
+        region: "${users.region}"
+        tier: "${users.tier}"
+        sku: "${orders.sku}"
+
+  - name: checkout_health_tagged
+    description: Emit boolean availability tagged with region and tier dimensions
+    protocol: http
+    endpoint: http://localhost:8082/post
+    method: POST
+    headers:
+      Content-Type: application/json
+    body:
+      user_id: "${users.user_id}"
+    validate:
+      - response.status == 200
+    track_metric:
+      name: checkout_ok
+      value: "response.status == 200"
+      dimensions:
+        region: "${users.region}"
+        tier: "${users.tier}"
+
+validation:
+  business_rules:
+    - name: checkout_value_samples
+      operator: "=="
+      threshold: 5.0
+      actual: "metrics.checkout_value_count"
+    - name: checkout_ok_sla
+      operator: "=="
+      threshold: 1.0
+      actual: "metrics.checkout_ok_rate"

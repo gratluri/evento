@@ -1,0 +1,17 @@
+# Negative Compile Fixture 9.3 — Poll Interval Below Minimum 100ms Floor
+# Expected failure at Compiler::compile: invalid poll.interval (< 100ms).
+test: cookbook.neg.poll_floor
+config:
+  mode: realtime
+  virtual_users: 1
+scenario:
+  - name: wait_ready
+    protocol: http
+    endpoint: http://localhost:8082/get
+    method: GET
+    poll:
+      interval: 50ms
+      within: 2s
+      max_attempts: 3
+      until:
+        - "response.status == 200"

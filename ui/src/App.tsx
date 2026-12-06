@@ -205,7 +205,7 @@ export function App() {
       isRefreshing={isRefreshing}
       backendReachable={statusError === null}
       statusError={statusError}
-      version={status?.version ?? '0.3.1'}
+      version={status?.version ?? '0.4.0'}
     >
       {activeTab === 'dashboard' ? (
         <DashboardPage

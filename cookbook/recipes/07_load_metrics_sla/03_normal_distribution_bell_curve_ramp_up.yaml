@@ -1,0 +1,53 @@
+test: cookbook.load.normal_dist_ramp_up
+description: "Layer 3: Gaussian normal_distribution bell-curve VU ramp-up with trace_mode: off for maximum telemetry efficiency"
+config:
+  mode: realtime
+  mock_strategy: required
+  virtual_users: 8
+  ramp_up:
+    strategy: normal_distribution
+    duration: 350ms
+  duration: 350ms
+  timeout: 15s
+  strict_variables: true
+  trace_mode: off
+
+scenario:
+  - name: trigger_bell_curve_surge
+    description: Stagger 8 VUs along an inverse-CDF Gaussian launch curve while stripping payloads via trace_mode off
+    protocol: http
+    endpoint: https://load.internal.example/v1/surge
+    method: POST
+    body:
+      profile: "normal"
+    mock:
+      behavior:
+        latency:
+          distribution: normal
+          mean: 15ms
+          stddev: 4ms
+      response:
+        status: 200
+        body:
+          accepted: true
+    validate:
+      - response.status == 200
+      - json.accepted == true
+    track_metric:
+      name: bell_curve_ok
+      value: "response.status == 200"
+
+validation:
+  business_rules:
+    - name: bell_curve_sample_floor
+      operator: ">="
+      threshold: 8.0
+      actual: "metrics.bell_curve_ok_count"
+    - name: bell_curve_sla_rate
+      operator: ">="
+      threshold: 1.0
+      actual: "metrics.bell_curve_ok_rate"
+    - name: surge_p99_latency
+      operator: "<="
+      threshold: 500.0
+      actual: "metrics.p99_latency_ms"

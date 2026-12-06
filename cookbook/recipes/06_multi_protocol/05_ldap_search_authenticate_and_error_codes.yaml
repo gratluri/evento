@@ -1,0 +1,92 @@
+test: cookbook.multi.ldap_search_and_auth
+description: "Layer 5: Pooled LDAP search, direct-DN & filter authenticate, expected invalid-credentials 49, and isolated pool verification"
+config:
+  mode: realtime
+  virtual_users: 1
+  timeout: 15s
+  strict_variables: true
+  trace_mode: full
+  ldap:
+    endpoint: "ldap://localhost:10389"
+    bind_dn: "cn=admin,dc=planetexpress,dc=com"
+    bind_password: "GoodNewsEveryone"
+    base_dn: "dc=planetexpress,dc=com"
+    pool_size: 4
+    timeout: "5s"
+
+scenario:
+  - name: search_fry
+    description: Query Planet Express directory for uid=fry using pooled connection
+    protocol: ldap
+    ldap:
+      operation: search
+      scope: subtree
+      filter: "(uid=fry)"
+      attributes:
+        - uid
+        - cn
+        - mail
+    extract:
+      found_dn: json.entries[0].dn
+      user_mail: json.entries[0].mail
+    validate:
+      - response.status == 0
+      - json.count == 1
+      - json.entries[0].mail == "fry@planetexpress.com"
+
+  - name: search_nonexistent
+    description: Verify 0-match directory search still succeeds cleanly with status 0
+    protocol: ldap
+    ldap:
+      operation: search
+      filter: "(uid=nonexistent-cookbook-user)"
+    validate:
+      - response.status == 0
+      - json.count == 0
+
+  - name: auth_direct_dn_valid
+    description: Authenticate directly via resolved user_dn on an isolated LDAP connection
+    protocol: ldap
+    ldap:
+      operation: authenticate
+      user_dn: "${found_dn}"
+      password: "fry"
+    validate:
+      - response.status == 0
+      - json.authenticated == true
+
+  - name: auth_filter_lookup_valid
+    description: Authenticate by resolving filter to DN on pool then binding on isolated connection
+    protocol: ldap
+    ldap:
+      operation: authenticate
+      filter: "(uid=fry)"
+      password: "fry"
+    validate:
+      - response.status == 0
+      - json.authenticated == true
+      - json.user_dn == "${found_dn}"
+
+  - name: auth_wrong_password_expected_49
+    description: Assert LDAP InvalidCredentials (49) using expected_status without tainting admin pool
+    protocol: ldap
+    ldap:
+      operation: authenticate
+      user_dn: "${found_dn}"
+      password: "wrong-password"
+    expected_status:
+      - 49
+    validate:
+      - response.status == 49
+      - json.authenticated == false
+      - json.result_code == 49
+
+  - name: search_after_failed_auth_pool_healthy
+    description: Confirm the pooled service connection remains bound cleanly after a user bind failure
+    protocol: ldap
+    ldap:
+      operation: search
+      filter: "(uid=fry)"
+    validate:
+      - response.status == 0
+      - json.count == 1

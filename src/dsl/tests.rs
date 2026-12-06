@@ -2571,4 +2571,111 @@ scenario:
             "{err}"
         );
     }
+
+    #[test]
+    fn test_67_dsl_specification_toc_consistency() {
+        use std::collections::HashSet;
+        use std::path::Path;
+
+        fn github_slug(title: &str) -> String {
+            let mut stripped = String::with_capacity(title.len());
+            let mut in_tag = false;
+            for ch in title.chars() {
+                match ch {
+                    '<' => in_tag = true,
+                    '>' => in_tag = false,
+                    '`' => {}
+                    _ if !in_tag => stripped.push(ch),
+                    _ => {}
+                }
+            }
+            let lower = stripped.trim().to_lowercase();
+            let mut slug = String::with_capacity(lower.len());
+            for ch in lower.chars() {
+                if ch.is_alphanumeric() || ch == '_' || ch == '-' {
+                    slug.push(ch);
+                } else if ch == ' ' {
+                    slug.push('-');
+                }
+            }
+            slug
+        }
+
+        let spec_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("DSL_SPECIFICATION.md");
+        let content = std::fs::read_to_string(&spec_path)
+            .expect("DSL_SPECIFICATION.md should be readable from repo root");
+
+        let mut in_code_block = false;
+        let mut in_toc = false;
+        let mut heading_slugs: Vec<(String, String)> = Vec::new();
+        let mut all_slugs: HashSet<String> = HashSet::new();
+        let mut toc_anchors: Vec<String> = Vec::new();
+
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("```") {
+                in_code_block = !in_code_block;
+                continue;
+            }
+            if in_code_block {
+                continue;
+            }
+
+            if trimmed == "## Table of Contents" {
+                in_toc = true;
+                continue;
+            }
+            if in_toc && trimmed.starts_with("## ") {
+                in_toc = false;
+            }
+
+            if in_toc {
+                if let Some(start) = trimmed.find("](#") {
+                    let rest = &trimmed[start + 3..];
+                    if let Some(end) = rest.find(')') {
+                        toc_anchors.push(rest[..end].to_string());
+                    }
+                }
+                continue;
+            }
+
+            let level = trimmed.chars().take_while(|&c| c == '#').count();
+            if (2..=4).contains(&level) && trimmed.as_bytes().get(level) == Some(&b' ') {
+                let title = trimmed[level + 1..].trim();
+                if title == "Abstract" || title == "Table of Contents" {
+                    continue;
+                }
+                if level == 4 && title.starts_with("Example ") {
+                    continue;
+                }
+                let slug = github_slug(title);
+                all_slugs.insert(slug.clone());
+                heading_slugs.push((title.to_string(), slug));
+            }
+        }
+
+        assert!(
+            !toc_anchors.is_empty(),
+            "Table of Contents in DSL_SPECIFICATION.md must contain anchor links"
+        );
+
+        let mut seen_toc = HashSet::new();
+        for anchor in &toc_anchors {
+            assert!(
+                seen_toc.insert(anchor.clone()),
+                "Duplicate TOC anchor link found in DSL_SPECIFICATION.md: #{anchor}"
+            );
+            assert!(
+                all_slugs.contains(anchor),
+                "Broken TOC anchor link in DSL_SPECIFICATION.md: #{anchor} does not match any heading"
+            );
+        }
+
+        for (title, slug) in &heading_slugs {
+            assert!(
+                seen_toc.contains(slug),
+                "Heading '{title}' (#{slug}) in DSL_SPECIFICATION.md is missing from the Table of Contents"
+            );
+        }
+    }
 }

@@ -1,0 +1,58 @@
+test: cookbook.cfg.nested_loops_matrix
+description: "Layer 3: Nested collection loops computing a deterministic Cartesian product across regions x services"
+config:
+  mode: realtime
+  virtual_users: 1
+  timeout: 20s
+  strict_variables: true
+  trace_mode: full
+
+scenario:
+  - name: seed_matrix
+    description: Seed region and service axes
+    protocol: script
+    script: |
+      typed.regions = ["us-east", "eu-central"];
+      typed.services = ["auth", "billing"];
+      typed.matrix_pairs = [];
+
+  - name: outer_region_loop
+    description: Outer loop over target regions
+    loop:
+      over: region
+      from: "${$context.regions}"
+    do:
+      - name: inner_service_loop
+        description: Inner loop over target services
+        loop:
+          over: service
+          from: "${$context.services}"
+        do:
+          - name: probe_pair
+            protocol: http
+            endpoint: http://localhost:8082/post
+            method: POST
+            body:
+              pair: "${region}:${service}"
+            extract:
+              echo_pair: json.json.pair
+            validate:
+              - response.status == 200
+              - json.json.pair == "${region}:${service}"
+
+          - name: record_pair
+            protocol: script
+            script: |
+              let arr = typed.matrix_pairs;
+              arr.push(context.echo_pair);
+              typed.matrix_pairs = arr;
+
+  - name: verify_cartesian
+    description: Assert all 4 Cartesian combinations ran in exact deterministic order
+    protocol: script
+    script: |
+      let p = typed.matrix_pairs;
+      if p.len() != 4 || p[0] != "us-east:auth" || p[1] != "us-east:billing" || p[2] != "eu-central:auth" || p[3] != "eu-central:billing" {
+        throw "Unexpected Cartesian matrix output: " + as_str(p);
+      }
+      typed.matrix_verified = true;

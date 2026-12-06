@@ -1,0 +1,97 @@
+test: cookbook.rhai.dynamic_payload_checksum
+description: "Layer 4: Canonical request signing with FNV-1a-style Rhai checksum, HTTP round-trip, and independent verification"
+config:
+  mode: realtime
+  virtual_users: 1
+  timeout: 20s
+  strict_variables: true
+  trace_mode: full
+
+scenario:
+  - name: acquire_nonce
+    description: Fetch a request-scoped UUID nonce via live HTTP echo
+    protocol: http
+    endpoint: http://localhost:8082/get
+    method: GET
+    params:
+      nonce: "${$faker.uuid()}"
+    extract:
+      nonce: json.args.nonce
+    validate:
+      - response.status == 200
+      - json.args.nonce exists
+
+  - name: sign_canonical_payload
+    description: Compute deterministic FNV-1a 32-bit signature over canonical method|path|nonce|account string
+    protocol: script
+    script: |
+      fn fnv1a_32(input) {
+        let hash = 2166136261;
+        let prime = 16777619;
+        let modulus = 4294967296;
+        for ch in input.to_chars() {
+          hash = (hash ^ ch.to_int()) * prime % modulus;
+        }
+        return "fnv1a-" + hash.to_string();
+      }
+
+      let account_id = "acct-9001";
+      let canonical = "POST|/post|" + context.nonce + "|" + account_id;
+      let sig = fnv1a_32(canonical);
+
+      typed.canonical_str = canonical;
+      typed.x_signature = sig;
+      typed.signed_envelope = #{
+        meta: #{
+          account_id: account_id,
+          nonce: context.nonce,
+          algo: "fnv1a-32"
+        },
+        payload: #{
+          action: "TRANSFER",
+          currency: "USD",
+          cents: 25000
+        }
+      };
+
+  - name: send_signed_request
+    description: Transmit signed envelope with canonical signature header
+    protocol: http
+    endpoint: http://localhost:8082/post
+    method: POST
+    headers:
+      x-evento-signature: "${x_signature}"
+      x-evento-nonce: "${nonce}"
+    body: "${signed_envelope}"
+    extract:
+      echo_body: response.body
+    validate:
+      - response.status == 200
+      - json.json.meta.account_id == "acct-9001"
+      - json.json.payload.cents == 25000
+
+  - name: verify_echoed_signature
+    description: Recompute signature from echoed HTTP response fields and confirm exact match
+    protocol: script
+    script: |
+      fn fnv1a_32(input) {
+        let hash = 2166136261;
+        let prime = 16777619;
+        let modulus = 4294967296;
+        for ch in input.to_chars() {
+          hash = (hash ^ ch.to_int()) * prime % modulus;
+        }
+        return "fnv1a-" + hash.to_string();
+      }
+
+      let parsed = as_json(context.echo_body);
+      let meta = parsed.json.meta;
+      let recomputed = fnv1a_32("POST|/post|" + meta.nonce + "|" + meta.account_id);
+      let echoed_sig = parsed.headers["X-Evento-Signature"];
+      if echoed_sig == () {
+        echoed_sig = parsed.headers["x-evento-signature"];
+      }
+      if recomputed != echoed_sig {
+        throw `Signature mismatch: expected ${recomputed}, got ${echoed_sig}`;
+      }
+      typed.signature_verified = true;

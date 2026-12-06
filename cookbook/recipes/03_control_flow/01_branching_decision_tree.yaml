@@ -1,0 +1,57 @@
+test: cookbook.cfg.branching_decision_tree
+description: "Layer 1: Diamond failover decision tree using on_success / on_failure without accidental fallthrough"
+config:
+  mode: realtime
+  mock_strategy: auto
+  virtual_users: 1
+  timeout: 20s
+  strict_variables: true
+  trace_mode: full
+
+scenario:
+  - name: primary_region_probe
+    description: Simulate primary region returning 503 so flow routes to secondary region
+    protocol: http
+    endpoint: https://primary.internal.example/health
+    method: GET
+    mock:
+      response:
+        status: 503
+        body:
+          region: us-east
+          healthy: false
+    on_success: record_outcome
+    on_failure: secondary_region_probe
+
+  - name: secondary_region_probe
+    description: Live secondary region succeeds and jumps directly to record_outcome
+    protocol: http
+    endpoint: http://localhost:8082/get
+    method: GET
+    params:
+      region: us-west
+    extract:
+      served_by: json.args.region
+    validate:
+      - response.status == 200
+      - json.args.region == "us-west"
+    on_success: record_outcome
+    on_failure: tertiary_fallback
+
+  - name: tertiary_fallback
+    description: Must be skipped because secondary_region_probe succeeded
+    protocol: script
+    script: |
+      typed.tertiary_ran = true;
+
+  - name: record_outcome
+    description: Converged terminal assertion step
+    protocol: script
+    script: |
+      if context.served_by != "us-west" {
+        throw "Expected served_by=us-west, got " + context.served_by;
+      }
+      if "tertiary_ran" in typed {
+        throw "tertiary_fallback should have been skipped";
+      }
+      typed.decision_tree_ok = true;

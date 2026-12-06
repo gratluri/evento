@@ -174,6 +174,7 @@ impl VuWorker {
         let mut context = VuContext::new(self.plan.run_id.clone(), self.vu_id);
         context.grpc_defaults = self.plan.config.grpc.clone();
         context.ldap_defaults = self.plan.config.ldap.clone();
+        context.data_sources = self.data_sources.clone();
 
         let num_tasks = self.plan.tasks.len();
         let mut unrecovered_failures: u64 = 0;

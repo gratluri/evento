@@ -1,0 +1,90 @@
+test: cookbook.rhai.pricing_tax_engine
+description: "Layer 2: Multi-line cart discount, regional tax, cent rounding, and SLA gating via track_metric + business_rules"
+config:
+  mode: realtime
+  virtual_users: 1
+  timeout: 20s
+  strict_variables: true
+  trace_mode: full
+
+scenario:
+  - name: compute_invoice
+    description: Calculate discounted subtotal, tax, and rounded total with pure Rhai business functions
+    protocol: script
+    script: |
+      fn tier_discount(tier) {
+        if tier == "enterprise" { return 0.15; }
+        if tier == "pro" { return 0.08; }
+        return 0.0;
+      }
+
+      fn tax_rate(region) {
+        if region == "us-east" { return 0.0825; }
+        if region == "eu-central" { return 0.19; }
+        return 0.05;
+      }
+
+      fn round_cents(val) {
+        let scaled = (val * 100.0 + 0.5).to_int();
+        return to_float(scaled) / 100.0;
+      }
+
+      let tier = "enterprise";
+      let region = "us-east";
+      let cart = [
+        #{ sku: "SKU-LAPTOP", qty: 1, price: 1200.0 },
+        #{ sku: "SKU-MOUSE",  qty: 2, price: 45.50 }
+      ];
+
+      let gross = 0.0;
+      let item_count = 0;
+      for item in cart {
+        gross += to_float(item.qty) * item.price;
+        item_count += item.qty;
+      }
+
+      let discount = round_cents(gross * tier_discount(tier));
+      let net = round_cents(gross - discount);
+      let tax = round_cents(net * tax_rate(region));
+      let total = round_cents(net + tax);
+
+      typed.tier = tier;
+      typed.region = region;
+      typed.gross_amount = gross;
+      typed.discount_amount = discount;
+      typed.tax_amount = tax;
+      typed.invoice_total = total;
+      typed.item_count = item_count;
+
+  - name: submit_invoice
+    description: Post computed invoice and record custom business metric with tier/region dimensions
+    protocol: http
+    endpoint: http://localhost:8082/post
+    method: POST
+    body:
+      tier: "${tier}"
+      region: "${region}"
+      itemCount: "${item_count}"
+      gross: "${gross_amount}"
+      discount: "${discount_amount}"
+      tax: "${tax_amount}"
+      total: "${invoice_total}"
+    extract:
+      echo_total: json.json.total
+    validate:
+      - response.status == 200
+      - json.json.total > 1000.0
+      - json.json.itemCount == 3
+    track_metric:
+      name: invoice_total
+      value: "json.json.total"
+      dimensions:
+        tier: "${tier}"
+        region: "${region}"
+
+validation:
+  business_rules:
+    - name: invoice_min_sla
+      operator: ">="
+      threshold: 100.0
+      actual: "metrics.invoice_total"

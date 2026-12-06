@@ -1,0 +1,69 @@
+test: cookbook.cfg.async_wait_for_barrier
+description: "Layer 9: async: true fire-and-forget background tasks synchronized via wait_for barrier"
+config:
+  mode: realtime
+  mock_strategy: auto
+  virtual_users: 1
+  timeout: 20s
+  strict_variables: true
+  trace_mode: full
+
+scenario:
+  - name: bg_audit_write
+    description: Launch live HTTP POST asynchronously in the background
+    protocol: http
+    endpoint: http://localhost:8082/post
+    method: POST
+    async: true
+    body:
+      event: audit_started
+    validate:
+      - response.status == 200
+
+  - name: bg_telemetry_ping
+    description: Launch mocked async ping with simulated 40ms latency
+    protocol: http
+    endpoint: https://telemetry.internal.example/ping
+    method: POST
+    async: true
+    body:
+      source: cookbook
+    mock:
+      behavior:
+        latency: 40ms
+      response:
+        status: 200
+        body:
+          pinged: true
+    validate:
+      - response.status == 200
+
+  - name: foreground_work
+    description: Execute foreground HTTP work concurrently with background tasks
+    protocol: http
+    endpoint: http://localhost:8082/get
+    method: GET
+    params:
+      phase: foreground
+    extract:
+      fg_phase: json.args.phase
+    validate:
+      - response.status == 200
+
+  - name: post_barrier_finalize
+    description: Block until both async steps complete before finalizing
+    wait_for:
+      - bg_audit_write
+      - bg_telemetry_ping
+    protocol: http
+    endpoint: http://localhost:8082/post
+    method: POST
+    body:
+      phase: "${fg_phase}"
+      barrier: cleared
+    extract:
+      barrier_state: json.json.barrier
+    validate:
+      - response.status == 200
+      - json.json.phase == "foreground"
+      - json.json.barrier == "cleared"

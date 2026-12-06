@@ -1,0 +1,47 @@
+test: cookbook.http.expected_4xx_error
+description: "Layer 3: Intentional non-2xx HTTP status validation and 4xx payload extraction"
+config:
+  mode: realtime
+  mock_strategy: auto
+  virtual_users: 1
+  timeout: 15s
+  trace_mode: full
+
+scenario:
+  - name: live_not_found
+    description: Verify live HTTP 404 is treated as success when listed in expected_status
+    protocol: http
+    endpoint: http://localhost:8082/status/404
+    method: GET
+    expected_status: 404
+    extract:
+      not_found_status: response.status
+    validate:
+      - response.status == 404
+
+  - name: mocked_validation_error
+    description: Allow 400 or 422 via expected_status list + fail_on_http_error false and assert error body
+    protocol: http
+    endpoint: http://localhost:8082/api/v1/orders
+    method: POST
+    fail_on_http_error: false
+    expected_status:
+      - 400
+      - 422
+    body:
+      sku: SKU-100
+      qty: -5
+    mock:
+      response:
+        status: 422
+        body:
+          errorCode: INVALID_QUANTITY
+          field: qty
+          retryable: false
+    extract:
+      error_status: response.status
+      error_code: json.errorCode
+      error_field: json.field
+    validate:
+      - response.status in [400, 422] && json.errorCode == "INVALID_QUANTITY"
+      - "!json.retryable && json.field == \"qty\""

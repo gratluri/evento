@@ -1,0 +1,60 @@
+test: cookbook.multi.http_postgres_crud
+description: "Layer 1: Cross-protocol HTTP seed to PostgreSQL INSERT, SELECT, and UPDATE CRUD pipeline"
+config:
+  mode: realtime
+  virtual_users: 1
+  timeout: 15s
+  strict_variables: true
+  trace_mode: full
+
+scenario:
+  - name: create_order_seed
+    description: Call HTTP service to mint correlation metadata and generate an order_id
+    protocol: http
+    endpoint: http://localhost:8082/post
+    method: POST
+    headers:
+      Content-Type: application/json
+    body:
+      order_id: "${$faker.uuid()}"
+      customer_email: "ada@acme.test"
+      amount: 149.95
+    extract:
+      order_id: json.json.order_id
+    validate:
+      - response.status == 200
+
+  - name: insert_order_postgres
+    description: Persist the new PENDING order into Postgres and assert RETURNING columns
+    protocol: postgres
+    endpoint: "postgres://appuser:appsecret123@localhost:5442/appdb"
+    query: "INSERT INTO cookbook_orders (order_id, customer_email, amount, status) VALUES ('${order_id}', 'ada@acme.test', 149.95, 'PENDING') RETURNING order_id, status"
+    extract:
+      inserted_status: json.rows.0.status
+    validate:
+      - response.status == 200
+      - json.row_count == 1
+      - json.rows.0.order_id == "${order_id}"
+      - json.rows.0.status == "PENDING"
+
+  - name: select_order_postgres
+    description: Read back the persisted row from Postgres
+    protocol: postgres
+    endpoint: "postgres://appuser:appsecret123@localhost:5442/appdb"
+    query: "SELECT order_id, customer_email, status FROM cookbook_orders WHERE order_id = '${order_id}'"
+    validate:
+      - response.status == 200
+      - json.row_count == 1
+      - json.rows.0.customer_email == "ada@acme.test"
+
+  - name: confirm_order_postgres
+    description: Transition the order row to CONFIRMED and verify final Postgres state
+    protocol: postgres
+    endpoint: "postgres://appuser:appsecret123@localhost:5442/appdb"
+    query: "UPDATE cookbook_orders SET status = 'CONFIRMED' WHERE order_id = '${order_id}' RETURNING status"
+    extract:
+      final_status: json.rows.0.status
+    validate:
+      - response.status == 200
+      - json.row_count == 1
+      - json.rows.0.status == "CONFIRMED"

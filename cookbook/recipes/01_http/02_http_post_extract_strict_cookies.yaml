@@ -1,0 +1,62 @@
+test: cookbook.http.post_extract_strict_cookies
+description: "Layer 2: HTTP POST, session cookies across steps, Authorization trace redaction, and strict_variables escaping"
+config:
+  mode: realtime
+  virtual_users: 1
+  timeout: 20s
+  strict_variables: true
+  trace_mode: full
+
+scenario:
+  - name: set_session_cookie
+    description: Hit cookie-setting endpoint (302 redirect followed automatically with cookie jar)
+    protocol: http
+    endpoint: http://localhost:8082/cookies/set/session_id/tok-9876
+    method: GET
+    validate:
+      - response.status == 200
+      - json.cookies.session_id == "tok-9876"
+
+  - name: verify_cookie_persisted
+    description: Verify cookie jar persists session_id on subsequent request
+    protocol: http
+    endpoint: http://localhost:8082/cookies
+    method: GET
+    extract:
+      session_cookie: json.cookies.session_id
+    validate:
+      - response.status == 200
+      - json.cookies.session_id == "tok-9876"
+
+  - name: create_order_post
+    description: Send JSON POST with Bearer token (redacted in trace) and escaped literal placeholder
+    protocol: http
+    endpoint: http://localhost:8082/post
+    method: POST
+    headers:
+      Authorization: Bearer super-secret-token-123
+    body:
+      customer: alice
+      sessionId: "${session_cookie}"
+      amount: 149.99
+      template: "$${literal_placeholder}"
+    extract:
+      echoed_customer: json.json.customer
+      echoed_session: json.json.sessionId
+      echoed_template: json.json.template
+    validate:
+      - response.status == 200
+      - json.json.customer == "alice"
+      - json.json.sessionId == "tok-9876"
+      - json.json.amount == 149.99
+
+  - name: followup_with_extracted_var
+    description: Use value extracted from POST response in a follow-up GET query param
+    protocol: http
+    endpoint: http://localhost:8082/get
+    method: GET
+    params:
+      customer: "${echoed_customer}"
+    validate:
+      - response.status == 200
+      - json.args.customer == "alice"

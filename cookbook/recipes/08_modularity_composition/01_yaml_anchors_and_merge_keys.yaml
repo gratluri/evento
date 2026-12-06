@@ -1,0 +1,62 @@
+test: cookbook.mod.yaml_anchors_merges
+description: "Layer 1: Top-level x-* extension anchors (&std_headers, &resilient_retry) merged via <<: *anchor with per-step overrides"
+config:
+  mode: realtime
+  virtual_users: 1
+  timeout: 15s
+  strict_variables: true
+  trace_mode: full
+
+x-defaults:
+  std_headers: &std_headers
+    Content-Type: application/json
+    X-Tenant: acme-prod
+    X-Suite: cookbook-ch8
+  resilient_retry: &resilient_retry
+    max_attempts: 3
+    backoff: exponential
+    delay: 10ms
+    retry_on:
+      - 502
+      - 503
+
+scenario:
+  - name: step_create_with_inherited_defaults
+    description: Inherit standard headers + retry policy and override X-Step
+    protocol: http
+    endpoint: http://localhost:8082/post
+    method: POST
+    headers:
+      <<: *std_headers
+      X-Step: create
+    retry: *resilient_retry
+    body:
+      action: "create_order"
+      order_id: "${$faker.uuid()}"
+    extract:
+      created_order_id: json.json.order_id
+    validate:
+      - response.status == 200
+      - json.headers.x-tenant == "acme-prod" || json.headers.X-Tenant == "acme-prod"
+      - json.headers.x-suite == "cookbook-ch8" || json.headers.X-Suite == "cookbook-ch8"
+      - json.headers.x-step == "create" || json.headers.X-Step == "create"
+
+  - name: step_confirm_with_overridden_headers
+    description: Merge same anchor again while overriding X-Step to confirm
+    protocol: http
+    endpoint: http://localhost:8082/post
+    method: POST
+    headers:
+      <<: *std_headers
+      X-Step: confirm
+    retry: *resilient_retry
+    body:
+      action: "confirm_order"
+      order_id: "${created_order_id}"
+    extract:
+      confirmed_order_id: json.json.order_id
+    validate:
+      - response.status == 200
+      - json.json.order_id == "${created_order_id}"
+      - json.headers.x-tenant == "acme-prod" || json.headers.X-Tenant == "acme-prod"
+      - json.headers.x-step == "confirm" || json.headers.X-Step == "confirm"

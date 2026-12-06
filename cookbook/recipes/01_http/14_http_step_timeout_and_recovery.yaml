@@ -1,0 +1,30 @@
+test: cookbook.http.step_timeout_recovery
+description: "Layer 13: Step-level timeout cancels slow HTTP response cleanly and routes to fallback endpoint"
+config:
+  mode: realtime
+  virtual_users: 1
+  timeout: 20s
+  step_timeout: 5s
+  trace_mode: full
+
+scenario:
+  - name: slow_endpoint_times_out
+    description: Hit 2s delayed endpoint with 150ms step timeout so request aborts and triggers on_failure
+    protocol: http
+    endpoint: http://localhost:8082/delay/2
+    method: GET
+    timeout: 150ms
+    on_failure: fallback_fast_endpoint
+
+  - name: fallback_fast_endpoint
+    description: Serve fallback response after upstream timeout
+    protocol: http
+    endpoint: http://localhost:8082/get
+    method: GET
+    params:
+      source: timeout_fallback
+    extract:
+      fallback_source: json.args.source
+    validate:
+      - response.status == 200
+      - json.args.source == "timeout_fallback"

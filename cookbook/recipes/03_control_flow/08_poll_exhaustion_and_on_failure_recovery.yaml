@@ -1,0 +1,48 @@
+test: cookbook.cfg.poll_exhaustion_recovery
+description: "Layer 8: Bounded poll exhausting max_attempts cleanly and routing to on_failure compensation"
+config:
+  mode: realtime
+  mock_strategy: auto
+  virtual_users: 1
+  timeout: 20s
+  strict_variables: true
+  trace_mode: full
+
+scenario:
+  - name: poll_stalled_job
+    description: Exhaust 2 poll attempts against permanently stalled 202 job and route to cancellation
+    protocol: http
+    endpoint: https://jobs.internal.example/api/jobs/stalled-1
+    method: GET
+    poll:
+      interval: 100ms
+      within: 2s
+      max_attempts: 2
+      until:
+        - response.status == 200 && json.state == "DONE"
+    mock:
+      response:
+        status: 202
+        body:
+          state: STALLED
+    on_failure: cancel_stalled_job
+
+  - name: should_not_proceed
+    description: Skipped when poll fails
+    protocol: script
+    script: |
+      typed.proceeded_erroneously = true;
+
+  - name: cancel_stalled_job
+    description: Send cancellation request after poll exhaustion
+    protocol: http
+    endpoint: http://localhost:8082/post
+    method: POST
+    body:
+      action: CANCEL
+      reason: POLL_EXHAUSTED
+    extract:
+      cancel_action: json.json.action
+    validate:
+      - response.status == 200
+      - json.json.action == "CANCEL"

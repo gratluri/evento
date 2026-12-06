@@ -1,0 +1,35 @@
+test: cookbook.http.json_feed_sequential
+description: "Layer 4d: Typed JSON array data_source feeding 4 VUs sequentially"
+config:
+  mode: realtime
+  virtual_users: 4
+  timeout: 20s
+  strict_variables: true
+  trace_mode: full
+
+data_sources:
+  - name: orders
+    source: json
+    path: cookbook/data/orders.json
+    sampling: sequential
+
+scenario:
+  - name: submit_json_order
+    description: Submit typed JSON fields (qty integer, amount float) from orders.json
+    protocol: http
+    endpoint: http://localhost:8082/post
+    method: POST
+    body:
+      order_id: "${orders.order_id}"
+      sku: "${orders.sku}"
+      qty: "${orders.qty}"
+      amount: "${orders.amount}"
+    extract:
+      echo_order_id: json.json.order_id
+      echo_sku: json.json.sku
+      echo_qty: json.json.qty
+    validate:
+      - response.status == 200
+      - json.json.order_id =~ /^ord-50[1-4]$/
+      - json.json.qty >= 1
+      - json.json.amount > 0

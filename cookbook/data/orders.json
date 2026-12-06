@@ -1,0 +1,6 @@
+[
+  {"order_id": "ord-501", "sku": "SKU-LAPTOP", "qty": 1, "amount": 1299.50},
+  {"order_id": "ord-502", "sku": "SKU-MOUSE", "qty": 3, "amount": 89.97},
+  {"order_id": "ord-503", "sku": "SKU-DOCK", "qty": 2, "amount": 319.00},
+  {"order_id": "ord-504", "sku": "SKU-MONITOR", "qty": 1, "amount": 549.99}
+]

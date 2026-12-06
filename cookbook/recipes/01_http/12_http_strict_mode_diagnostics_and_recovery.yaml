@@ -1,0 +1,57 @@
+test: cookbook.http.strict_mode_diagnostics
+description: "Layer 11: strict_variables empty-string acceptance vs fail-fast pre-dispatch guard bypassing retries"
+config:
+  mode: realtime
+  virtual_users: 1
+  timeout: 20s
+  strict_variables: true
+  trace_mode: full
+
+scenario:
+  - name: seed_empty_string_var
+    description: Seed a defined empty string variable (valid and resolved in strict mode)
+    protocol: script
+    script: |
+      context.optional_tag = "";
+
+  - name: empty_var_is_resolved
+    description: Verify defined empty strings pass strict_variables without error
+    protocol: http
+    endpoint: http://localhost:8082/get
+    method: GET
+    params:
+      tag: "${optional_tag}"
+      ok: "yes"
+    validate:
+      - response.status == 200
+      - json.args.ok == "yes"
+
+  - name: strict_unresolved_guard
+    description: Unresolved variable fails fast before wire dispatch, skips retries, and triggers on_failure
+    protocol: http
+    endpoint: http://localhost:8082/get
+    method: GET
+    params:
+      token: "${never_defined_token}"
+    retry:
+      max_attempts: 3
+      delay: 50ms
+    on_failure: recover_strict_failure
+
+  - name: recover_strict_failure
+    description: Supply safe default token after catching strict unresolved guard
+    protocol: script
+    script: |
+      context.recovered_token = "safe-default-token";
+      typed.strict_guard_caught = true;
+
+  - name: post_recovery_call
+    description: Execute GET cleanly with recovered token
+    protocol: http
+    endpoint: http://localhost:8082/get
+    method: GET
+    params:
+      token: "${recovered_token}"
+    validate:
+      - response.status == 200
+      - json.args.token == "safe-default-token"

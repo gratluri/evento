@@ -1,0 +1,131 @@
+test: cookbook.multi.five_protocol_orchestration
+description: "Layer 8: Enterprise 6-protocol orchestration across LDAP, HTTP, PostgreSQL, parallel Kafka + Cassandra, and gRPC with SLA gate"
+config:
+  mode: realtime
+  virtual_users: 1
+  timeout: 25s
+  strict_variables: true
+  trace_mode: full
+  grpc:
+    endpoint: "http://localhost:9000"
+    proto: "cookbook/proto/grpcbin.proto"
+    metadata:
+      authorization: "Bearer enterprise-orchestration-token"
+  ldap:
+    endpoint: "ldap://localhost:10389"
+    bind_dn: "cn=admin,dc=planetexpress,dc=com"
+    bind_password: "GoodNewsEveryone"
+    base_dn: "dc=planetexpress,dc=com"
+    pool_size: 4
+    timeout: "5s"
+
+scenario:
+  - name: lookup_actor_ldap
+    description: Look up directory user uid=fry before order intake
+    protocol: ldap
+    ldap:
+      operation: search
+      scope: subtree
+      filter: "(uid=fry)"
+      attributes:
+        - uid
+        - mail
+    extract:
+      actor_dn: json.entries[0].dn
+      actor_mail: json.entries[0].mail
+    validate:
+      - response.status == 0
+      - json.count == 1
+
+  - name: authenticate_actor_ldap
+    description: Verify actor credentials via isolated LDAP bind
+    protocol: ldap
+    ldap:
+      operation: authenticate
+      user_dn: "${actor_dn}"
+      password: "fry"
+    validate:
+      - response.status == 0
+      - json.authenticated == true
+
+  - name: intake_order_http
+    description: Accept authenticated order intake over HTTP and mint order_id
+    protocol: http
+    endpoint: http://localhost:8082/post
+    method: POST
+    headers:
+      Content-Type: application/json
+    body:
+      order_id: "${$faker.uuid()}"
+      actor_mail: "${actor_mail}"
+      amount: 299.0
+    extract:
+      order_id: json.json.order_id
+    validate:
+      - response.status == 200
+
+  - name: persist_order_postgres
+    description: Record initial PENDING order in PostgreSQL
+    protocol: postgres
+    endpoint: "postgres://appuser:appsecret123@localhost:5442/appdb"
+    query: "INSERT INTO cookbook_orders (order_id, customer_email, amount, status) VALUES ('${order_id}', '${actor_mail}', 299.0, 'PENDING') RETURNING order_id, status"
+    validate:
+      - response.status == 200
+      - json.row_count == 1
+
+  - name: fanout_event_and_audit
+    description: Concurrently emit ORDER_ACCEPTED to Kafka and insert audit record in Cassandra
+    parallel:
+      - - name: publish_order_kafka
+          protocol: kafka
+          endpoint: "localhost:9092"
+          topic: "cookbook.orders.events"
+          body:
+            order_id: "${order_id}"
+            event_type: "ORDER_ACCEPTED"
+            actor_mail: "${actor_mail}"
+            amount: 299.0
+          validate:
+            - response.status == 200
+      - - name: write_audit_cassandra
+          protocol: cassandra
+          endpoint: "localhost:9042"
+          query: "INSERT INTO cookbook_ks.order_audit (order_id, status, amount) VALUES ('${order_id}', 'ACCEPTED', 299.0)"
+          validate:
+            - response.status == 200
+
+  - name: verify_fulfillment_grpc
+    description: Acknowledge downstream fulfillment check via gRPC DummyUnary
+    protocol: grpc
+    service: grpcbin.GRPCBin/DummyUnary
+    message:
+      f_string: "${order_id}"
+      f_int32: 299
+      f_bool: true
+    extract:
+      grpc_echo_order: json.fString
+    validate:
+      - response.status == 0
+      - json.fString == "${order_id}"
+
+  - name: finalize_orchestration
+    description: Transition PostgreSQL order row to COMPLETED and emit custom SLA metric
+    protocol: postgres
+    endpoint: "postgres://appuser:appsecret123@localhost:5442/appdb"
+    query: "UPDATE cookbook_orders SET status = 'COMPLETED' WHERE order_id = '${order_id}' RETURNING status"
+    extract:
+      final_order_status: json.rows.0.status
+    validate:
+      - response.status == 200
+      - json.row_count == 1
+      - json.rows.0.status == "COMPLETED"
+    track_metric:
+      name: multi_protocol_tx_ok
+      value: "json.row_count == 1"
+
+validation:
+  business_rules:
+    - name: multi_protocol_tx_rate
+      operator: ">="
+      threshold: 1.0
+      actual: "metrics.multi_protocol_tx_ok"

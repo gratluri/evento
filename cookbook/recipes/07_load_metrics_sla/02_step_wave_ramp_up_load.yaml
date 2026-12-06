@@ -1,0 +1,54 @@
+test: cookbook.load.step_wave_ramp_up
+description: "Layer 2: Discrete step ramp_up waves (3 steps across 6 VUs) with uniform mock latency and throughput SLA"
+config:
+  mode: realtime
+  mock_strategy: required
+  virtual_users: 6
+  ramp_up:
+    strategy: step
+    duration: 300ms
+    steps: 3
+  duration: 350ms
+  timeout: 15s
+  strict_variables: true
+  trace_mode: failures_only
+
+scenario:
+  - name: hit_wave_endpoint
+    description: Exercise discrete VU launch waves against a uniform-latency synthetic target
+    protocol: http
+    endpoint: https://load.internal.example/v1/wave
+    method: POST
+    body:
+      stage: "step-wave"
+    mock:
+      behavior:
+        latency:
+          distribution: uniform
+          min: 10ms
+          max: 25ms
+      response:
+        status: 200
+        body:
+          ok: true
+    validate:
+      - response.status == 200
+      - json.ok == true
+    track_metric:
+      name: wave_request_ok
+      value: "response.status == 200"
+
+validation:
+  business_rules:
+    - name: wave_success_rate
+      operator: ">="
+      threshold: 1.0
+      actual: "metrics.wave_request_ok"
+    - name: wave_min_samples
+      operator: ">="
+      threshold: 6.0
+      actual: "metrics.wave_request_ok_count"
+    - name: min_wave_throughput
+      operator: ">="
+      threshold: 5.0
+      actual: "metrics.throughput_steps_per_sec"

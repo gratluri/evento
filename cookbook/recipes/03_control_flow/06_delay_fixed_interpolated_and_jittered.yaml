@@ -1,0 +1,47 @@
+test: cookbook.cfg.delay_variants
+description: "Layer 6: Non-blocking delay variants — fixed string, context-interpolated, fixed + jitter, and uniform min/max + jitter"
+config:
+  mode: realtime
+  virtual_users: 1
+  timeout: 20s
+  strict_variables: true
+  trace_mode: full
+
+scenario:
+  - name: seed_pause
+    description: Seed dynamic pause duration into context
+    protocol: script
+    script: |
+      context.custom_pause = "25ms";
+
+  - name: delay_fixed
+    description: Fixed duration string delay
+    delay: 30ms
+
+  - name: delay_interpolated
+    description: Dynamic duration resolved from context
+    delay: "${custom_pause}"
+
+  - name: delay_fixed_with_jitter
+    description: Structured fixed duration plus additive 0..20% jitter
+    delay:
+      duration: 30ms
+      jitter: 0.2
+
+  - name: delay_range_with_jitter
+    description: Uniform random range [20ms, 40ms] plus additive 0..10% jitter
+    delay:
+      min: 20ms
+      max: 40ms
+      jitter: 0.1
+
+  - name: post_delay_http
+    description: Proceed cleanly after all non-blocking delays complete
+    protocol: http
+    endpoint: http://localhost:8082/get
+    method: GET
+    params:
+      after_delays: "true"
+    validate:
+      - response.status == 200
+      - json.args.after_delays == "true"

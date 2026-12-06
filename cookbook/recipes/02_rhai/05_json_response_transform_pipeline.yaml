@@ -1,0 +1,88 @@
+test: cookbook.rhai.json_transform_pipeline
+description: "Layer 5: Parse raw nested JSON response via as_json, filter out-of-stock items, categorize, and post reshaped manifest"
+config:
+  mode: realtime
+  mock_strategy: auto
+  virtual_users: 1
+  timeout: 20s
+  strict_variables: true
+  trace_mode: full
+
+scenario:
+  - name: fetch_raw_catalog
+    description: Retrieve nested product catalog JSON (mocked pre-implementation upstream)
+    protocol: http
+    endpoint: https://catalog.internal.example/v2/items
+    method: GET
+    mock:
+      response:
+        status: 200
+        body:
+          warehouse: us-east-1
+          items:
+            - sku: WIDGET-A
+              price: 24.50
+              stock: 10
+            - sku: WIDGET-ZERO
+              price: 99.00
+              stock: 0
+            - sku: SERVER-RACK
+              price: 450.00
+              stock: 2
+            - sku: CABLE-PACK
+              price: 12.00
+              stock: 5
+    extract:
+      raw_catalog: response.body
+    validate:
+      - response.status == 200
+
+  - name: reshape_catalog_manifest
+    description: Filter in-stock SKUs, split into budget/premium buckets, and compute total inventory valuation
+    protocol: script
+    script: |
+      let catalog = as_json(context.raw_catalog);
+      let budget = [];
+      let premium = [];
+      let total_value = 0.0;
+      let in_stock_count = 0;
+
+      for item in catalog.items {
+        let stock = as_int(item.stock);
+        if stock <= 0 {
+          continue;
+        }
+        let price = as_float(item.price);
+        in_stock_count += 1;
+        total_value += to_float(stock) * price;
+
+        if price >= 100.0 {
+          premium.push(item.sku);
+        } else {
+          budget.push(item.sku);
+        }
+      }
+
+      typed.manifest = #{
+        warehouse: catalog.warehouse,
+        in_stock_count: in_stock_count,
+        budget_skus: budget,
+        premium_skus: premium,
+        total_valuation: total_value
+      };
+
+  - name: publish_reshaped_manifest
+    description: Post the reshaped manifest to downstream httpbin and assert structure
+    protocol: http
+    endpoint: http://localhost:8082/post
+    method: POST
+    body: "${manifest}"
+    extract:
+      posted_count: json.json.in_stock_count
+      posted_valuation: json.json.total_valuation
+    validate:
+      - response.status == 200
+      - json.json.warehouse == "us-east-1"
+      - json.json.in_stock_count == 3
+      - json.json.premium_skus.0 == "SERVER-RACK"
+      - json.json.total_valuation == 1205.0

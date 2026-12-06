@@ -1,0 +1,63 @@
+test: cookbook.load.recovered_vs_unrecovered_sla
+description: "Layer 7: Distinguish raw failed_steps/error_rate from retry-recovered unrecovered_failures and verify trace_mode: failures_only"
+config:
+  mode: realtime
+  mock_strategy: required
+  virtual_users: 4
+  timeout: 15s
+  strict_variables: true
+  trace_mode: failures_only
+
+scenario:
+  - name: transient_checkout_retry
+    description: Inject deterministic initial 503 followed by 200 on retry attempt 2 per VU
+    protocol: http
+    endpoint: https://origin.internal.example/v1/catalog
+    method: GET
+    retry:
+      max_attempts: 3
+      delay: 5ms
+      retry_on:
+        - 503
+    mock:
+      responses:
+        - status: 503
+          body:
+            err: cold_cache
+        - status: 200
+          body:
+            source: recovered_origin
+      on_exhausted: repeat_last
+    validate:
+      - response.status == 200
+
+  - name: confirm_end_to_end_sla
+    description: Downstream step confirming every VU recovered cleanly on retry
+    protocol: http
+    endpoint: https://api.internal.example/v1/confirm
+    method: POST
+    mock:
+      response:
+        status: 200
+        body:
+          confirmed: true
+    validate:
+      - response.status == 200
+    track_metric:
+      name: recovered_sla_ok
+      value: "response.status == 200"
+
+validation:
+  business_rules:
+    - name: zero_unrecovered_failures
+      operator: "=="
+      threshold: 0.0
+      actual: "metrics.unrecovered_failures"
+    - name: expected_raw_transient_failures
+      operator: "=="
+      threshold: 4.0
+      actual: "metrics.failed_steps"
+    - name: recovered_sla_rate
+      operator: "=="
+      threshold: 1.0
+      actual: "metrics.recovered_sla_ok_rate"

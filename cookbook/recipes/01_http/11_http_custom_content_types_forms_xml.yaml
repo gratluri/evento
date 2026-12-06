@@ -1,0 +1,58 @@
+test: cookbook.http.custom_content_types
+description: "Layer 10: Explicit Content-Type headers for form-urlencoded, XML, and plain-text POST bodies"
+config:
+  mode: realtime
+  virtual_users: 1
+  timeout: 20s
+  strict_variables: true
+  trace_mode: full
+
+scenario:
+  - name: seed_inputs
+    description: Seed dynamic identifiers interpolated into non-JSON request bodies
+    protocol: script
+    script: |
+      context.client_id = "svc-checkout";
+      context.order_id = "ord-900";
+
+  - name: post_form_urlencoded
+    description: Send application/x-www-form-urlencoded OAuth-style payload
+    protocol: http
+    endpoint: http://localhost:8082/post
+    method: POST
+    headers:
+      Content-Type: application/x-www-form-urlencoded
+    body: "grant_type=client_credentials&scope=orders.read&client_id=${client_id}"
+    extract:
+      echo_grant: json.form.grant_type
+      echo_client: json.form.client_id
+    validate:
+      - response.status == 200
+      - json.form.grant_type == "client_credentials"
+      - json.form.client_id == "svc-checkout"
+
+  - name: post_xml_body
+    description: Send raw application/xml document body with interpolated order ID
+    protocol: http
+    endpoint: http://localhost:8082/post
+    method: POST
+    headers:
+      Content-Type: application/xml
+    body: "<order><id>${order_id}</id><qty>2</qty></order>"
+    extract:
+      echo_xml: json.data
+    validate:
+      - response.status == 200
+      - json.data contains "<id>ord-900</id>"
+
+  - name: post_plain_text
+    description: Send text/plain payload and verify exact echo
+    protocol: http
+    endpoint: http://localhost:8082/post
+    method: POST
+    headers:
+      Content-Type: text/plain
+    body: "ping:${order_id}"
+    validate:
+      - response.status == 200
+      - json.data == "ping:ord-900"

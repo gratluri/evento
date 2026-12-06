@@ -62,6 +62,8 @@ pub struct VuContext {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ldap_defaults: Option<crate::dsl::dsl_parser::LdapDefaults>,
     #[serde(skip)]
+    pub data_sources: Option<Arc<crate::engine::data_source::DataSourceRegistry>>,
+    #[serde(skip)]
     pub clients: ProtocolClients,
 }
 
@@ -235,6 +237,7 @@ impl VuContext {
             typed_values: HashMap::new(),
             grpc_defaults: None,
             ldap_defaults: None,
+            data_sources: None,
             clients: ProtocolClients::default(),
         }
     }
@@ -640,6 +643,18 @@ impl VuContext {
             return Some(serde_json::Value::String(val.clone()));
         }
 
+        if let Some(source_name) = expr
+            .strip_prefix("$data_sources.")
+            .or_else(|| expr.strip_prefix("data_sources."))
+            && !source_name.is_empty()
+            && let Some(ds) = &self.data_sources
+            && let Ok(rows) = ds.all_rows(source_name)
+        {
+            return Some(serde_json::Value::Array(
+                rows.into_iter().map(serde_json::Value::Object).collect(),
+            ));
+        }
+
         let normalized = expr
             .strip_prefix("$context.")
             .or_else(|| expr.strip_prefix("context."))
@@ -785,6 +800,19 @@ impl VuContext {
             && let Some(val) = extras.get(stripped)
         {
             return Some(val.clone());
+        }
+
+        if let Some(source_name) = expr
+            .strip_prefix("$data_sources.")
+            .or_else(|| expr.strip_prefix("data_sources."))
+            && !source_name.is_empty()
+            && let Some(ds) = &self.data_sources
+            && let Ok(rows) = ds.all_rows(source_name)
+        {
+            return Some(
+                serde_json::Value::Array(rows.into_iter().map(serde_json::Value::Object).collect())
+                    .to_string(),
+            );
         }
 
         let normalized = expr

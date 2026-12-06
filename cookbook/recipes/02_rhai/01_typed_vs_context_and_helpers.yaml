@@ -1,0 +1,63 @@
+test: cookbook.rhai.typed_vs_context_helpers
+description: "Layer 1: Contrast stringified context vs lossless typed Rhai maps, preserve leading zeros, and exercise all built-in type helpers"
+config:
+  mode: realtime
+  virtual_users: 1
+  timeout: 20s
+  strict_variables: true
+  trace_mode: full
+
+scenario:
+  - name: seed_and_convert_types
+    description: Seed native JSON types via typed, preserve leading-zero strings, and exercise conversion helpers
+    protocol: script
+    script: |
+      // 1. Seed raw inputs (mix of stringified context and native typed values)
+      context.raw_qty = "3";
+      context.raw_price = "19.95";
+      context.raw_active = "true";
+      context.raw_json = "{\"vip\":true,\"tier\":\"gold\"}";
+      context.zip_code = "00123"; // Must remain "00123" (not 123)
+
+      // 2. Convert explicitly with built-in type helpers + idempotent parse_* helpers
+      let qty = as_int(context.raw_qty);
+      let price = as_float(context.raw_price);
+      let active = as_bool(context.raw_active);
+      let parsed_meta = as_json(context.raw_json);
+
+      // Idempotent numeric overloads on native values
+      let qty_idempotent = parse_int(qty);
+      let price_idempotent = parse_float(price);
+
+      typed.qty = qty_idempotent;
+      typed.unit_price = price_idempotent;
+      typed.is_active = active;
+      typed.zip_code = context.zip_code;
+      typed.tags = ["vip", as_str(parsed_meta.tier)];
+      typed.summary_text = "qty=" + as_str(qty) + ",active=" + as_str(active);
+
+  - name: send_lossless_json_payload
+    description: Verify standalone placeholders emit native JSON int, float, bool, array, and leading-zero string
+    protocol: http
+    endpoint: http://localhost:8082/post
+    method: POST
+    body:
+      qty: "${qty}"
+      unitPrice: "${unit_price}"
+      active: "${is_active}"
+      zip: "${zip_code}"
+      tags: "${tags}"
+      summary: "${summary_text}"
+    extract:
+      echo_qty: json.json.qty
+      echo_zip: json.json.zip
+      echo_active: json.json.active
+      echo_tag0: json.json.tags.0
+    validate:
+      - response.status == 200
+      - json.json.qty == 3
+      - json.json.unitPrice == 19.95
+      - json.json.active == true
+      - json.json.zip == "00123"
+      - json.json.tags.0 == "vip"
+      - json.json.tags.1 == "gold"

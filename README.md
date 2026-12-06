@@ -55,17 +55,22 @@ DATABASE_URL="postgres://user:pass@your-postgres-host:5432/evento_db" \
 
 ## 60-Second Quickstart
 
+Browse the full machine-verified library of **80 runnable recipes across 9 chapters** in [COOKBOOK.md](./COOKBOOK.md).
+
 ### 1. Validate and Run Locally (`evento run` / `evento validate`)
 
 ```bash
-evento validate --plan examples/01_pre_implementation_mock.yaml
-evento run --plan examples/01_pre_implementation_mock.yaml
-evento run --plan examples/02_functional_rhai_branching.yaml --format json
-evento run --plan examples/03_load_chaos_resilience.yaml
-evento run --plan examples/04_script_loop_substitution.yaml
-evento run --plan examples/05_expected_404_error_validation.yaml
-evento run --plan examples/06_grpc_client.yaml --format json
-evento run --plan examples/07_ldap_client.yaml --format json
+# Offline pre-implementation mocking (zero external services required)
+evento validate --plan cookbook/recipes/01_http/07_http_offline_mocking.yaml
+evento run --plan cookbook/recipes/01_http/07_http_offline_mocking.yaml
+evento run --plan cookbook/recipes/02_rhai/06_state_machine_dynamic_routing.yaml --format json
+evento run --plan cookbook/recipes/04_mocking_chaos/09_chaos_load_sla_error_budget.yaml
+
+# Live HTTP, CSV/Rhai loops, expected 4xx, gRPC, and LDAP recipes
+evento run --plan cookbook/recipes/01_http/06_http_script_array_loop_single_vu.yaml
+evento run --plan cookbook/recipes/01_http/03_http_expected_4xx_error.yaml
+evento run --plan cookbook/recipes/06_multi_protocol/03_grpc_unary_metadata_and_expected_errors.yaml --format json
+evento run --plan cookbook/recipes/06_multi_protocol/06_ldap_noop_and_http_identity_enrichment.yaml --format json
 ```
 
 ### 2. Start the Persistent Server (`evento server`)
@@ -81,7 +86,7 @@ DATABASE_URL="postgres://user:pass@localhost:5432/evento_db" evento server --por
 Open the Admin UI at `http://localhost:8080` and submit plans via `evento-client`:
 
 ```bash
-evento-client run --server http://localhost:8080 --plan examples/01_pre_implementation_mock.yaml
+evento-client run --server http://localhost:8080 --plan cookbook/recipes/01_http/07_http_offline_mocking.yaml
 evento-client list --server http://localhost:8080
 evento-client status --server http://localhost:8080 --run-id <RUN_ID>
 ```

@@ -4,7 +4,6 @@ import {
   CheckCircle2,
   Copy,
   Loader2,
-  RefreshCw,
   Search,
   X,
   XCircle,
@@ -36,7 +35,13 @@ import {
   TableRow,
 } from '@/components/ui/table';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
-import { extractBaseNamespace, formatDurationMs, parseRunState } from '@/lib/format';
+import {
+  extractBaseNamespace,
+  formatDurationMs,
+  formatRelativeTime,
+  formatTimestamp,
+  parseRunState,
+} from '@/lib/format';
 import { cn } from '@/lib/utils';
 
 const PAGE_SIZE = 15;
@@ -271,34 +276,6 @@ export function RunsPage({
             </SelectContent>
           </Select>
         </div>
-
-        <div className="flex items-center gap-2">
-          <Button variant="outline" size="sm" onClick={onRefreshRuns} disabled={loading}>
-            <RefreshCw className={cn('size-3.5', loading && 'animate-spin')} />
-            Reload
-          </Button>
-          <Button
-            id="btn-prev"
-            variant="outline"
-            size="sm"
-            disabled={currentPage <= 1}
-            onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
-          >
-            Previous
-          </Button>
-          <span id="page-info" className="text-xs text-muted-foreground tabular-nums px-1">
-            Page {currentPage} of {totalPages} ({filteredRuns.length})
-          </span>
-          <Button
-            id="btn-next"
-            variant="outline"
-            size="sm"
-            disabled={currentPage >= totalPages}
-            onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}
-          >
-            Next
-          </Button>
-        </div>
       </div>
 
       {error && (
@@ -392,32 +369,39 @@ export function RunsPage({
             <TableHeader>
               <TableRow>
                 <TableHead className="w-9">
-                  <input
-                    type="checkbox"
-                    aria-label="Select all runs on page"
-                    checked={allPageSelected}
-                    onChange={toggleSelectAllOnPage}
-                    className="size-3.5 rounded border-border accent-primary cursor-pointer"
-                  />
+                  <span className="relative inline-flex items-center justify-center align-middle">
+                    <input
+                      type="checkbox"
+                      aria-label="Select all runs on page"
+                      checked={allPageSelected}
+                      onChange={toggleSelectAllOnPage}
+                      className="peer appearance-none size-4 rounded border border-border/80 bg-muted/40 checked:bg-primary checked:border-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring cursor-pointer transition-colors"
+                    />
+                    <Check
+                      className="size-3 text-primary-foreground pointer-events-none absolute opacity-0 peer-checked:opacity-100"
+                      strokeWidth={3}
+                    />
+                  </span>
                 </TableHead>
                 <TableHead>Tests</TableHead>
                 <TableHead>Run ID</TableHead>
                 <TableHead>Status</TableHead>
-                <TableHead>VUs</TableHead>
-                <TableHead>Duration</TableHead>
+                <TableHead>Started</TableHead>
+                <TableHead className="text-right">VUs</TableHead>
+                <TableHead className="text-right">Duration</TableHead>
                 <TableHead className="text-right">Replay</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody id="runs-table-body">
               {loading && runs.length === 0 ? (
                 <TableRow>
-                  <TableCell colSpan={7} className="text-xs text-muted-foreground py-6 text-center">
+                  <TableCell colSpan={8} className="text-xs text-muted-foreground py-6 text-center">
                     Loading runs...
                   </TableCell>
                 </TableRow>
               ) : pageRuns.length === 0 ? (
                 <TableRow>
-                  <TableCell colSpan={7} className="text-xs text-muted-foreground py-6 text-center">
+                  <TableCell colSpan={8} className="text-xs text-muted-foreground py-6 text-center">
                     {runs.length === 0 ? 'No runs found' : 'No runs match filter'}
                   </TableCell>
                 </TableRow>
@@ -437,15 +421,26 @@ export function RunsPage({
                       onClick={() => onSelectRun(isSelected ? null : run.run_id)}
                     >
                       <TableCell onClick={(e) => e.stopPropagation()}>
-                        <input
-                          type="checkbox"
-                          aria-label={`Select run ${run.run_id}`}
-                          checked={isChecked}
-                          onChange={() => toggleSelectRun(run.run_id)}
-                          className="size-3.5 rounded border-border accent-primary cursor-pointer"
-                        />
+                        <span className="relative inline-flex items-center justify-center align-middle">
+                          <input
+                            type="checkbox"
+                            aria-label={`Select run ${run.run_id}`}
+                            checked={isChecked}
+                            onChange={() => toggleSelectRun(run.run_id)}
+                            className="peer appearance-none size-4 rounded border border-border/80 bg-muted/40 checked:bg-primary checked:border-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring cursor-pointer transition-colors"
+                          />
+                          <Check
+                            className="size-3 text-primary-foreground pointer-events-none absolute opacity-0 peer-checked:opacity-100"
+                            strokeWidth={3}
+                          />
+                        </span>
                       </TableCell>
-                      <TableCell className="font-medium max-w-[200px]">
+                      <TableCell
+                        className={cn(
+                          'font-medium min-w-[180px]',
+                          selectedRun ? 'max-w-[200px]' : 'max-w-[380px]',
+                        )}
+                      >
                         <div className="flex items-center gap-1.5 truncate">
                           <span className="truncate">{run.plan?.namespace ?? 'unknown'}</span>
                           {replayedFrom && (
@@ -457,7 +452,7 @@ export function RunsPage({
                       </TableCell>
                       <TableCell className="font-mono text-xs text-muted-foreground">
                         <div className="inline-flex items-center gap-1">
-                          <span>{run.run_id.substring(0, 8)}...</span>
+                          <span title={run.run_id}>{run.run_id.substring(0, 8)}...</span>
                           <button
                             type="button"
                             onClick={(e) => handleCopyId(e, run.run_id)}
@@ -475,10 +470,16 @@ export function RunsPage({
                       <TableCell>
                         <RunStatusBadge run={run} />
                       </TableCell>
-                      <TableCell className="tabular-nums">
+                      <TableCell
+                        className="text-xs text-muted-foreground whitespace-nowrap"
+                        title={formatTimestamp(run.started_at)}
+                      >
+                        {formatRelativeTime(run.started_at)}
+                      </TableCell>
+                      <TableCell className="text-right tabular-nums">
                         {run.plan?.config?.virtual_users ?? 0}
                       </TableCell>
-                      <TableCell className="tabular-nums text-xs">
+                      <TableCell className="text-right tabular-nums text-xs">
                         {formatDurationMs(run.elapsed_ms)}
                       </TableCell>
                       <TableCell
@@ -499,7 +500,7 @@ export function RunsPage({
                                   'h-7 px-2.5 text-xs transition-colors',
                                   canReplay
                                     ? 'border-orange-500/50 bg-orange-500/15 text-orange-600 dark:text-orange-400 hover:bg-orange-500 hover:text-white hover:border-orange-500'
-                                    : 'bg-muted/30 text-muted-foreground/40 border-border/40 opacity-50 cursor-not-allowed',
+                                    : 'bg-muted/40 text-muted-foreground/70 border-border/70 cursor-not-allowed',
                                 )}
                                 disabled={!canReplay || isReplaying}
                                 aria-label={`Replay run ${run.run_id}`}
@@ -529,6 +530,32 @@ export function RunsPage({
               )}
             </TableBody>
           </Table>
+          <div className="flex items-center justify-between border-t border-border/60 px-4 py-2.5">
+            <span id="page-info" className="text-xs text-muted-foreground tabular-nums">
+              Page {currentPage} of {totalPages} ({filteredRuns.length} run
+              {filteredRuns.length === 1 ? '' : 's'})
+            </span>
+            <div className="flex items-center gap-2">
+              <Button
+                id="btn-prev"
+                variant="outline"
+                size="sm"
+                disabled={currentPage <= 1}
+                onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
+              >
+                Previous
+              </Button>
+              <Button
+                id="btn-next"
+                variant="outline"
+                size="sm"
+                disabled={currentPage >= totalPages}
+                onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}
+              >
+                Next
+              </Button>
+            </div>
+          </div>
         </Card>
 
         {selectedRun && (

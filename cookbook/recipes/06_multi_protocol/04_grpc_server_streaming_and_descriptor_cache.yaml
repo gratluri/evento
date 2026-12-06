@@ -1,0 +1,47 @@
+test: cookbook.multi.grpc_server_streaming
+description: "Layer 4: gRPC server-streaming (grpc.server_streaming) collecting streamed frames and reusing compiled DescriptorPool cache across loops"
+config:
+  mode: realtime
+  virtual_users: 1
+  timeout: 60s
+  strict_variables: true
+  trace_mode: full
+  grpc:
+    endpoint: "http://localhost:9000"
+    proto: "cookbook/proto/grpcbin.proto"
+
+scenario:
+  - name: loop_grpc_server_streams
+    description: Invoke DummyServerStream twice to exercise DescriptorPool reuse and streamed message aggregation
+    timeout: 45s
+    loop:
+      count: 2
+    do:
+      - name: stream_dummy_frames
+        protocol: grpc.server_streaming
+        timeout: 20s
+        service: grpcbin.GRPCBin/DummyServerStream
+        message:
+          f_string: "stream-order-77"
+          f_int32: 77
+        extract:
+          stream_count: json.count
+          first_stream_msg: json.messages[0].fString
+        validate:
+          - response.status == 0
+          - json.count >= 3
+          - json.messages[0].fString == "stream-order-77"
+          - json.messages[0].fInt32 == 77
+
+  - name: confirm_streaming_results
+    description: Verify streamed frame counts in typed Rhai context
+    protocol: script
+    script: |
+      let cnt = as_int(typed.stream_count);
+      if cnt < 3 {
+        throw `Expected >= 3 streamed gRPC frames, got ${cnt}`;
+      }
+      if context.first_stream_msg != "stream-order-77" {
+        throw `Unexpected stream msg '${context.first_stream_msg}'`;
+      }
+      typed.streaming_verified = true;

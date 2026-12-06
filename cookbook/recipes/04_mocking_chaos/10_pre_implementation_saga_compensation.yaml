@@ -1,0 +1,96 @@
+test: cookbook.mock.saga_compensation
+description: "Layer 10: Pre-implementation distributed Saga failure triggering inventory release and Kafka cancellation event"
+config:
+  mode: realtime
+  mock_strategy: required
+  virtual_users: 1
+  timeout: 20s
+  strict_variables: true
+  trace_mode: full
+
+scenario:
+  - name: reserve_inventory
+    description: Hold stock and capture reservationId
+    protocol: http
+    endpoint: https://inventory.internal.example/api/inventory/reserve
+    method: POST
+    body:
+      sku: SKU-PRO
+      qty: 1
+    mock:
+      response:
+        status: 200
+        body:
+          reservationId: "${$faker.uuid()}"
+          held: true
+    extract:
+      reservation_id: json.reservationId
+    validate:
+      - response.status == 200
+      - json.held == true
+
+  - name: charge_payment_fails
+    description: Simulate payment 402 failure routing cleanly to Saga compensation
+    protocol: http
+    endpoint: https://payments.internal.example/api/payments/charge
+    method: POST
+    body:
+      reservationId: "${reservation_id}"
+      amount: 299.00
+    mock:
+      response:
+        status: 402
+        body:
+          code: INSUFFICIENT_FUNDS
+    on_failure: compensate_release_inventory
+
+  - name: confirm_order
+    description: Must be skipped because payment failed
+    protocol: http
+    endpoint: https://orders.internal.example/api/orders/confirm
+    method: POST
+    mock:
+      response:
+        status: 200
+        body:
+          confirmed: true
+
+  - name: compensate_release_inventory
+    description: Release held inventory reservation
+    protocol: http
+    endpoint: https://inventory.internal.example/api/inventory/release
+    method: POST
+    body:
+      reservationId: "${reservation_id}"
+    mock:
+      response:
+        status: 200
+        body:
+          released: true
+          reservationId: "${reservation_id}"
+    extract:
+      released: json.released
+    validate:
+      - response.status == 200
+      - json.released == true
+
+  - name: publish_cancelled_event
+    description: Emit compensation Kafka event for downstream consumers
+    protocol: kafka
+    topic: orders.cancelled
+    mock:
+      response:
+        message:
+          reservationId: "${reservation_id}"
+          reason: PAYMENT_FAILED
+    validate:
+      - json.reason == "PAYMENT_FAILED"
+
+  - name: verify_saga_compensated
+    description: Confirm inventory release and Kafka event executed cleanly
+    protocol: script
+    script: |
+      if !as_bool(typed.released) {
+        throw "Expected inventory to be released";
+      }
+      typed.saga_compensated = true;

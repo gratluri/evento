@@ -1,0 +1,77 @@
+test: cookbook.http.script_array_loop_single_vu
+description: "Layer 5: Single VU seeding and transforming rows from a CSV data_source in Rhai, then iterating deterministically via loop over/from"
+config:
+  mode: realtime
+  virtual_users: 1
+  timeout: 20s
+  strict_variables: true
+  trace_mode: full
+
+data_sources:
+  - name: users
+    source: csv
+    path: cookbook/data/users.csv
+    sampling: sequential
+
+scenario:
+  - name: seed_batch_from_csv
+    description: Read all rows from the declared CSV data_source in Rhai, enrich each row with a helper function, and store in typed context
+    protocol: script
+    script: |
+      fn process_row(row) {
+        return `${row.username} (${row.tier})`;
+      }
+
+      let rows = data_source_rows("users");
+      let batch = [];
+      for row in rows {
+        row.label = process_row(row);
+        batch.push(row);
+      }
+
+      typed.batch_users = batch;
+      typed.expected_total = data_source_len("users");
+      typed.processed_count = 0;
+
+  - name: process_each_user
+    description: Iterate over every enriched CSV row sequentially inside one Virtual User
+    loop:
+      over: user
+      from: "${$context.batch_users}"
+    do:
+      - name: call_http
+        protocol: http
+        endpoint: http://localhost:8082/post
+        method: POST
+        headers:
+          x-user-id: "${user.user_id}"
+        body:
+          user_id: "${user.user_id}"
+          username: "${user.username}"
+          email: "${user.email}"
+          label: "${user.label}"
+        extract:
+          echo_user_id: json.json.user_id
+          echo_label: json.json.label
+        validate:
+          - response.status == 200
+          - json.json.user_id == "${user.user_id}"
+          - json.json.label == "${user.label}"
+
+      - name: increment_counter
+        protocol: script
+        script: |
+          typed.processed_count = as_int(typed.processed_count) + 1;
+          context.last_user_id = context.echo_user_id;
+          context.last_label = context.echo_label;
+
+  - name: verify_batch_total
+    description: Assert every row from users.csv was processed exactly once
+    protocol: script
+    script: |
+      let actual = as_int(typed.processed_count);
+      let expected = as_int(typed.expected_total);
+      if actual != expected {
+        throw `Expected ${expected} processed rows, got ${actual}`;
+      }
+      typed.batch_verified = true;

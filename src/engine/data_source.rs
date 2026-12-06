@@ -367,6 +367,38 @@ impl DataSourceRegistry {
         self.sources.is_empty()
     }
 
+    /// Returns all loaded rows for a tabular data source (`csv`, `json`, or `database`).
+    pub fn all_rows(&self, source_name: &str) -> Result<Vec<DataRow>> {
+        for (name, kind) in &self.sources {
+            if name == source_name {
+                return match kind {
+                    DataSourceKind::Tabular(tab) => Ok(tab.rows.clone()),
+                    DataSourceKind::Faker(_) => Err(anyhow!(
+                        "Data source '{}' is a dynamic faker generator and does not have a static row list",
+                        source_name
+                    )),
+                };
+            }
+        }
+        Err(anyhow!("Unknown data_source '{}'", source_name))
+    }
+
+    /// Returns the number of loaded rows for a tabular data source (`csv`, `json`, or `database`).
+    pub fn row_count(&self, source_name: &str) -> Result<usize> {
+        for (name, kind) in &self.sources {
+            if name == source_name {
+                return match kind {
+                    DataSourceKind::Tabular(tab) => Ok(tab.rows.len()),
+                    DataSourceKind::Faker(_) => Err(anyhow!(
+                        "Data source '{}' is a dynamic faker generator and does not have a static row list",
+                        source_name
+                    )),
+                };
+            }
+        }
+        Err(anyhow!("Unknown data_source '{}'", source_name))
+    }
+
     /// Draws one row from each source in order and seeds namespaced variables into `ctx`.
     pub fn seed_context(&self, ctx: &mut VuContext) -> Result<()> {
         let mut sampled: HashMap<String, DataRow> = HashMap::with_capacity(self.sources.len());

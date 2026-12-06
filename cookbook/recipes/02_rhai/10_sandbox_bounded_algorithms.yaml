@@ -1,0 +1,68 @@
+test: cookbook.rhai.sandbox_bounded_algorithms
+description: "Layer 10: Pure-Rhai utility functions (chunking, exponential backoff schedule) bounded cleanly inside sandbox limits"
+config:
+  mode: realtime
+  virtual_users: 1
+  timeout: 20s
+  strict_variables: true
+  trace_mode: full
+
+scenario:
+  - name: compute_chunks_and_schedule
+    description: Execute bounded chunking and backoff schedule helpers within the 100k-op Rhai sandbox
+    protocol: script
+    script: |
+      fn chunk_array(items, chunk_size) {
+        if chunk_size <= 0 {
+          throw "chunk_size must be positive";
+        }
+        let chunks = [];
+        let current = [];
+        for item in items {
+          current.push(item);
+          if current.len() == chunk_size {
+            chunks.push(current);
+            current = [];
+          }
+        }
+        if current.len() > 0 {
+          chunks.push(current);
+        }
+        return chunks;
+      }
+
+      fn backoff_schedule(attempts, base_ms) {
+        let schedule = [];
+        let delay = base_ms;
+        for i in 0..attempts {
+          schedule.push(delay);
+          delay = delay * 2;
+        }
+        return schedule;
+      }
+
+      let ids = ["id-1", "id-2", "id-3", "id-4", "id-5", "id-6", "id-7", "id-8", "id-9", "id-10"];
+      let chunks = chunk_array(ids, 3);
+      let schedule = backoff_schedule(5, 100);
+
+      typed.chunks = chunks;
+      typed.chunk_count = chunks.len();
+      typed.backoff_schedule = schedule;
+
+  - name: publish_batch_plan
+    description: Send computed chunks and schedule over HTTP POST and verify structure
+    protocol: http
+    endpoint: http://localhost:8082/post
+    method: POST
+    body:
+      chunks: "${chunks}"
+      chunkCount: "${chunk_count}"
+      schedule: "${backoff_schedule}"
+    extract:
+      echo_chunk_count: json.json.chunkCount
+    validate:
+      - response.status == 200
+      - json.json.chunkCount == 4
+      - json.json.chunks.0.0 == "id-1"
+      - json.json.chunks.3.0 == "id-10"
+      - json.json.schedule.4 == 1600

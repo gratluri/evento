@@ -1,0 +1,60 @@
+test: cookbook.multi.http_postgres_kafka
+description: "Layer 2: End-to-end HTTP -> PostgreSQL INSERT -> Kafka event produce -> PostgreSQL status transition"
+config:
+  mode: realtime
+  virtual_users: 1
+  timeout: 20s
+  strict_variables: true
+  trace_mode: full
+
+scenario:
+  - name: intake_order_http
+    description: Accept order intake payload via HTTP
+    protocol: http
+    endpoint: http://localhost:8082/post
+    method: POST
+    headers:
+      Content-Type: application/json
+    body:
+      order_id: "${$faker.uuid()}"
+      customer_email: "bob@globex.test"
+      amount: 215.0
+    extract:
+      order_id: json.json.order_id
+    validate:
+      - response.status == 200
+
+  - name: persist_pending_order
+    description: Store PENDING order row in PostgreSQL before event emission
+    protocol: postgres
+    endpoint: "postgres://appuser:appsecret123@localhost:5442/appdb"
+    query: "INSERT INTO cookbook_orders (order_id, customer_email, amount, status) VALUES ('${order_id}', 'bob@globex.test', 215.0, 'PENDING') RETURNING order_id, status"
+    validate:
+      - response.status == 200
+      - json.row_count == 1
+      - json.rows.0.status == "PENDING"
+
+  - name: publish_order_kafka
+    description: Produce an ORDER_CREATED domain event to Kafka topic cookbook.orders.events
+    protocol: kafka
+    endpoint: "localhost:9092"
+    topic: "cookbook.orders.events"
+    body:
+      order_id: "${order_id}"
+      event_type: "ORDER_CREATED"
+      customer_email: "bob@globex.test"
+      amount: 215.0
+    validate:
+      - response.status == 200
+
+  - name: mark_order_published
+    description: Mark the order row PUBLISHED in PostgreSQL after Kafka broker acknowledgment
+    protocol: postgres
+    endpoint: "postgres://appuser:appsecret123@localhost:5442/appdb"
+    query: "UPDATE cookbook_orders SET status = 'PUBLISHED' WHERE order_id = '${order_id}' RETURNING status"
+    extract:
+      final_status: json.rows.0.status
+    validate:
+      - response.status == 200
+      - json.row_count == 1
+      - json.rows.0.status == "PUBLISHED"

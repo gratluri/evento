@@ -1,0 +1,106 @@
+test: cookbook.rhai.ledger_invariant_auditor
+description: "Layer 7: Reconcile paginated ledger pages in Rhai checking uniqueness, monotonic sequences, and exact accounting balance"
+config:
+  mode: realtime
+  mock_strategy: required
+  virtual_users: 1
+  timeout: 20s
+  strict_variables: true
+  trace_mode: full
+
+scenario:
+  - name: fetch_ledger_page_1
+    description: Fetch first ledger page (mocked offline)
+    protocol: http
+    endpoint: https://ledger.internal.example/api/accounts/a-1/entries?page=1
+    method: GET
+    mock:
+      response:
+        status: 200
+        body:
+          opening_balance: 1000.0
+          entries:
+            - tx_id: tx-101
+              seq: 1
+              kind: credit
+              amount: 250.00
+            - tx_id: tx-102
+              seq: 2
+              kind: debit
+              amount: 74.50
+    extract:
+      page1_raw: response.body
+    validate:
+      - response.status == 200
+
+  - name: fetch_ledger_page_2
+    description: Fetch second ledger page (mocked offline)
+    protocol: http
+    endpoint: https://ledger.internal.example/api/accounts/a-1/entries?page=2
+    method: GET
+    mock:
+      response:
+        status: 200
+        body:
+          closing_balance: 1125.50
+          entries:
+            - tx_id: tx-103
+              seq: 3
+              kind: debit
+              amount: 100.00
+            - tx_id: tx-104
+              seq: 4
+              kind: credit
+              amount: 50.00
+    extract:
+      page2_raw: response.body
+    validate:
+      - response.status == 200
+
+  - name: audit_ledger_invariants
+    description: Merge pages and assert no duplicate tx_id, strictly increasing seq, and balanced totals
+    protocol: script
+    script: |
+      let p1 = as_json(context.page1_raw);
+      let p2 = as_json(context.page2_raw);
+
+      let entries = [];
+      for e in p1.entries { entries.push(e); }
+      for e in p2.entries { entries.push(e); }
+
+      let seen = #{};
+      let prev_seq = 0;
+      let balance = as_float(p1.opening_balance);
+
+      for e in entries {
+        if e.tx_id in seen {
+          throw `Duplicate transaction ID detected: ${e.tx_id}`;
+        }
+        seen[e.tx_id] = true;
+
+        let seq = as_int(e.seq);
+        if seq <= prev_seq {
+          throw `Non-monotonic sequence: ${seq} after ${prev_seq}`;
+        }
+        prev_seq = seq;
+
+        let amt = as_float(e.amount);
+        if e.kind == "credit" {
+          balance += amt;
+        } else if e.kind == "debit" {
+          balance -= amt;
+        } else {
+          throw `Unknown entry kind: ${e.kind}`;
+        }
+      }
+
+      let expected_closing = as_float(p2.closing_balance);
+      let diff = balance - expected_closing;
+      if diff < 0.0 { diff = -diff; }
+      if diff > 0.001 {
+        throw `Balance mismatch: computed ${balance}, expected ${expected_closing}`;
+      }
+
+      typed.tx_count = entries.len();
+      typed.reconciled_balance = balance;
+      typed.audit_passed = true;

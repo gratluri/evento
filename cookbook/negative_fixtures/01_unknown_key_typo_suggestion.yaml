@@ -1,0 +1,9 @@
+# Negative Compile/Schema Fixture 9.1 — Unknown Keys & Typos (Including Merged YAML Anchors)
+# Expected failure at TestPlan::from_yaml_str: unknown keys with Levenshtein hints.
+test: cookbook.neg.unknown_key_typo
+x-tpl: &bad_tpl
+  protocl: http
+  endpont: http://localhost:8082/get
+scenario:
+  - name: typo_step
+    <<: *bad_tpl

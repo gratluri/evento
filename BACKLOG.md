@@ -90,11 +90,16 @@
 - Added single and batch replay endpoints (`POST /api/v1/tests/runs/{run_id}/replay`, `POST /api/runs/{run_id}/replay`, `POST /api/v1/tests/runs/replay`, `POST /api/runs/replay`) with optional `config` and `variables` overrides, `redact_map` secret protection on persisted plans, and explicit failure status codes (`404`, `422`, `400`, `429`, and `207 Multi-Status` for partial batch failures).
 - Added single-run `Replay`, multi-select batch `Replay Selected`, `ReplayDialog` overrides, clickable status banner, and parent/child lineage links in `ui/` (`RunsPage.tsx`, `RunInspector.tsx`, `ReplayDialog.tsx`), covered by Vitest and end-to-end `tests/admin_ui_test.rs` runtime tests.
 
-### 20. Table of Contents for eDSL Specification
-- Add a generated or maintained Table of Contents with clickable GitHub-style anchor links at the top of `DSL_SPECIFICATION.md` covering all numbered sections and subsections (plus RFC/implementation status markers).
-- Add a doc/CI consistency check (or script/test) to verify that every heading in `DSL_SPECIFICATION.md` appears in the Table of Contents and all anchor links resolve without drift.
+### 20. Table of Contents for eDSL Specification — COMPLETED
+- Added a maintained `## Table of Contents` with clickable GitHub-style anchor links and RFC/implementation status markers (`Implemented`, `Partial`, `Planned`) at the top of `DSL_SPECIFICATION.md`, and reordered Section `3.4` (`Mock Resolution Strategy`) into proper sequence after `3.3`.
+- Added `test_67_dsl_specification_toc_consistency` in `src/dsl/tests.rs` to verify that every non-fenced heading in `DSL_SPECIFICATION.md` appears in the Table of Contents and all anchor links resolve without drift.
 
 ### 21. Iteration Controls, Data-Source Exhaustion & Loop Failure Continuation
 - Add `config.iterations` and a `data_sources` exhaustion mode (e.g., `until_eof` / `repeat: once`) in `src/dsl/dsl_parser.rs`, `src/engine/data_source.rs`, and `src/engine/worker.rs` so 1 or more VUs can consume every row once and stop cleanly at EOF without wrapping.
 - Add `continue_on_failure` (default `false`) and `on_failure` handling inside `loop` / `do` blocks in `src/engine/worker.rs` so failed loop iterations are recorded while remaining iterations continue.
 - Validate the new fields in `src/dsl/schema_check.rs`, add `RunManager` runtime tests (single-VU and multi-VU EOF, partial failures, and `strict_variables`), and document them in `DSL_SPECIFICATION.md`.
+
+### 22. Centralized Named Auth, Certificate & Connection Profiles
+- Add a centralized profile registry (manageable via CLI, REST API, Admin UI, and/or `~/.evento/profiles.yaml` backed by Sled) for reusable **auth profiles** (Bearer, Basic, API Key, OAuth2 client-credentials with token caching), **TLS/mTLS certificate profiles** (`ca_cert`, `client_cert`, `client_key`, `domain_name`, `insecure_skip_verify`), and named connection defaults.
+- Support named references in eDSL at both `config` and step level (e.g., `auth_profile: orders_oauth`, `tls_profile: internal_mtls`) across HTTP, gRPC, LDAP, Postgres, Cassandra, and Kafka with compile-time/strict validation and zero secret leakage into persisted `run:<id>:yaml` or step telemetry.
+- Update `DSL_SPECIFICATION.md`, `src/dsl/schema_check.rs`, and `COOKBOOK.md` recipes once implemented.

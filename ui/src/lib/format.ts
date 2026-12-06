@@ -88,6 +88,21 @@ export function formatTimestamp(iso: string | null | undefined): string {
   return d.toLocaleString();
 }
 
+export function formatRelativeTime(iso: string | null | undefined): string {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '—';
+  const diffSec = Math.max(0, Math.floor((Date.now() - d.getTime()) / 1000));
+  if (diffSec < 45) return 'Just now';
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin}m ago`;
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return `${diffHr}h ago`;
+  const diffDay = Math.floor(diffHr / 24);
+  if (diffDay < 7) return `${diffDay}d ago`;
+  return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+}
+
 export function parseRunState(state: RunState | string | null | undefined): ParsedRunState {
   if (state === 'Completed') {
     return {
@@ -233,7 +248,7 @@ export function computeStepSuccessPct(
 export function buildFailedGradientStyle(pct: number): string {
   const clamped = Math.max(0, Math.min(100, Math.round(pct)));
   if (clamped <= 0) {
-    return 'linear-gradient(90deg, rgba(244, 63, 94, 0.22) 0%, rgba(244, 63, 94, 0.22) 100%)';
+    return 'linear-gradient(90deg, rgba(244, 63, 94, 0.12) 0%, rgba(244, 63, 94, 0.12) 100%)';
   }
   if (clamped >= 100) {
     return 'linear-gradient(90deg, rgba(16, 185, 129, 0.34) 0%, rgba(16, 185, 129, 0.28) 78%, rgba(244, 63, 94, 0.38) 100%)';

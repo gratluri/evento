@@ -1,0 +1,79 @@
+test: cookbook.http.full_crud_and_headers
+description: "Layer 7: Full HTTP CRUD verbs (GET, POST, PUT, PATCH, DELETE) with response header extraction and correlation propagation"
+config:
+  mode: realtime
+  virtual_users: 1
+  timeout: 20s
+  strict_variables: true
+  trace_mode: full
+
+scenario:
+  - name: acquire_request_headers
+    description: Fetch dynamic response headers and extract them case-insensitively
+    protocol: http
+    endpoint: http://localhost:8082/response-headers
+    method: GET
+    params:
+      x-request-id: req-42
+      x-ratelimit-remaining: "99"
+    extract:
+      req_id: header.x-request-id
+      rate_remaining: header.x-ratelimit-remaining
+    validate:
+      - response.status == 200
+
+  - name: create_resource_post
+    description: Create resource via POST carrying extracted correlation header
+    protocol: http
+    endpoint: http://localhost:8082/post
+    method: POST
+    headers:
+      x-correlation-id: "${req_id}"
+    body:
+      id: res-1
+      name: alpha
+    validate:
+      - response.status == 200
+      - json.json.name == "alpha"
+
+  - name: replace_resource_put
+    description: Full replacement update via PUT
+    protocol: http
+    endpoint: http://localhost:8082/put
+    method: PUT
+    headers:
+      x-correlation-id: "${req_id}"
+    body:
+      id: res-1
+      name: beta
+      version: 2
+    validate:
+      - response.status == 200
+      - json.json.name == "beta"
+      - json.json.version == 2
+
+  - name: update_resource_patch
+    description: Partial attribute update via PATCH
+    protocol: http
+    endpoint: http://localhost:8082/patch
+    method: PATCH
+    headers:
+      x-correlation-id: "${req_id}"
+    body:
+      active: true
+    validate:
+      - response.status == 200
+      - json.json.active == true
+
+  - name: delete_resource
+    description: Delete resource via DELETE with query parameters
+    protocol: http
+    endpoint: http://localhost:8082/delete
+    method: DELETE
+    headers:
+      x-correlation-id: "${req_id}"
+    params:
+      id: res-1
+    validate:
+      - response.status == 200
+      - json.args.id == "res-1"

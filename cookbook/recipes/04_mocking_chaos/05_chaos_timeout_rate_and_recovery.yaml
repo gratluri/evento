@@ -1,0 +1,33 @@
+test: cookbook.mock.chaos_timeout_recovery
+description: "Layer 5: Simulated timeout_rate chaos fault injection with retry exhaustion and recovery"
+config:
+  mode: realtime
+  mock_strategy: required
+  virtual_users: 1
+  timeout: 20s
+  strict_variables: true
+  trace_mode: full
+
+scenario:
+  - name: simulated_timeout_chaos
+    description: 100% mock timeout_rate exhausts retries and routes cleanly to timeout_fallback
+    protocol: http
+    endpoint: https://slow.internal.example/ping
+    method: GET
+    retry:
+      max_attempts: 2
+      delay: 20ms
+    mock:
+      behavior:
+        timeout_rate: 1.0
+      response:
+        status: 200
+        body:
+          ok: true
+    on_failure: timeout_fallback
+
+  - name: timeout_fallback
+    description: Recover cleanly from simulated timeout failure
+    protocol: script
+    script: |
+      typed.timeout_chaos_recovered = true;

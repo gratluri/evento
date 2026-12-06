@@ -1,0 +1,63 @@
+test: cookbook.data.csv_rfc4180_redaction
+description: "Layer 1: RFC-4180 CSV (UTF-8 BOM, quoted commas, escaped quotes, Unicode, leading zeros) + automatic api_key redaction"
+config:
+  mode: realtime
+  virtual_users: 4
+  timeout: 15s
+  strict_variables: true
+  trace_mode: full
+
+data_sources:
+  - name: accounts
+    source: csv
+    path: cookbook/data/rfc4180_accounts.csv
+    sampling: sequential
+
+scenario:
+  - name: verify_csv_parsing_and_types
+    description: Assert BOM stripping, leading-zero preservation, RFC-4180 escaping, and live access to sensitive column
+    protocol: script
+    script: |
+      let code = as_str(typed["accounts.account_code"]);
+      if !code.starts_with("00") || code.len() != 5 {
+        throw `Expected 5-char zero-padded account_code, got '${code}'`;
+      }
+      let company = as_str(typed["accounts.company_name"]);
+      if !company.contains(",") {
+        throw `Expected comma inside quoted company_name, got '${company}'`;
+      }
+      let tier = as_str(typed["accounts.tier_label"]);
+      if !tier.contains("\"") {
+        throw `Expected unescaped quote inside tier_label, got '${tier}'`;
+      }
+      let key = as_str(typed["accounts.api_key"]);
+      if !key.starts_with("sk-live-") {
+        throw `Expected real api_key in runtime context, got '${key}'`;
+      }
+      typed.csv_checks_ok = true;
+
+  - name: post_account_payload
+    description: Send RFC-4180 CSV values including api_key on the wire while traces keep accounts.api_key [REDACTED]
+    protocol: http
+    endpoint: http://localhost:8082/post
+    method: POST
+    headers:
+      Content-Type: application/json
+    body:
+      account_code: "${accounts.account_code}"
+      company_name: "${accounts.company_name}"
+      tier_label: "${accounts.tier_label}"
+      city: "${accounts.city}"
+      echoed_key: "${accounts.api_key}"
+    extract:
+      echo_code: json.json.account_code
+      echo_company: json.json.company_name
+      echo_tier: json.json.tier_label
+      echo_city: json.json.city
+      echo_key: json.json.echoed_key
+    validate:
+      - response.status == 200
+      - json.json.account_code == "${accounts.account_code}"
+      - json.json.company_name == "${accounts.company_name}"
+      - json.json.city == "${accounts.city}"
+      - json.json.echoed_key == "${accounts.api_key}"

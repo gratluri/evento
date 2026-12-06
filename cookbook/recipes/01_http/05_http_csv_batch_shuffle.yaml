@@ -1,0 +1,33 @@
+test: cookbook.http.csv_batch_shuffle
+description: "Layer 4b: Parallel VU batch consuming every CSV row without replacement via sampling: shuffle"
+config:
+  mode: realtime
+  virtual_users: 5
+  timeout: 20s
+  strict_variables: true
+  trace_mode: full
+
+data_sources:
+  - name: users
+    source: csv
+    path: cookbook/data/users.csv
+    sampling: shuffle
+
+scenario:
+  - name: process_shuffled_user
+    description: Each VU draws one unique shuffled row from users.csv and posts it
+    protocol: http
+    endpoint: http://localhost:8082/post
+    method: POST
+    body:
+      user_id: "${users.user_id}"
+      username: "${users.username}"
+      email: "${users.email}"
+      tier: "${users.tier}"
+    extract:
+      echo_user_id: json.json.user_id
+      echo_username: json.json.username
+    validate:
+      - response.status == 200
+      - json.json.user_id =~ /^u-10[1-5]$/
+      - json.json.email contains "@example.com"

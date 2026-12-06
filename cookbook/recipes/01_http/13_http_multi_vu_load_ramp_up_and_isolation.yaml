@@ -1,0 +1,58 @@
+test: cookbook.http.multi_vu_load_ramp_up
+description: "Layer 12: Multi-VU step ramp-up + steady-state duration load with isolated per-VU cookies and business SLAs"
+config:
+  mode: realtime
+  virtual_users: 6
+  ramp_up:
+    strategy: step
+    duration: 300ms
+    steps: 3
+  duration: 600ms
+  timeout: 20s
+  strict_variables: true
+  trace_mode: failures_only
+
+data_sources:
+  - name: users
+    source: csv
+    path: cookbook/data/users.csv
+    sampling: shuffle
+
+scenario:
+  - name: set_vu_cookie
+    description: Each VU sets a session cookie matching its own sampled CSV username
+    protocol: http
+    endpoint: "http://localhost:8082/cookies/set/vu_user/${users.username}"
+    method: GET
+    validate:
+      - response.status == 200
+      - json.cookies.vu_user == "${users.username}"
+
+  - name: verify_vu_cookie_isolation
+    description: Verify VU cookie jar remains isolated from concurrent VUs and emit dimensional SLA metric
+    protocol: http
+    endpoint: http://localhost:8082/cookies
+    method: GET
+    validate:
+      - response.status == 200
+      - json.cookies.vu_user == "${users.username}"
+    track_metric:
+      name: cookie_isolation_ok
+      value: "response.status == 200"
+      dimensions:
+        tier: "${users.tier}"
+
+  - name: pace
+    description: Light steady-state pacing delay between iterations
+    delay: 80ms
+
+validation:
+  business_rules:
+    - name: isolation_rate_sla
+      operator: ">="
+      threshold: 1.0
+      actual: "metrics.cookie_isolation_ok"
+    - name: p95_latency_sla
+      operator: "<="
+      threshold: 5000.0
+      actual: "metrics.p95_latency_ms"

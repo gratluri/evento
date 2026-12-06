@@ -1,0 +1,61 @@
+test: cookbook.multi.http_cassandra_consistency
+description: "Layer 7: HTTP write trigger -> Cassandra CQL write -> bounded poll/within eventual consistency convergence check"
+config:
+  mode: realtime
+  virtual_users: 1
+  timeout: 20s
+  strict_variables: true
+  trace_mode: full
+
+scenario:
+  - name: create_order_http
+    description: Generate order_id and timestamp baseline via HTTP POST
+    protocol: http
+    endpoint: http://localhost:8082/post
+    method: POST
+    headers:
+      Content-Type: application/json
+    body:
+      order_id: "${$faker.uuid()}"
+      amount: 88.5
+    extract:
+      order_id: json.json.order_id
+    validate:
+      - response.status == 200
+
+  - name: write_cassandra_audit
+    description: Insert the order audit row into Cassandra keyspace cookbook_ks
+    protocol: cassandra
+    endpoint: "localhost:9042"
+    query: "INSERT INTO cookbook_ks.order_audit (order_id, status, amount) VALUES ('${order_id}', 'RECORDED', 88.5)"
+    validate:
+      - response.status == 200
+
+  - name: poll_cassandra_convergence
+    description: Poll Cassandra CQL until row_count == 1
+    protocol: cassandra
+    endpoint: "localhost:9042"
+    query: "SELECT order_id, status FROM cookbook_ks.order_audit WHERE order_id = '${order_id}'"
+    poll:
+      interval: 100ms
+      within: 5s
+      max_attempts: 5
+      until:
+        - "json.row_count == 1"
+    extract:
+      audit_rows: json.row_count
+    validate:
+      - response.status == 200
+      - json.row_count == 1
+
+  - name: assert_cassandra_within_sla
+    description: Verify end-to-end HTTP intake to Cassandra convergence finished within 10s
+    protocol: cassandra
+    endpoint: "localhost:9042"
+    query: "SELECT order_id, status FROM cookbook_ks.order_audit WHERE order_id = '${order_id}'"
+    within:
+      duration: 10s
+      since: create_order_http
+    validate:
+      - response.status == 200
+      - json.row_count == 1

@@ -1,0 +1,56 @@
+test: cookbook.load.formula_and_boolean_sla
+description: "Layer 6: Demonstrate all 3 validation.business_rules styles (operator+threshold, computed ${$metrics.*} formulas, pure boolean expressions)"
+config:
+  mode: realtime
+  mock_strategy: required
+  virtual_users: 4
+  timeout: 15s
+  strict_variables: true
+  trace_mode: full
+
+data_sources:
+  - name: orders
+    source: json
+    path: cookbook/data/orders.json
+    sampling: sequential
+
+scenario:
+  - name: charge_order_mock
+    description: Process mocked charge echoing order amount to feed computed SLA formulas
+    protocol: http
+    endpoint: https://billing.internal.example/v1/charge
+    method: POST
+    body:
+      order_id: "${orders.order_id}"
+      amount: "${orders.amount}"
+    mock:
+      behavior:
+        latency: "10ms"
+      response:
+        status: 200
+        body:
+          charged: true
+          amount: "${orders.amount}"
+    validate:
+      - response.status == 200
+      - json.charged == true
+    track_metric:
+      name: order_total
+      value: "json.amount"
+
+validation:
+  business_rules:
+    - name: p95_budget
+      operator: "<="
+      threshold: 500.0
+      actual: "metrics.p95_latency_ms"
+    - name: computed_avg_order
+      operator: ">="
+      threshold: 500.0
+      actual: "${$metrics.order_total_sum / metrics.order_total_count}"
+    - name: computed_pass_ratio
+      operator: "=="
+      threshold: 1.0
+      actual: "${$metrics.passed_steps / metrics.total_steps}"
+    - name: compound_health_gate
+      actual: "metrics.error_rate == 0.0 && metrics.unrecovered_failures == 0.0 && metrics.avg_latency_ms <= 200.0"

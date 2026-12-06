@@ -1,0 +1,9 @@
+{
+  "tenant_id": "tenant-prod-01",
+  "max_retries": 3,
+  "feature_flags": {
+    "beta_checkout": true,
+    "strict_audit": true
+  },
+  "region_default": "us-east"
+}

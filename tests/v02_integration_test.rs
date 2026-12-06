@@ -3838,28 +3838,35 @@ scenario:
     assert_eq!(results.len(), 1);
     assert_eq!(results[0].status, StepStatus::Success);
 
-    // Every shipped YAML example must pass strict schema validation cleanly
-    let examples_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
+    // Every shipped cookbook recipe YAML must pass strict schema validation cleanly
+    let recipes_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("cookbook/recipes");
+    let mut stack = vec![recipes_dir];
     let mut checked = 0usize;
-    for entry in std::fs::read_dir(&examples_dir).unwrap() {
-        let path = entry.unwrap().path();
-        if path.extension().and_then(|e| e.to_str()) != Some("yaml") {
-            continue;
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            if path.extension().and_then(|e| e.to_str()) != Some("yaml") {
+                continue;
+            }
+            let content = std::fs::read_to_string(&path).unwrap();
+            let res = validate_dsl_payload(&content);
+            assert_eq!(
+                res["valid"],
+                serde_json::json!(true),
+                "Cookbook recipe {} failed strict validation: {}",
+                path.display(),
+                res
+            );
+            checked += 1;
         }
-        let content = std::fs::read_to_string(&path).unwrap();
-        let res = validate_dsl_payload(&content);
-        assert_eq!(
-            res["valid"],
-            serde_json::json!(true),
-            "Example {} failed strict validation: {}",
-            path.display(),
-            res
-        );
-        checked += 1;
     }
     assert!(
-        checked >= 9,
-        "expected >= 9 example YAML files, found {checked}"
+        checked >= 80,
+        "expected >= 80 cookbook recipe YAML files, found {checked}"
     );
 }
 

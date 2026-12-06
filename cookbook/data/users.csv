@@ -1,0 +1,6 @@
+user_id,username,email,tier,region
+u-101,alice,alice@example.com,enterprise,us-east
+u-102,bob,bob@example.com,pro,us-west
+u-103,carol,carol@example.com,starter,eu-central
+u-104,dave,dave@example.com,pro,ap-south
+u-105,erin,erin@example.com,enterprise,us-east

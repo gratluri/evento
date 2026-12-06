@@ -1,0 +1,78 @@
+test: cookbook.rhai.csv_json_join_aggregate
+description: "Layer 3: Load both CSV and JSON data_sources into Rhai, filter, aggregate, and ship a consolidated analytics payload"
+config:
+  mode: realtime
+  virtual_users: 1
+  timeout: 20s
+  strict_variables: true
+  trace_mode: full
+
+data_sources:
+  - name: users
+    source: csv
+    path: cookbook/data/users.csv
+    sampling: sequential
+  - name: orders
+    source: json
+    path: cookbook/data/orders.json
+    sampling: sequential
+
+scenario:
+  - name: join_and_aggregate_sources
+    description: Combine users.csv and orders.json inside Rhai without filesystem escapes
+    protocol: script
+    script: |
+      let users = data_source_rows("users");
+      let orders = data_source_rows("orders");
+
+      let paid_users = [];
+      let enterprise_count = 0;
+      for u in users {
+        if u.tier != "starter" {
+          paid_users.push(u.username);
+        }
+        if u.tier == "enterprise" {
+          enterprise_count += 1;
+        }
+      }
+
+      let total_revenue = 0.0;
+      let high_value_skus = [];
+      for o in orders {
+        let amt = as_float(o.amount);
+        total_revenue += amt;
+        if amt >= 300.0 {
+          high_value_skus.push(o.sku);
+        }
+      }
+
+      let avg_order = total_revenue / to_float(orders.len());
+
+      typed.report = #{
+        paid_users: paid_users,
+        paid_user_count: paid_users.len(),
+        enterprise_count: enterprise_count,
+        order_count: orders.len(),
+        total_revenue: total_revenue,
+        avg_order_value: avg_order,
+        high_value_skus: high_value_skus,
+        high_value_count: high_value_skus.len()
+      };
+
+  - name: publish_analytics_report
+    description: Post the aggregated multi-source report and assert summary metrics
+    protocol: http
+    endpoint: http://localhost:8082/post
+    method: POST
+    body: "${report}"
+    extract:
+      reported_paid_users: json.json.paid_user_count
+      reported_orders: json.json.order_count
+      reported_high_value: json.json.high_value_count
+    validate:
+      - response.status == 200
+      - json.json.paid_user_count == 4
+      - json.json.enterprise_count == 2
+      - json.json.order_count == 4
+      - json.json.high_value_count == 3
+      - json.json.total_revenue > 2200.0

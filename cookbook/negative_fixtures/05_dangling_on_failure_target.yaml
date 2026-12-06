@@ -1,0 +1,12 @@
+# Negative Compile Fixture 9.5 — Dangling on_failure Graph Target
+# Expected failure at Compiler::compile: "references unknown on_failure target".
+test: cookbook.neg.dangling_target
+config:
+  mode: realtime
+  virtual_users: 1
+scenario:
+  - name: start
+    protocol: script
+    script: |
+      throw "boom";
+    on_failure: nonexistent_recovery_step

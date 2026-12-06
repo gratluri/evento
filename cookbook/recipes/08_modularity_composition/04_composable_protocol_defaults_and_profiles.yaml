@@ -1,0 +1,66 @@
+test: cookbook.mod.composable_protocol_defaults
+description: "Layer 4: Compose plan-level config.grpc + config.ldap defaults alongside step-level x-profiles metadata anchors"
+config:
+  mode: realtime
+  virtual_users: 1
+  timeout: 15s
+  strict_variables: true
+  trace_mode: full
+  grpc:
+    endpoint: "http://localhost:9000"
+    proto: "cookbook/proto/grpcbin.proto"
+    metadata:
+      authorization: "Bearer ch8-profile-token"
+      x-profile: "composed-default"
+  ldap:
+    endpoint: "ldap://noop"
+    base_dn: "dc=example,dc=com"
+
+x-profiles:
+  grpc_step_headers: &grpc_step_headers
+    x-caller: "chapter8-suite"
+
+scenario:
+  - name: directory_health_check
+    description: Inherit config.ldap defaults cleanly without repeating endpoint/base_dn
+    protocol: ldap
+    ldap:
+      operation: ping
+    validate:
+      - response.status == 0
+      - json.ok == true
+      - json.noop == true
+
+  - name: unary_echo_with_defaults
+    description: Inherit config.grpc endpoint/proto/metadata and merge x-profiles step headers
+    protocol: grpc
+    service: grpcbin.GRPCBin/DummyUnary
+    metadata:
+      <<: *grpc_step_headers
+      x-op: "unary"
+    message:
+      f_string: "composed-grpc-ok"
+      f_int32: 88
+    extract:
+      grpc_echo_str: json.fString
+    validate:
+      - response.status == 0
+      - json.fString == "composed-grpc-ok"
+
+  - name: expected_grpc_error_with_defaults
+    description: Reuse same config.grpc defaults and x-profiles headers for expected NotFound
+    protocol: grpc
+    service: grpcbin.GRPCBin/SpecificError
+    metadata:
+      <<: *grpc_step_headers
+      x-op: "not-found"
+    message:
+      code: 5
+      reason: "composed-missing"
+    expected_status:
+      - 5
+    extract:
+      grpc_err: json.grpc_status
+    validate:
+      - response.status == 5
+      - json.grpc_status == "NotFound"

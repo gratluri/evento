@@ -1,0 +1,22 @@
+module: auth_flow
+inputs:
+  - username
+  - tenant_id
+outputs:
+  - session_token
+  - user_role
+scenario:
+  - name: exchange_credentials
+    protocol: http
+    endpoint: http://localhost:8082/post
+    method: POST
+    headers:
+      Content-Type: application/json
+    body:
+      username: "${username}"
+      tenant_id: "${tenant_id}"
+    extract:
+      session_token: json.json.username
+      user_role: json.json.tenant_id
+    validate:
+      - response.status == 200

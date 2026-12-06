@@ -1,0 +1,94 @@
+test: cookbook.mock.multi_protocol_cdc
+description: "Layer 7: End-to-end offline multi-protocol CDC simulation (HTTP -> Postgres rows -> Kafka message -> gRPC)"
+config:
+  mode: realtime
+  mock_strategy: required
+  virtual_users: 1
+  timeout: 20s
+  strict_variables: true
+  trace_mode: full
+
+scenario:
+  - name: create_order_http
+    description: Mock HTTP order creation returning synthetic orderId
+    protocol: http
+    endpoint: https://orders.internal.example/api/orders
+    method: POST
+    body:
+      sku: SKU-100
+      amount: 199.99
+    mock:
+      response:
+        status: 201
+        body:
+          orderId: "${$faker.uuid()}"
+          amount: 199.99
+    extract:
+      order_id: json.orderId
+    validate:
+      - response.status == 201
+
+  - name: verify_order_postgres
+    description: Mock Postgres query returning synthetic row_count and rows array
+    protocol: postgres
+    connection: postgres://mock-db/orders
+    query: "SELECT id, status FROM orders WHERE id = '${order_id}'"
+    mock:
+      response:
+        rows:
+          - id: "${order_id}"
+            status: PENDING
+            amount: 199.99
+    extract:
+      db_status: json.rows.0.status
+      db_row_count: json.row_count
+    validate:
+      - json.row_count == 1
+      - json.rows.0.status == "PENDING"
+
+  - name: observe_cdc_kafka
+    description: Mock Kafka CDC event with simulated delay and message body
+    protocol: kafka
+    topic: orders.cdc
+    mode: observe
+    mock:
+      response:
+        delay: 20ms
+        message:
+          op: INSERT
+          table: orders
+          order_id: "${order_id}"
+          status: PENDING
+    extract:
+      cdc_op: json.op
+    validate:
+      - json.op == "INSERT"
+      - json.order_id == "${order_id}"
+
+  - name: reserve_inventory_grpc
+    description: Mock gRPC InventoryService/Reserve call propagating order_id (gRPC OK is status 0)
+    protocol: grpc
+    service: inventory.InventoryService/Reserve
+    message:
+      order_id: "${order_id}"
+      qty: 1
+    mock:
+      response:
+        status: 0
+        body:
+          reserved: true
+          order_id: "${order_id}"
+    extract:
+      grpc_reserved: json.reserved
+    validate:
+      - response.status == 0
+      - json.reserved == true
+
+  - name: verify_offline_cdc_chain
+    description: Assert cross-protocol state propagated cleanly across HTTP, Postgres, Kafka, and gRPC
+    protocol: script
+    script: |
+      if context.db_status != "PENDING" || context.cdc_op != "INSERT" || !as_bool(typed.grpc_reserved) {
+        throw "Multi-protocol CDC verification failed";
+      }
+      typed.cdc_simulation_ok = true;

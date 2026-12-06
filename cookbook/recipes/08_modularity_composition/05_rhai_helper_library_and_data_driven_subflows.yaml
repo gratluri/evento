@@ -1,0 +1,87 @@
+test: cookbook.mod.rhai_subflow_composition
+description: "Layer 5: Parameterized Rhai helper library transforming orders into subflow payloads dispatched via anchored loop template"
+config:
+  mode: realtime
+  virtual_users: 1
+  timeout: 15s
+  strict_variables: true
+  trace_mode: full
+
+data_sources:
+  - name: orders
+    source: json
+    path: cookbook/data/orders.json
+    sampling: sequential
+
+x-step-templates:
+  dispatch_step_tpl: &dispatch_step_tpl
+    protocol: http
+    endpoint: http://localhost:8082/post
+    method: POST
+    headers:
+      Content-Type: application/json
+    validate:
+      - response.status == 200
+
+scenario:
+  - name: build_subflow_inputs
+    description: Encapsulate transformation logic in reusable Rhai helper functions across all orders
+    protocol: script
+    script: |
+      fn build_dispatch_item(ord) {
+        let amt = as_float(ord.amount);
+        return #{
+          order_id: as_str(ord.order_id),
+          sku: as_str(ord.sku),
+          priority: if amt >= 500.0 { "expedited" } else { "standard" },
+          amount: amt
+        };
+      }
+
+      let rows = data_source_rows("orders");
+      let items = [];
+      for r in rows {
+        items.push(build_dispatch_item(r));
+      }
+      typed.dispatch_items = items;
+      typed.expected_count = items.len();
+
+  - name: dispatch_each_item
+    description: Execute the reusable anchored HTTP template across every parameterized subflow item
+    loop:
+      over: item
+      from: "${dispatch_items}"
+    do:
+      - <<: *dispatch_step_tpl
+        name: send_item_to_gateway
+        body:
+          order_id: "${item.order_id}"
+          sku: "${item.sku}"
+          priority: "${item.priority}"
+          amount: "${item.amount}"
+        extract:
+          last_order_id: json.json.order_id
+          last_priority: json.json.priority
+        track_metric:
+          name: subflow_dispatch_ok
+          value: "response.status == 200"
+
+  - name: summarize_subflow_batch
+    description: Verify parameterized subflow completion and record final summary
+    protocol: script
+    script: |
+      let cnt = as_int(typed.expected_count);
+      if cnt != 4 {
+        throw `Expected 4 subflow items, got ${cnt}`;
+      }
+      if context.last_order_id != "ord-504" {
+        throw `Expected final subflow order ord-504, got ${context.last_order_id}`;
+      }
+      typed.subflow_summary_ok = true;
+
+validation:
+  business_rules:
+    - name: all_subflow_dispatches_passed
+      operator: "=="
+      threshold: 4.0
+      actual: "metrics.subflow_dispatch_ok_count"

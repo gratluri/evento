@@ -1,0 +1,4 @@
+{"event_id":"evt-901","user_id":"u-101","amount":49.5,"priority":1,"nested":{"region":"us-east","channel":"web","tags":["checkout","vip"]}}
+{"event_id":"evt-902","user_id":"u-102","amount":120.0,"priority":2,"nested":{"region":"eu-west","channel":"mobile","tags":["renewal"]}}
+{"event_id":"evt-903","user_id":"u-103","amount":15.25,"priority":3,"nested":{"region":"ap-south","channel":"api","tags":["trial","promo"]}}
+{"event_id":"evt-904","user_id":"u-104","amount":310.75,"priority":1,"nested":{"region":"us-west","channel":"web","tags":["enterprise"]}}

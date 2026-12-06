@@ -1,0 +1,103 @@
+test: cookbook.mock.stateful_exhaustion_modes
+description: "Layer 3: Exercise all three stateful mock.on_exhausted modes — repeat_last, cycle, and error"
+config:
+  mode: realtime
+  mock_strategy: required
+  virtual_users: 1
+  timeout: 20s
+  strict_variables: true
+  trace_mode: full
+
+scenario:
+  - name: init_seq
+    description: Initialize captured sequence lists
+    protocol: script
+    script: |
+      typed.repeat_seen = [];
+      typed.cycle_seen = [];
+
+  - name: repeat_last_loop
+    description: Call 2-item sequence 3 times with on_exhausted repeat_last
+    loop:
+      count: 3
+    do:
+      - name: probe_repeat
+        protocol: http
+        endpoint: https://jobs.internal.example/repeat
+        method: GET
+        mock:
+          responses:
+            - status: 200
+              body:
+                state: initializing
+            - status: 200
+              body:
+                state: ready
+          on_exhausted: repeat_last
+        extract:
+          rep_state: json.state
+      - name: push_repeat
+        protocol: script
+        script: |
+          let arr = typed.repeat_seen;
+          arr.push(context.rep_state);
+          typed.repeat_seen = arr;
+
+  - name: cycle_loop
+    description: Call 2-item sequence 4 times with on_exhausted cycle
+    loop:
+      count: 4
+    do:
+      - name: probe_cycle
+        protocol: http
+        endpoint: https://endpoints.internal.example/cycle
+        method: GET
+        mock:
+          responses:
+            - status: 200
+              body:
+                node: primary
+            - status: 200
+              body:
+                node: secondary
+          on_exhausted: cycle
+        extract:
+          cyc_state: json.node
+      - name: push_cycle
+        protocol: script
+        script: |
+          let arr = typed.cycle_seen;
+          arr.push(context.cyc_state);
+          typed.cycle_seen = arr;
+
+  - name: quota_exhausted_probe
+    description: Trigger on_exhausted error on 2nd retry attempt and recover via on_failure
+    protocol: http
+    endpoint: https://quota.internal.example/limited
+    method: GET
+    retry:
+      max_attempts: 2
+      delay: 10ms
+      retry_on:
+        - 503
+    mock:
+      responses:
+        - status: 503
+          body:
+            err: retry
+      on_exhausted: error
+    on_failure: handle_exhausted_mock
+
+  - name: handle_exhausted_mock
+    description: Assert repeat_last and cycle outputs and confirm error exhaustion routed cleanly
+    protocol: script
+    script: |
+      let r = typed.repeat_seen;
+      let c = typed.cycle_seen;
+      if r.len() != 3 || r[0] != "initializing" || r[1] != "ready" || r[2] != "ready" {
+        throw "Unexpected repeat_last sequence: " + as_str(r);
+      }
+      if c.len() != 4 || c[0] != "primary" || c[1] != "secondary" || c[2] != "primary" || c[3] != "secondary" {
+        throw "Unexpected cycle sequence: " + as_str(c);
+      }
+      typed.exhaustion_modes_verified = true;

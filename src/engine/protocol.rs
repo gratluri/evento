@@ -509,6 +509,37 @@ impl ProtocolExecutor for ScriptExecutor {
         engine.set_max_map_size(10_000);
         register_rhai_type_helpers(&mut engine);
 
+        let ds_for_rows = ctx.data_sources.clone();
+        engine.register_fn(
+            "data_source_rows",
+            move |name: &str| -> std::result::Result<rhai::Array, Box<rhai::EvalAltResult>> {
+                let ds = ds_for_rows.as_ref().ok_or_else(|| {
+                    format!("data_source_rows('{}'): no data_sources are loaded", name)
+                })?;
+                let rows = ds
+                    .all_rows(name)
+                    .map_err(|e| format!("data_source_rows('{}'): {}", name, e))?;
+                Ok(rows
+                    .into_iter()
+                    .map(|row| json_to_rhai_dynamic(&serde_json::Value::Object(row)))
+                    .collect())
+            },
+        );
+
+        let ds_for_len = ctx.data_sources.clone();
+        engine.register_fn(
+            "data_source_len",
+            move |name: &str| -> std::result::Result<i64, Box<rhai::EvalAltResult>> {
+                let ds = ds_for_len.as_ref().ok_or_else(|| {
+                    format!("data_source_len('{}'): no data_sources are loaded", name)
+                })?;
+                let len = ds
+                    .row_count(name)
+                    .map_err(|e| format!("data_source_len('{}'): {}", name, e))?;
+                Ok(len as i64)
+            },
+        );
+
         let initial_vars = ctx.variables.clone();
         let mut initial_typed: HashMap<String, serde_json::Value> =
             HashMap::with_capacity(initial_vars.len().max(ctx.typed_values.len()));

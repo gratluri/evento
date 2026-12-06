@@ -1,0 +1,79 @@
+test: cookbook.data.faker_shorthands
+description: "Layer 3: Pure dynamic faker generator exercising all built-in shorthands (uuid, username, email, name, iso8601, int, decimal) and custom templates"
+config:
+  mode: realtime
+  virtual_users: 3
+  timeout: 15s
+  strict_variables: true
+  trace_mode: full
+
+data_sources:
+  - name: lead
+    generator: faker
+    fields:
+      lead_id: uuid
+      handle: username
+      contact_email: email
+      full_name: name
+      created_at: iso8601
+      score: int(10, 50)
+      budget: decimal(100, 500)
+      campaign_tag: "lead-${$random.int(1000, 9999)}"
+
+scenario:
+  - name: validate_faker_types
+    description: Verify string shorthands, native numeric bounds from int()/decimal(), and custom template output
+    protocol: script
+    script: |
+      let lid = as_str(typed["lead.lead_id"]);
+      if lid.len() < 32 {
+        throw `Expected UUID length >= 32, got '${lid}'`;
+      }
+      let mail = as_str(typed["lead.contact_email"]);
+      if !mail.contains("@") {
+        throw `Expected valid generated email, got '${mail}'`;
+      }
+      let ts = as_str(typed["lead.created_at"]);
+      if !ts.contains("T") {
+        throw `Expected ISO-8601 timestamp, got '${ts}'`;
+      }
+      let score = as_int(typed["lead.score"]);
+      if score < 10 || score > 50 {
+        throw `score out of [10,50]: ${score}`;
+      }
+      let budget = as_float(typed["lead.budget"]);
+      if budget < 100.0 || budget > 500.0 {
+        throw `budget out of [100,500]: ${budget}`;
+      }
+      let tag = as_str(typed["lead.campaign_tag"]);
+      if !tag.starts_with("lead-") {
+        throw `Unexpected campaign_tag '${tag}'`;
+      }
+      typed.faker_valid = true;
+
+  - name: submit_lead
+    description: Dispatch generated synthetic lead payload over HTTP and validate response
+    protocol: http
+    endpoint: http://localhost:8082/post
+    method: POST
+    headers:
+      Content-Type: application/json
+    body: |
+      {
+        "lead_id": "${lead.lead_id}",
+        "handle": "${lead.handle}",
+        "contact_email": "${lead.contact_email}",
+        "full_name": "${lead.full_name}",
+        "created_at": "${lead.created_at}",
+        "score": ${lead.score},
+        "budget": ${lead.budget},
+        "campaign_tag": "${lead.campaign_tag}"
+      }
+    extract:
+      echo_lead_id: json.json.lead_id
+      echo_email: json.json.contact_email
+      echo_tag: json.json.campaign_tag
+    validate:
+      - response.status == 200
+      - json.json.lead_id == "${lead.lead_id}"
+      - json.json.campaign_tag =~ "^lead-[0-9]{4}$"

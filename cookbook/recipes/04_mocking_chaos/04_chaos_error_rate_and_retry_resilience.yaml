@@ -1,0 +1,83 @@
+test: cookbook.mock.chaos_error_retry
+description: "Layer 4: Chaos error_rate injection (100% circuit-breaker fallback + 20% probabilistic retry recovery)"
+config:
+  mode: realtime
+  mock_strategy: required
+  virtual_users: 1
+  timeout: 20s
+  strict_variables: true
+  trace_mode: full
+
+scenario:
+  - name: deterministic_503_chaos
+    description: 100% injected 503 error exhausts 2 retries and triggers circuit-breaker fallback
+    protocol: http
+    endpoint: https://payments.internal.example/charge
+    method: POST
+    retry:
+      max_attempts: 2
+      delay: 20ms
+      retry_on:
+        - 503
+    mock:
+      behavior:
+        error_rate: 1.0
+        error_response:
+          status: 503
+          headers:
+            Retry-After: "1"
+          body:
+            code: UPSTREAM_OVERLOADED
+      response:
+        status: 200
+        body:
+          ok: true
+    on_failure: circuit_breaker_fallback
+
+  - name: circuit_breaker_fallback
+    description: Serve degraded cache response when upstream trips circuit breaker
+    protocol: http
+    endpoint: https://cache.internal.example/fallback
+    method: GET
+    mock:
+      response:
+        status: 200
+        body:
+          mode: degraded_cache
+          ok: true
+    extract:
+      fallback_mode: json.mode
+    validate:
+      - response.status == 200
+      - json.mode == "degraded_cache"
+
+  - name: probabilistic_chaos_recovery
+    description: Loop 6 times through 20% chaos error injection recovered by 6-attempt retry policy
+    loop:
+      count: 6
+    do:
+      - name: flaky_gateway
+        protocol: http
+        endpoint: https://flaky.internal.example/api
+        method: GET
+        retry:
+          max_attempts: 6
+          delay: 5ms
+          retry_on:
+            - 503
+        mock:
+          behavior:
+            error_rate: 0.2
+            error_response:
+              status: 503
+              body:
+                err: flaky
+          response:
+            status: 200
+            body:
+              ok: true
+        validate:
+          - response.status == 200
+        track_metric:
+          name: chaos_recovered
+          value: "response.status == 200"

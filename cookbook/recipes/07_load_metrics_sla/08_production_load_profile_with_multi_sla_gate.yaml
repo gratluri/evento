@@ -1,0 +1,133 @@
+test: cookbook.load.production_profile_sla
+description: "Layer 8: Production-style 6-VU stepped load with chaos retries, dimensional revenue/SLA metrics, and multi-gate SLA"
+config:
+  mode: realtime
+  mock_strategy: required
+  virtual_users: 6
+  ramp_up:
+    strategy: step
+    duration: 250ms
+    steps: 3
+  duration: 500ms
+  timeout: 15s
+  strict_variables: true
+  trace_mode: failures_only
+
+data_sources:
+  - name: users
+    source: csv
+    path: cookbook/data/users.csv
+    sampling: sequential
+
+  - name: orders
+    source: json
+    path: cookbook/data/orders.json
+    sampling: shuffle
+
+scenario:
+  - name: submit_checkout_resilient
+    description: Sustain normal-distributed latency and 15% upstream 503 chaos with exponential retry
+    protocol: http
+    endpoint: https://shop.internal.example/v1/orders
+    method: POST
+    body:
+      user_id: "${users.user_id}"
+      order_id: "${orders.order_id}"
+    retry:
+      max_attempts: 8
+      backoff: exponential
+      delay: 2ms
+      retry_on:
+        - 503
+    mock:
+      behavior:
+        latency:
+          distribution: normal
+          mean: 15ms
+          stddev: 4ms
+        error_rate: 0.15
+        error_response:
+          status: 503
+          body:
+            err: transient
+      response:
+        status: 200
+        body:
+          accepted: true
+    validate:
+      - response.status == 200
+
+  - name: record_revenue_and_sla
+    description: Record dimensional order revenue from recovered transactions
+    protocol: http
+    endpoint: https://shop.internal.example/v1/ledger
+    method: POST
+    body:
+      order_id: "${orders.order_id}"
+      amount: "${orders.amount}"
+    mock:
+      response:
+        status: 200
+        body:
+          ok: true
+          amount: "${orders.amount}"
+    validate:
+      - response.status == 200
+    track_metric:
+      name: revenue_usd
+      value: "json.amount"
+      dimensions:
+        tier: "${users.tier}"
+        region: "${users.region}"
+
+  - name: record_order_sla_flag
+    description: Record boolean SLA compliance per tier and region
+    protocol: http
+    endpoint: https://shop.internal.example/v1/confirm
+    method: POST
+    body:
+      order_id: "${orders.order_id}"
+    mock:
+      response:
+        status: 200
+        body:
+          confirmed: true
+    validate:
+      - response.status == 200
+    track_metric:
+      name: order_sla_ok
+      value: "response.status == 200"
+      dimensions:
+        tier: "${users.tier}"
+        region: "${users.region}"
+
+  - name: pace
+    description: Jittered per-iteration pacing interval
+    delay:
+      duration: 30ms
+      jitter: 0.25
+
+validation:
+  business_rules:
+    - name: end_to_end_sla
+      operator: ">="
+      threshold: 0.99
+      actual: "metrics.order_sla_ok_rate"
+    - name: zero_unrecovered
+      operator: "=="
+      threshold: 0.0
+      actual: "metrics.unrecovered_failures"
+    - name: positive_revenue
+      operator: ">"
+      threshold: 0.0
+      actual: "metrics.revenue_usd_sum"
+    - name: p95_latency_sla
+      operator: "<="
+      threshold: 500.0
+      actual: "metrics.p95_latency_ms"
+    - name: min_throughput
+      operator: ">="
+      threshold: 10.0
+      actual: "metrics.throughput_steps_per_sec"
+    - name: compound_prod_gate
+      actual: "metrics.order_sla_ok_count >= 6 && metrics.unrecovered_failures == 0"

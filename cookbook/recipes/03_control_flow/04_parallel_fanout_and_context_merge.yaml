@@ -1,0 +1,62 @@
+test: cookbook.cfg.parallel_fanout_merge
+description: "Layer 4: 3-branch concurrent parallel fan-out writing disjoint context keys and merging into downstream POST"
+config:
+  mode: realtime
+  mock_strategy: auto
+  virtual_users: 1
+  timeout: 20s
+  strict_variables: true
+  trace_mode: full
+
+scenario:
+  - name: fanout_checks
+    description: Run inventory, pricing, and fraud checks concurrently
+    parallel:
+      - - name: check_inventory
+          protocol: http
+          endpoint: http://localhost:8082/get
+          method: GET
+          params:
+            inv: ready
+          extract:
+            inv_state: json.args.inv
+          validate:
+            - response.status == 200
+      - - name: check_pricing
+          protocol: http
+          endpoint: http://localhost:8082/get
+          method: GET
+          params:
+            price: "149.99"
+          extract:
+            price_val: json.args.price
+          validate:
+            - response.status == 200
+      - - name: check_fraud
+          protocol: http
+          endpoint: http://localhost:8082/get
+          method: GET
+          params:
+            fraud: clear
+          extract:
+            fraud_state: json.args.fraud
+          validate:
+            - response.status == 200
+
+  - name: checkout_confirm
+    description: Combine disjoint variables merged from all 3 parallel branches
+    protocol: http
+    endpoint: http://localhost:8082/post
+    method: POST
+    body:
+      inventory: "${inv_state}"
+      price: "${price_val}"
+      fraud: "${fraud_state}"
+    extract:
+      confirmed_inv: json.json.inventory
+      confirmed_fraud: json.json.fraud
+    validate:
+      - response.status == 200
+      - json.json.inventory == "ready"
+      - json.json.price == "149.99"
+      - json.json.fraud == "clear"

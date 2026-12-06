@@ -1,0 +1,75 @@
+test: cookbook.data.json_object_and_ndjson
+description: "Layer 2: Combining a single-object JSON global config file with an NDJSON event stream using lossless nested types"
+config:
+  mode: realtime
+  virtual_users: 4
+  timeout: 15s
+  strict_variables: true
+  trace_mode: full
+
+data_sources:
+  - name: app_cfg
+    source: json
+    path: cookbook/data/single_config.json
+    sampling: sequential
+
+  - name: events
+    source: json
+    path: cookbook/data/events.ndjson
+    sampling: sequential
+
+scenario:
+  - name: verify_json_and_ndjson_types
+    description: Inspect native int/bool/float/array/map fields seeded from single JSON + NDJSON
+    protocol: script
+    script: |
+      if typed["app_cfg.tenant_id"] != "tenant-prod-01" {
+        throw "Unexpected tenant_id";
+      }
+      let retries = as_int(typed["app_cfg.max_retries"]);
+      if retries != 3 {
+        throw `Expected max_retries == 3, got ${retries}`;
+      }
+      let beta = as_bool(typed.app_cfg.feature_flags.beta_checkout);
+      if !beta {
+        throw "Expected beta_checkout == true";
+      }
+      let amt = as_float(typed["events.amount"]);
+      if amt <= 0.0 {
+        throw `Expected positive event amount, got ${amt}`;
+      }
+      let tags = typed.events.nested.tags;
+      if tags.len() < 1 {
+        throw "Expected at least 1 nested tag";
+      }
+      typed.first_tag = as_str(tags[0]);
+      typed.json_types_ok = true;
+
+  - name: dispatch_event
+    description: Interpolate nested single-object config and NDJSON event attributes into a typed JSON POST
+    protocol: http
+    endpoint: http://localhost:8082/post
+    method: POST
+    headers:
+      Content-Type: application/json
+    body: |
+      {
+        "tenant_id": "${app_cfg.tenant_id}",
+        "beta_checkout": ${app_cfg.feature_flags.beta_checkout},
+        "event_id": "${events.event_id}",
+        "region": "${events.nested.region}",
+        "channel": "${events.nested.channel}",
+        "amount": ${events.amount},
+        "first_tag": "${first_tag}"
+      }
+    extract:
+      echo_tenant: json.json.tenant_id
+      echo_event_id: json.json.event_id
+      echo_region: json.json.region
+      echo_first_tag: json.json.first_tag
+    validate:
+      - response.status == 200
+      - json.json.tenant_id == "tenant-prod-01"
+      - json.json.beta_checkout == true
+      - json.json.event_id == "${events.event_id}"
+      - json.json.region == "${events.nested.region}"

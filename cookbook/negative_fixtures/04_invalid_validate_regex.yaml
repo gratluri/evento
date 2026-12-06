@@ -1,0 +1,13 @@
+# Negative Compile Fixture 9.4 — Invalid Regex Syntax in validate Expression
+# Expected failure at Compiler::compile: invalid regex syntax in validate rule.
+test: cookbook.neg.invalid_regex
+config:
+  mode: realtime
+  virtual_users: 1
+scenario:
+  - name: check_regex
+    protocol: http
+    endpoint: http://localhost:8082/get
+    method: GET
+    validate:
+      - json.args.id =~ "[unclosed"

@@ -8,6 +8,96 @@ Category: Standards Track
 
 The evento Domain-Specific Language (eDSL) provides a declarative, extensible, and protocol-agnostic framework for defining test scenarios, load simulations, and operational validations for distributed enterprise systems. Designed for both human operators and autonomous AI agents, eDSL combines the simplicity of YAML-based configuration with the power of embedded scripting, rich data generation, and context-aware flow control. This document specifies the syntax, semantics, and execution model of eDSL.
 
+---
+
+## Table of Contents
+
+> **Status Legend:** `Implemented` = supported by the current `evento` compiler and runtime; `Partial` = core subset implemented with planned extensions noted inline; `Planned` = RFC specification only, not yet implemented.
+
+- [1. Introduction](#1-introduction)
+  - [1.1 Requirements Language](#11-requirements-language)
+  - [1.2 Terminology and Core Concepts](#12-terminology-and-core-concepts)
+  - [1.3 Scope of the Specification](#13-scope-of-the-specification)
+- [2. DSL Document Structure](#2-dsl-document-structure) *(Implemented)*
+  - [2.1 File Format](#21-file-format)
+  - [2.2 Top-Level Elements](#22-top-level-elements)
+  - [2.3 Metadata, Strict Schema Keys, and Extensions](#23-metadata-strict-schema-keys-and-extensions)
+- [3. Test Configuration](#3-test-configuration) *(Partial)*
+  - [3.1 Execution Modes](#31-execution-modes) *(Partial: `realtime` implemented; `replay`/`scheduled` planned)*
+  - [3.2 Concurrency and Virtual Users](#32-concurrency-and-virtual-users) *(Implemented)*
+  - [3.3 Timeouts and Limits](#33-timeouts-and-limits) *(Implemented)*
+  - [3.4 Mock Resolution Strategy](#34-mock-resolution-strategy) *(Implemented; `record` planned)*
+  - [3.5 HTTP Error Handling, Variable Strictness & Tracing Controls](#35-http-error-handling-variable-strictness--tracing-controls) *(Implemented)*
+  - [3.6 gRPC Defaults (`config.grpc`)](#36-grpc-defaults-configgrpc) *(Implemented)*
+  - [3.7 LDAP Defaults (`config.ldap`)](#37-ldap-defaults-configldap) *(Implemented)*
+- [4. Data Sources and Generation](#4-data-sources-and-generation) *(Implemented)*
+  - [4.1 The Faker Integration (`$faker.*`)](#41-the-faker-integration-faker)
+  - [4.2 Database and External File Feeds](#42-database-and-external-file-feeds)
+  - [4.3 Referential Integrity across Data Sources](#43-referential-integrity-across-data-sources)
+- [5. Execution Graph and Control Flow](#5-execution-graph-and-control-flow) *(Implemented)*
+  - [5.1 Linear Execution](#51-linear-execution)
+  - [5.2 Conditional Branching](#52-conditional-branching)
+  - [5.3 Parallel Execution](#53-parallel-execution)
+  - [5.4 Loops and Iterations](#54-loops-and-iterations)
+  - [5.5 Synchronization, Wait States, and Fire-and-Forget](#55-synchronization-wait-states-and-fire-and-forget)
+  - [5.6 Retries and Backoff Strategies](#56-retries-and-backoff-strategies)
+  - [5.7 Non-Blocking Delay Steps (`delay`)](#57-non-blocking-delay-steps-delay)
+  - [5.8 Conditional Polling (`poll` / `until`)](#58-conditional-polling-poll--until)
+- [6. State and Context Management](#6-state-and-context-management) *(Partial)*
+  - [6.1 The `context` Object](#61-the-context-object)
+  - [6.2 Data Extraction and Variable Assignment](#62-data-extraction-and-variable-assignment)
+  - [6.3 Type System and Expression Interpolation](#63-type-system-and-expression-interpolation)
+- [7. Protocol Integrations](#7-protocol-integrations) *(Partial)*
+  - [7.1 HTTP/HTTPS](#71-httphttps) *(Implemented)*
+  - [7.2 Kafka (Publishing and Observing)](#72-kafka-publishing-and-observing) *(Partial: publish implemented; live `mode: observe` planned)*
+  - [7.3 gRPC (Dynamic Unary & Server-Streaming Protobuf Client)](#73-grpc-dynamic-unary--server-streaming-protobuf-client) *(Implemented; client/bidi streaming planned)*
+  - [7.4 Databases (SQL/NoSQL)](#74-databases-sqlnosql) *(Implemented: Postgres, Cassandra)*
+  - [7.5 Generic and Custom Protocols](#75-generic-and-custom-protocols) *(Planned)*
+  - [7.6 Step-Level Mocking](#76-step-level-mocking) *(Implemented)*
+    - [7.6.1 Mock Definition](#761-mock-definition)
+    - [7.6.2 Dynamic Response Generation](#762-dynamic-response-generation)
+    - [7.6.3 Stateful Mock Sequences](#763-stateful-mock-sequences)
+    - [7.6.4 Failure Injection](#764-failure-injection)
+    - [7.6.5 Protocol-Specific Mocks](#765-protocol-specific-mocks)
+    - [7.6.6 Request and Response Contracts](#766-request-and-response-contracts)
+  - [7.7 LDAP / LDAPS (`protocol: ldap` / `ldaps`)](#77-ldap--ldaps-protocol-ldap--ldaps) *(Implemented: search & bind; directory writes planned)*
+- [8. Validation and Assertions](#8-validation-and-assertions) *(Implemented)*
+  - [8.1 Protocol-Level Validation](#81-protocol-level-validation)
+  - [8.2 Business Rule Validation](#82-business-rule-validation)
+  - [8.3 Temporal Assertions](#83-temporal-assertions)
+- [9. Extensibility and Scripting](#9-extensibility-and-scripting) *(Partial)*
+  - [9.1 Inline Scripts (Embedded Rhai; Python/Wasm Planned)](#91-inline-scripts-embedded-rhai-pythonwasm-planned) *(Implemented: Rhai)*
+  - [9.2 Custom Functions and Transformers `[PLANNED / NOT YET IMPLEMENTED]`](#92-custom-functions-and-transformers-planned--not-yet-implemented) *(Planned)*
+  - [9.3 The Plugin Architecture](#93-the-plugin-architecture) *(Planned)*
+- [10. Observability and Metrics](#10-observability-and-metrics) *(Partial)*
+  - [10.1 Built-in Metrics](#101-built-in-metrics)
+  - [10.2 Custom Business Metrics (`track_metric`)](#102-custom-business-metrics-track_metric) *(Implemented)*
+  - [10.3 Metric Exporting](#103-metric-exporting) *(Planned)*
+- [11. Modularity and Composition](#11-modularity-and-composition) *(Partial)*
+  - [11.1 Imports and Subflows](#111-imports-and-subflows)
+  - [11.2 Inheritance (`extends`, `base`)](#112-inheritance-extends-base)
+- [12. AI Agent Integration](#12-ai-agent-integration) *(Implemented)*
+  - [12.1 Machine-Readable Outputs and Formats](#121-machine-readable-outputs-and-formats)
+  - [12.2 Structure of Failure Analysis and Insights](#122-structure-of-failure-analysis-and-insights)
+- [13. Security Considerations](#13-security-considerations)
+  - [13.1 Secrets Management](#131-secrets-management)
+  - [13.2 Injection and Execution Risks](#132-injection-and-execution-risks)
+- [14. Examples](#14-examples)
+  - [Category 1: Basic Scenarios (Examples 1–5)](#category-1-basic-scenarios-examples-15)
+  - [Category 2: Multi-Step Linear Flows (Examples 6–10)](#category-2-multi-step-linear-flows-examples-610)
+  - [Category 3: Configuration Variations (Examples 11–15)](#category-3-configuration-variations-examples-1115)
+  - [Category 4: Data Sources (Examples 16–20)](#category-4-data-sources-examples-1620)
+  - [Category 5: Branching and Validation (Examples 21–25)](#category-5-branching-and-validation-examples-2125)
+  - [Category 6: Parallel Execution (Examples 26–30)](#category-6-parallel-execution-examples-2630)
+  - [Category 7: Loops and Iterations (Examples 31–35)](#category-7-loops-and-iterations-examples-3135)
+  - [Category 8: Context and Extraction (Examples 36–40)](#category-8-context-and-extraction-examples-3640)
+  - [Category 9: Retries and Synchronization (Examples 41–45)](#category-9-retries-and-synchronization-examples-4145)
+  - [Category 10: Complex Integration Scenarios (Examples 46–50)](#category-10-complex-integration-scenarios-examples-4650)
+  - [Category 11: Step-Level Mocking (Examples 51–55)](#category-11-step-level-mocking-examples-5155)
+- [15. References](#15-references)
+
+---
+
 ## 1. Introduction
 
 Enterprise software systems increasingly rely on complex, asynchronous, and multi-protocol interactions spanning monolithic and microservice architectures. Traditional testing tools often restrict users to specific protocols (e.g., HTTP) and require procedural scripting for data generation and state management. The `evento` project addresses these limitations by offering a unified integration testing platform where tests are modeled as directed graphs of stateful steps.
@@ -87,23 +177,6 @@ The platform supports multiple workload models, specified by the `mode` paramete
 *   `replay`: Executes based on a captured log of traffic. In this mode, the `source` parameter MUST point to a valid traffic log file, and an optional `speed` multiplier MAY be provided.
 *   `scheduled`: Defers execution to a CRON scheduler. When used, a `cron` expression MUST be provided.
 
-### 3.4 Mock Resolution Strategy
-
-When steps define `mock` blocks (see Section 7.6), the `mock_strategy` config field determines globally how the engine resolves step execution:
-
-*   `mock_strategy` (enum, default: `auto`): Controls mock activation.
-    *   `auto`: Steps with a `mock` block use their mock response. Steps without `mock` call real services.
-    *   `disabled`: All `mock` blocks are ignored. Every step executes against real services.
-    *   `required`: Every step MUST define a `mock` block. Steps without one fail immediately. Used for fully offline testing.
-
-```yaml
-config:
-  mock_strategy: auto
-  timeout: 5m
-```
-
-> **Future Extension:** A `record` strategy is planned for a future release, which would execute against real services while capturing request/response pairs for automatic mock generation.
-
 ### 3.2 Concurrency and Virtual Users
 
 For load and stress testing, the framework spawns isolated execution contexts known as Virtual Users (VUs).
@@ -140,6 +213,23 @@ Global safety rails MUST be defined to prevent runaway processes.
     *   If an explicit `timeout` is shorter than `ramp_up + duration`, compilation rejects the plan loudly.
     *   If a VU exceeds `timeout` (either during ramp-up wait or mid-iteration), the Manager terminates that VU and marks it `TimedOut` (`RunState::Failed`).
 *   `step_timeout` (duration string, default: "10s"): The default timeout for individual steps if not explicitly defined within the step itself.
+
+### 3.4 Mock Resolution Strategy
+
+When steps define `mock` blocks (see Section 7.6), the `mock_strategy` config field determines globally how the engine resolves step execution:
+
+*   `mock_strategy` (enum, default: `auto`): Controls mock activation.
+    *   `auto`: Steps with a `mock` block use their mock response. Steps without `mock` call real services.
+    *   `disabled`: All `mock` blocks are ignored. Every step executes against real services.
+    *   `required`: Every step MUST define a `mock` block. Steps without one fail immediately. Used for fully offline testing.
+
+```yaml
+config:
+  mock_strategy: auto
+  timeout: 5m
+```
+
+> **Future Extension:** A `record` strategy is planned for a future release, which would execute against real services while capturing request/response pairs for automatic mock generation.
 
 ### 3.5 HTTP Error Handling, Variable Strictness & Tracing Controls
 
@@ -231,6 +321,7 @@ data_sources:
 *   `query` or `path`: SQL query string or file path (supports `${ENV_VAR}` interpolation).
 *   `sampling`: Determines how records are handed out per VU iteration (`sequential` default, `random`, or `shuffle`; `sequential` and `shuffle` wrap around cleanly on dataset exhaustion, re-shuffling each cycle).
 *   **Namespaced Variable Seeding & Redaction:** Each VU draws a fresh row on iteration `0` and at every subsequent iteration boundary into namespaced context variables `<name>.<column>` and `<name>` (full JSON row string). Both namespaced sensitive keys (e.g., `customers.password`) and nested sensitive JSON keys inside `<name>` are automatically redacted as `"[REDACTED]"` in traces and `context_before`/`context_after` snapshots (which power the Admin UI `Initial VU Variables` panel).
+*   **Full-Dataset Access (`$data_sources.<name>` / Rhai Helpers):** Tabular data sources (`csv`, `json`, `database`) can also be accessed as a JSON array lazily via `${$data_sources.<name>}` (e.g. inside `loop.from`) or inside Rhai scripts via `data_source_rows("<name>")` and `data_source_len("<name>")` without storing duplicate row arrays in telemetry until assigned to `context`/`typed`.
 
 ### 4.3 Referential Integrity across Data Sources
 
@@ -953,6 +1044,7 @@ The Rhai runtime executes within strict sandbox limits (`max_operations: 100_000
 *   `context`: Backward-compatible map of stringified values (`context.responseStatus == "404"`). Writing numbers, booleans, arrays, or maps into `context` preserves their lossless JSON types underneath.
 *   `typed`: Native-typed map backed by lossless `serde_json::Value` storage from `extract`, `data_sources`, `loop` items, and `script` assignments (`typed.responseStatus == 404`, `typed.item.amount == 1000.01`, `typed.accounts.len() == 3`), while preserving leading-zero strings (e.g., `"00123"`).
 *   **Type Helpers:** `as_int(v)`, `as_float(v)`, `as_bool(v)`, `as_str(v)`, and `as_json(v)` convert values explicitly across strings and native Rhai types; `parse_int(n)` and `parse_float(f)` also accept numeric arguments idempotently.
+*   **Data Source Helpers:** `data_source_rows("<name>")` returns the full `rhai::Array` of `rhai::Map` rows from a declared tabular `data_sources` entry (`csv`, `json`, or `database`), and `data_source_len("<name>")` returns the integer row count (failing cleanly with a runtime error if the source is missing or is a dynamic `faker` generator).
 *   **Lossless JSON / gRPC Body Interpolation:** Standalone placeholders (`amount: "${$item.amount}"`, `active: "${$item.active}"`) emit the stored JSON type without string quoting, whereas embedded templates (`"Order ${$item.id}: ${$item.note}"`) stringify and properly escape JSON strings.
 
 `[PLANNED / NOT YET IMPLEMENTED]`: External `runtime: python` and `wasm` script runtimes.

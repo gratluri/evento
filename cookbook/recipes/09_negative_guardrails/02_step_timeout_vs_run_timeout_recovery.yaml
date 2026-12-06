@@ -1,0 +1,28 @@
+test: cookbook.guard.step_vs_run_timeout
+description: "Layer 2: Step timeout (150ms) cancels a slow HTTP call cleanly and recovers via on_failure while run timeout (15s) keeps the run healthy"
+config:
+  mode: realtime
+  virtual_users: 1
+  timeout: 15s
+  strict_variables: true
+  trace_mode: full
+
+scenario:
+  - name: slow_endpoint_cancelled
+    description: Cancel 2s HTTP endpoint at 150ms step timeout without failing the run
+    protocol: http
+    endpoint: http://localhost:8082/delay/2
+    method: GET
+    timeout: 150ms
+    on_failure: handle_step_timeout
+
+  - name: unreachable_after_timeout
+    protocol: script
+    script: |
+      throw "Should never execute after step timeout";
+
+  - name: handle_step_timeout
+    description: Verify recovery step runs after step-level timeout cancellation
+    protocol: script
+    script: |
+      context.step_timeout_recovered = "true";

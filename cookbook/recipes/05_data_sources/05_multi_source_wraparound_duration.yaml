@@ -1,0 +1,69 @@
+test: cookbook.data.multi_source_wraparound
+description: "Layer 5: Steady-state duration load proving sequential CSV and shuffle JSON decks wrap around cleanly past EOF"
+config:
+  mode: realtime
+  mock_strategy: required
+  virtual_users: 2
+  duration: 500ms
+  timeout: 15s
+  strict_variables: true
+  trace_mode: full
+
+data_sources:
+  - name: users
+    source: csv
+    path: cookbook/data/users.csv
+    sampling: sequential
+
+  - name: orders
+    source: json
+    path: cookbook/data/orders.json
+    sampling: shuffle
+
+scenario:
+  - name: process_seeded_iteration
+    description: Re-seed each VU iteration across multiple wrap-around cycles and track dimensional metrics
+    protocol: http
+    endpoint: https://orders.internal.example/v1/ingest
+    method: POST
+    headers:
+      Content-Type: application/json
+    body:
+      user_id: "${users.user_id}"
+      tier: "${users.tier}"
+      order_id: "${orders.order_id}"
+      sku: "${orders.sku}"
+    mock:
+      behavior:
+        latency: "15ms"
+      response:
+        status: 200
+        body:
+          accepted: true
+          user_id: "${$request.body.user_id}"
+          order_id: "${$request.body.order_id}"
+    extract:
+      echo_user: json.user_id
+      echo_order: json.order_id
+    validate:
+      - response.status == 200
+      - json.accepted == true
+      - json.user_id == "${users.user_id}"
+      - json.order_id == "${orders.order_id}"
+    track_metric:
+      name: wraparound_iteration_ok
+      value: "response.status == 200"
+      dimensions:
+        tier: "${users.tier}"
+        sku: "${orders.sku}"
+
+validation:
+  business_rules:
+    - name: wraparound_iteration_rate
+      operator: ">="
+      threshold: 1.0
+      actual: "metrics.wraparound_iteration_ok"
+    - name: wraparound_latency_budget
+      operator: "<="
+      threshold: 500.0
+      actual: "metrics.p95_latency_ms"

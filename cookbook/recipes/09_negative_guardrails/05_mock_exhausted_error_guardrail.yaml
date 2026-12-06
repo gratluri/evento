@@ -1,0 +1,48 @@
+test: cookbook.guard.mock_exhausted_guard
+description: "Layer 5: Fail-loud mock sequence exhaustion (on_exhausted: error) aborts loop cleanly and triggers outer on_failure"
+config:
+  mode: realtime
+  mock_strategy: required
+  virtual_users: 1
+  timeout: 15s
+  strict_variables: true
+  trace_mode: full
+
+scenario:
+  - name: loop_exhausts_mock_on_third_call
+    description: Call a 2-response stateful mock 3 times with on_exhausted error
+    loop:
+      count: 3
+    do:
+      - name: call_exhaustible_mock
+        protocol: http
+        endpoint: https://quota.internal.example/v1/token
+        method: GET
+        mock:
+          responses:
+            - status: 200
+              body:
+                seq: 1
+            - status: 200
+              body:
+                seq: 2
+          on_exhausted: error
+        extract:
+          last_mock_seq: json.seq
+        validate:
+          - response.status == 200
+    on_failure: record_exhaustion_guard
+
+  - name: unreachable_after_exhaustion
+    protocol: script
+    script: |
+      throw "Loop should have aborted on 3rd mock exhaustion";
+
+  - name: record_exhaustion_guard
+    description: Confirm loop aborted on exhaustion and preserved prior extracted seq=2
+    protocol: script
+    script: |
+      if context.last_mock_seq != "2" {
+        throw `Expected last_mock_seq == '2' before call 3 exhaustion, got '${context.last_mock_seq}'`;
+      }
+      context.exhaustion_guard_ok = "true";

@@ -1,0 +1,66 @@
+test: cookbook.http.non_json_payloads
+description: "Layer 9: Validate XML, HTML, HTTP 204 No Content, and non-UTF-8 binary byte responses"
+config:
+  mode: realtime
+  virtual_users: 1
+  timeout: 20s
+  strict_variables: true
+  trace_mode: full
+
+scenario:
+  - name: fetch_xml
+    description: Fetch application/xml payload and assert XML tag content
+    protocol: http
+    endpoint: http://localhost:8082/xml
+    method: GET
+    extract:
+      xml_ct: header.content-type
+      xml_body: response.body
+    validate:
+      - response.status == 200
+      - response.body contains "<slideshow"
+
+  - name: fetch_html
+    description: Fetch text/html document and assert HTML doctype
+    protocol: http
+    endpoint: http://localhost:8082/html
+    method: GET
+    extract:
+      html_ct: header.content-type
+    validate:
+      - response.status == 200
+      - response.body contains "<!DOCTYPE html>"
+
+  - name: fetch_204_no_content
+    description: Verify empty HTTP 204 No Content response succeeds cleanly
+    protocol: http
+    endpoint: http://localhost:8082/status/204
+    method: GET
+    validate:
+      - response.status == 204
+
+  - name: fetch_binary_bytes
+    description: Fetch 32 raw octet-stream bytes and inspect content headers
+    protocol: http
+    endpoint: http://localhost:8082/bytes/32
+    method: GET
+    extract:
+      bin_ct: header.content-type
+      bin_len: header.content-length
+    validate:
+      - response.status == 200
+
+  - name: verify_headers
+    description: Confirm XML, HTML, and binary Content-Type / Content-Length headers in Rhai
+    protocol: script
+    script: |
+      if !context.xml_ct.contains("xml") {
+        throw "Expected xml Content-Type, got " + context.xml_ct;
+      }
+      if !context.html_ct.contains("text/html") {
+        throw "Expected text/html Content-Type, got " + context.html_ct;
+      }
+      if !context.bin_ct.contains("octet-stream") || context.bin_len != "32" {
+        throw "Unexpected binary headers: " + context.bin_ct + " len=" + context.bin_len;
+      }
+      typed.non_json_verified = true;

@@ -1,0 +1,14 @@
+# Negative Compile Fixture 9.2 — Invalid Timeout Bounds (timeout < ramp_up + duration)
+# Expected failure at Compiler::compile: "must be >= ramp_up + duration".
+test: cookbook.neg.timeout_bounds
+config:
+  mode: realtime
+  virtual_users: 4
+  ramp_up: 3s
+  duration: 5s
+  timeout: 4s
+scenario:
+  - name: ping
+    protocol: script
+    script: |
+      context.ok = "true";

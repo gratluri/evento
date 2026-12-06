@@ -1,0 +1,48 @@
+test: cookbook.mod.reusable_step_templates
+description: "Layer 2: Stamp out reusable HTTP lifecycle steps from a shared x-step-templates YAML anchor"
+config:
+  mode: realtime
+  virtual_users: 1
+  timeout: 15s
+  strict_variables: true
+  trace_mode: full
+
+x-step-templates:
+  http_post_template: &http_post_template
+    protocol: http
+    endpoint: http://localhost:8082/post
+    method: POST
+    headers:
+      Content-Type: application/json
+      X-Workflow: invoice-lifecycle
+    validate:
+      - response.status == 200
+
+scenario:
+  - <<: *http_post_template
+    name: create_invoice
+    description: Create invoice using anchored POST template
+    body:
+      stage: "CREATED"
+      invoice_id: "${$faker.uuid()}"
+    extract:
+      invoice_id: json.json.invoice_id
+      stage_1: json.json.stage
+
+  - <<: *http_post_template
+    name: approve_invoice
+    description: Approve invoice reusing the identical anchored POST template
+    body:
+      stage: "APPROVED"
+      invoice_id: "${invoice_id}"
+    extract:
+      stage_2: json.json.stage
+
+  - <<: *http_post_template
+    name: archive_invoice
+    description: Archive invoice reusing the identical anchored POST template
+    body:
+      stage: "ARCHIVED"
+      invoice_id: "${invoice_id}"
+    extract:
+      final_stage: json.json.stage

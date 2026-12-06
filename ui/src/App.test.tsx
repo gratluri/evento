@@ -10,7 +10,7 @@ const mockStatus = {
   postgres_store: 'Disabled (Sled-only)',
   mcp_server: 'Green (:8090)',
   uptime_seconds: 125,
-  version: '0.3.1',
+  version: '0.4.0',
 };
 
 const mockMetrics = [
@@ -420,13 +420,17 @@ describe('Evento Admin UI App', () => {
     expect((await screen.findAllByText('payments/checkout')).length).toBeGreaterThan(0);
 
     // Version badge appears in bottom-left menu and sidebar collapses to icon-only mode
-    expect(screen.getByTestId('evento-version')).toHaveTextContent('v0.3.1');
+    expect(screen.getByTestId('evento-version')).toHaveTextContent('v0.4.0');
     const aside = document.querySelector('aside') as HTMLElement;
     expect(aside).toHaveAttribute('data-collapsed', 'false');
-    await user.click(screen.getByRole('button', { name: 'Collapse sidebar' }));
+    const collapseBtn = screen.getByRole('button', { name: 'Collapse sidebar' });
+    const headerRow = collapseBtn.parentElement as HTMLElement;
+    await user.click(collapseBtn);
     expect(aside).toHaveAttribute('data-collapsed', 'true');
-    expect(screen.getByTestId('evento-version')).toHaveTextContent('v0.3.1');
-    await user.click(screen.getByRole('button', { name: 'Expand sidebar' }));
+    expect(screen.getByTestId('evento-version')).toHaveTextContent('v0.4.0');
+    const expandBtn = screen.getByRole('button', { name: 'Expand sidebar' });
+    expect(expandBtn.parentElement).toBe(headerRow);
+    await user.click(expandBtn);
     expect(aside).toHaveAttribute('data-collapsed', 'false');
 
     // Failed run displays gradient status pill with step success percentage
@@ -587,5 +591,38 @@ describe('Evento Admin UI App', () => {
       within(dialog).getByText(/Legacy run has no persisted YAML script and cannot be replayed/),
     ).toBeInTheDocument();
     expect(within(dialog).getByRole('button', { name: /Inspect run-batc/ })).toBeInTheDocument();
+  });
+
+  it('omits 0% on Failed status pill when all steps failed', async () => {
+    const zeroPctFailedRun = {
+      ...(mockRuns['run-failed-7777'] as object),
+      run_id: 'run-zero-failed-9999',
+      vu_stats: [
+        {
+          vu_id: 0,
+          state: 'Failed',
+          started_at: '2026-12-01T10:00:00Z',
+          completed_at: '2026-12-01T10:00:01Z',
+          elapsed_ms: 1000,
+          steps_passed: 0,
+          steps_failed: 4,
+          avg_latency_ms: 50,
+        },
+      ],
+    };
+
+    fetchMock.mockImplementation((input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/status') return jsonResponse(mockStatus);
+      if (url === '/api/v1/system/metrics/history') return jsonResponse([]);
+      if (url === '/api/v1/tests/runs') return jsonResponse(['run-zero-failed-9999']);
+      if (url === '/api/v1/tests/runs/run-zero-failed-9999') return jsonResponse(zeroPctFailedRun);
+      return jsonResponse({});
+    });
+
+    renderApp();
+    const failedPill = await screen.findByTestId('failed-status-pill');
+    expect(failedPill).toHaveTextContent(/^Failed$/);
+    expect(failedPill).not.toHaveTextContent('0%');
   });
 });

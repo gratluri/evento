@@ -1,0 +1,48 @@
+test: cookbook.mod.shared_config_and_metadata
+description: "Layer 3: Centralized shared JSON config data_source combined with standard metadata and x-governance extension fields"
+metadata:
+  author: "platform-qa"
+  created: "2026-12-05"
+  tags:
+    - modularity
+    - governance
+    - smoke
+
+x-governance:
+  x-owner: "checkout-platform"
+  x-service-tier: "tier-1"
+  x-jira: "PLAT-402"
+
+config:
+  mode: realtime
+  virtual_users: 1
+  timeout: 15s
+  strict_variables: true
+  trace_mode: full
+
+data_sources:
+  - name: app_cfg
+    source: json
+    path: cookbook/data/single_config.json
+    sampling: sequential
+
+scenario:
+  - name: apply_shared_config
+    description: Dispatch HTTP request using centralized single_config.json without duplicating environment values
+    protocol: http
+    endpoint: http://localhost:8082/post
+    method: POST
+    headers:
+      Content-Type: application/json
+    body:
+      tenant_id: "${app_cfg.tenant_id}"
+      region_default: "${app_cfg.region_default}"
+      max_retries: "${app_cfg.max_retries}"
+      beta_checkout: "${app_cfg.feature_flags.beta_checkout}"
+    extract:
+      echo_tenant: json.json.tenant_id
+      echo_region: json.json.region_default
+    validate:
+      - response.status == 200
+      - json.json.tenant_id == "tenant-prod-01"
+      - json.json.beta_checkout == true

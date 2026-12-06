@@ -1,0 +1,32 @@
+test: cookbook.http.csv_batch_random
+description: "Layer 4c: Parallel VU batch sampling CSV rows with replacement via sampling: random"
+config:
+  mode: realtime
+  virtual_users: 5
+  timeout: 20s
+  strict_variables: true
+  trace_mode: full
+
+data_sources:
+  - name: users
+    source: csv
+    path: cookbook/data/users.csv
+    sampling: random
+
+scenario:
+  - name: process_random_user
+    description: Each VU draws a random row (with replacement) from users.csv and posts it
+    protocol: http
+    endpoint: http://localhost:8082/post
+    method: POST
+    body:
+      user_id: "${users.user_id}"
+      username: "${users.username}"
+      email: "${users.email}"
+    extract:
+      echo_user_id: json.json.user_id
+      echo_username: json.json.username
+    validate:
+      - response.status == 200
+      - json.json.user_id =~ /^u-10[1-5]$/
+      - json.json.email contains "@example.com"

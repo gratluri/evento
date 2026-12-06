@@ -1,0 +1,80 @@
+test: cookbook.mock.contract_schemas
+description: "Layer 8: Declarative JSON Schema request_schema/response_schema contracts paired with Rhai runtime contract checks"
+config:
+  mode: realtime
+  mock_strategy: required
+  virtual_users: 1
+  timeout: 20s
+  strict_variables: true
+  trace_mode: full
+
+scenario:
+  - name: create_invoice_with_contracts
+    description: Declare Draft-07 request_schema and response_schema contracts on mock step
+    protocol: http
+    endpoint: https://billing.internal.example/api/v1/invoices
+    method: POST
+    body:
+      customerId: cust-88
+      totalCents: 4500
+    mock:
+      request_schema:
+        type: object
+        required:
+          - customerId
+          - totalCents
+        properties:
+          customerId:
+            type: string
+          totalCents:
+            type: integer
+            minimum: 1
+      response_schema:
+        type: object
+        required:
+          - invoiceId
+          - status
+          - totalCents
+        properties:
+          invoiceId:
+            type: string
+          status:
+            type: string
+            enum:
+              - DRAFT
+              - ISSUED
+              - PAID
+          totalCents:
+            type: integer
+      response:
+        status: 201
+        body:
+          invoiceId: "${$faker.uuid()}"
+          status: ISSUED
+          totalCents: "${$request.body.totalCents}"
+    extract:
+      raw_resp: response.body
+    validate:
+      - response.status == 201
+      - json.invoiceId exists
+      - json.status in ["DRAFT", "ISSUED", "PAID"]
+
+  - name: enforce_response_contract
+    description: Enforce required fields, positive numeric bounds, and enum membership in Rhai
+    protocol: script
+    script: |
+      let resp = as_json(context.raw_resp);
+      let required = ["invoiceId", "status", "totalCents"];
+      for k in required {
+        if !(k in resp) {
+          throw `Contract violation: missing field '${k}'`;
+        }
+      }
+      if as_int(resp.totalCents) <= 0 {
+        throw "Contract violation: totalCents must be positive";
+      }
+      let allowed = ["DRAFT", "ISSUED", "PAID"];
+      if !(resp.status in allowed) {
+        throw `Contract violation: invalid status '${resp.status}'`;
+      }
+      typed.contract_verified = true;

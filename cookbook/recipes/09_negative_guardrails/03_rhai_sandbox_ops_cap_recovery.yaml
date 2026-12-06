@@ -1,0 +1,30 @@
+test: cookbook.guard.rhai_sandbox_ops_cap
+description: "Layer 3: Rhai 100,000-operation sandbox limit terminates runaway loops immediately and recovers via on_failure"
+config:
+  mode: realtime
+  virtual_users: 1
+  timeout: 15s
+  strict_variables: true
+  trace_mode: full
+
+scenario:
+  - name: runaway_script
+    description: Exceed Rhai max_operations sandbox cap intentionally
+    protocol: script
+    script: |
+      let n = 0;
+      loop {
+        n += 1;
+      }
+    on_failure: record_sandbox_guard
+
+  - name: unreachable_after_sandbox
+    protocol: script
+    script: |
+      throw "Should never reach post-sandbox step";
+
+  - name: record_sandbox_guard
+    description: Confirm runaway script terminated safely and routed cleanly to fallback
+    protocol: script
+    script: |
+      context.sandbox_guard_ok = "true";

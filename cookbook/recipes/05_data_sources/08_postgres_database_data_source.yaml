@@ -1,0 +1,84 @@
+test: cookbook.data.postgres_seeding
+description: "Layer 8: Live Postgres database data_source seeding (INT, TEXT, DOUBLE PRECISION, BOOL, JSONB) with shuffle, secret redaction, and from_source() join"
+config:
+  mode: realtime
+  virtual_users: 4
+  timeout: 15s
+  strict_variables: true
+  trace_mode: full
+
+data_sources:
+  - name: pg_customers
+    source: database
+    connection: postgres://appuser:appsecret123@localhost:5442/appdb
+    query: "SELECT id, customer_code, email, tier, credit_limit, is_active, metadata, api_secret FROM cookbook_customers ORDER BY id"
+    sampling: shuffle
+
+  - name: pg_order
+    generator: faker
+    fields:
+      order_uuid: uuid
+      customer_code: from_source(pg_customers.customer_code)
+      customer_email: from_source(pg_customers.email)
+      customer_region: from_source(pg_customers.metadata.region)
+      order_amount: decimal(25, 250)
+
+scenario:
+  - name: verify_pg_types_and_referential_join
+    description: Verify decoded Postgres column types including JSONB nested fields and linked faker referential integrity
+    protocol: script
+    script: |
+      let cid = as_int(typed["pg_customers.id"]);
+      if cid < 1001 || cid > 1004 {
+        throw `Unexpected Postgres customer id ${cid}`;
+      }
+      let credit = as_float(typed["pg_customers.credit_limit"]);
+      if credit <= 0.0 {
+        throw `Expected positive credit_limit, got ${credit}`;
+      }
+      let active = as_bool(typed["pg_customers.is_active"]);
+      if type_of(active) != "bool" {
+        throw "Expected boolean is_active from Postgres";
+      }
+      let secret_val = as_str(typed["pg_customers.api_secret"]);
+      if !secret_val.starts_with("pg-sec-") {
+        throw `Expected real api_secret in runtime context, got '${secret_val}'`;
+      }
+      if typed["pg_order.customer_email"] != typed["pg_customers.email"] {
+        throw "Referential mismatch on pg_customers.email";
+      }
+      if typed["pg_order.customer_region"] != typed.pg_customers.metadata.region {
+        throw "Referential mismatch on JSONB pg_customers.metadata.region";
+      }
+      typed.pg_join_ok = true;
+
+  - name: post_pg_seeded_order
+    description: Post Postgres-seeded customer and linked faker order while telemetry redacts pg_customers.api_secret
+    protocol: http
+    endpoint: http://localhost:8082/post
+    method: POST
+    headers:
+      Content-Type: application/json
+    body: |
+      {
+        "id": ${pg_customers.id},
+        "customer_code": "${pg_customers.customer_code}",
+        "email": "${pg_order.customer_email}",
+        "region": "${pg_order.customer_region}",
+        "credit_limit": ${pg_customers.credit_limit},
+        "is_active": ${pg_customers.is_active},
+        "order_uuid": "${pg_order.order_uuid}",
+        "order_amount": ${pg_order.order_amount},
+        "echo_secret_val": "${pg_customers.api_secret}"
+      }
+    extract:
+      echo_customer_code: json.json.customer_code
+      echo_email: json.json.email
+      echo_region: json.json.region
+      echo_pg_val: json.json.echo_secret_val
+    validate:
+      - response.status == 200
+      - json.json.customer_code == "${pg_customers.customer_code}"
+      - json.json.email == "${pg_customers.email}"
+      - json.json.region == "${pg_customers.metadata.region}"
+      - json.json.echo_secret_val == "${pg_customers.api_secret}"

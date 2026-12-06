@@ -1,0 +1,34 @@
+test: cookbook.guard.strict_unresolved_abort
+description: "Layer 1: strict_variables: true blocks wire dispatch on attempt 1 (bypassing retries) and routes via on_failure"
+config:
+  mode: realtime
+  virtual_users: 1
+  timeout: 15s
+  strict_variables: true
+  trace_mode: full
+
+scenario:
+  - name: blocked_before_wire
+    description: Unresolved ${missing_auth_token} fails before HTTP dispatch with zero retries
+    protocol: http
+    endpoint: http://localhost:8082/post
+    method: POST
+    headers:
+      Authorization: "Bearer ${missing_auth_token}"
+    retry:
+      max_attempts: 3
+      delay: 5ms
+    body:
+      ok: true
+    on_failure: record_strict_guard
+
+  - name: unreachable_after_strict_abort
+    protocol: script
+    script: |
+      throw "Should never execute after strict pre-dispatch abort";
+
+  - name: record_strict_guard
+    description: Record clean recovery after strict pre-dispatch guardrail triggered
+    protocol: script
+    script: |
+      context.strict_guard_ok = "true";

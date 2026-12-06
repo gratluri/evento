@@ -1,0 +1,64 @@
+test: cookbook.multi.ldap_noop_and_http
+description: "Layer 6: Deterministic offline LDAP ldap://noop (ping/search/authenticate) feeding HTTP identity enrichment"
+config:
+  mode: realtime
+  virtual_users: 1
+  timeout: 15s
+  strict_variables: true
+  trace_mode: full
+  ldap:
+    endpoint: "ldap://noop"
+    base_dn: "dc=example,dc=com"
+
+scenario:
+  - name: ldap_noop_ping
+    description: Health-check LDAP connectivity deterministically with ldap://noop
+    protocol: ldap
+    ldap:
+      operation: ping
+    validate:
+      - response.status == 0
+      - json.ok == true
+      - json.noop == true
+
+  - name: ldap_noop_search
+    description: Execute synthetic zero-match search in noop mode
+    protocol: ldap
+    ldap:
+      operation: search
+      filter: "(uid=offline-ci)"
+    validate:
+      - response.status == 0
+      - json.noop == true
+      - json.count == 0
+
+  - name: ldap_noop_auth
+    description: Authenticate synthetic DN deterministically in noop mode
+    protocol: ldap
+    ldap:
+      operation: authenticate
+      user_dn: "uid=offline-ci,dc=example,dc=com"
+      password: "ci-password"
+    extract:
+      noop_user_dn: json.user_dn
+    validate:
+      - response.status == 0
+      - json.authenticated == true
+      - json.noop == true
+
+  - name: enrich_via_http
+    description: Pass synthetic noop identity downstream to an HTTP endpoint
+    protocol: http
+    endpoint: http://localhost:8082/post
+    method: POST
+    headers:
+      Content-Type: application/json
+    body:
+      auth_mode: "noop"
+      user_dn: "${noop_user_dn}"
+    extract:
+      echo_user_dn: json.json.user_dn
+    validate:
+      - response.status == 200
+      - json.json.auth_mode == "noop"
+      - json.json.user_dn == "uid=offline-ci,dc=example,dc=com"

@@ -1,0 +1,5 @@
+account_code,company_name,tier_label,city,api_key
+"00042","Acme, Inc.","VIP ""Gold""","Café München","sk-live-00042-alpha"
+"00108","Globex, Corp.","Tier ""Silver""","São Paulo","sk-live-00108-beta"
+"00777","Initech, LLC","Standard ""Bronze""","Zürich","sk-live-00777-gamma"
+"00999","Umbrella, Ltd.","Partner ""Platinum""","Tokyo","sk-live-00999-delta"

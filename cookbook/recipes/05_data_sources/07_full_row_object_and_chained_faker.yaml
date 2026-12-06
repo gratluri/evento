@@ -1,0 +1,74 @@
+test: cookbook.data.full_row_and_chained_faker
+description: "Layer 7: Multi-hop JSON -> Faker -> Faker referential integrity plus whole-row JSON object binding"
+config:
+  mode: realtime
+  virtual_users: 3
+  timeout: 15s
+  strict_variables: true
+  trace_mode: full
+
+data_sources:
+  - name: events
+    source: json
+    path: cookbook/data/events.ndjson
+    sampling: sequential
+
+  - name: session_meta
+    generator: faker
+    fields:
+      session_id: uuid
+      channel_copy: from_source(events.nested.channel)
+      actor: username
+
+  - name: audit_record
+    generator: faker
+    fields:
+      audit_id: uuid
+      linked_session: from_source(session_meta.session_id)
+      linked_actor: from_source(session_meta.actor)
+      linked_event: from_source(events.event_id)
+
+scenario:
+  - name: verify_chained_faker_and_whole_row
+    description: Verify two-hop referential chain and whole-row JSON object binding in typed.events
+    protocol: script
+    script: |
+      if typed["audit_record.linked_session"] != typed["session_meta.session_id"] {
+        throw "Chained session_id mismatch";
+      }
+      if typed["audit_record.linked_actor"] != typed["session_meta.actor"] {
+        throw "Chained actor mismatch";
+      }
+      if typed["session_meta.channel_copy"] != typed.events.nested.channel {
+        throw "Channel mismatch against events.nested.channel";
+      }
+      if typed.events.event_id != typed["events.event_id"] {
+        throw "Whole-row typed.events object mismatch";
+      }
+      typed.chain_ok = true;
+
+  - name: post_full_row_and_audit
+    description: Embed the whole ${events} JSON row object alongside chained audit metadata in an HTTP body
+    protocol: http
+    endpoint: http://localhost:8082/post
+    method: POST
+    headers:
+      Content-Type: application/json
+    body: |
+      {
+        "raw_event": ${events},
+        "audit_id": "${audit_record.audit_id}",
+        "linked_session": "${audit_record.linked_session}",
+        "linked_actor": "${audit_record.linked_actor}",
+        "channel": "${session_meta.channel_copy}"
+      }
+    extract:
+      echo_linked_session: json.json.linked_session
+      echo_raw_event_id: json.json.raw_event.event_id
+      echo_raw_region: json.json.raw_event.nested.region
+    validate:
+      - response.status == 200
+      - json.json.linked_session == "${session_meta.session_id}"
+      - json.json.linked_actor == "${session_meta.actor}"
+      - json.json.raw_event.event_id == "${events.event_id}"
+      - json.json.raw_event.nested.region == "${events.nested.region}"

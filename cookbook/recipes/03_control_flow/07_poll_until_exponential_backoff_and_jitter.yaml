@@ -1,0 +1,54 @@
+test: cookbook.cfg.poll_exponential_backoff
+description: "Layer 7: Bounded poll/until with exponential backoff, max_interval cap, jitter, and transient 503 tolerance"
+config:
+  mode: realtime
+  mock_strategy: required
+  virtual_users: 1
+  timeout: 20s
+  strict_variables: true
+  trace_mode: full
+
+scenario:
+  - name: poll_build_artifact
+    description: Poll through transient 503 and 202 QUEUED until 200 READY matches until condition
+    protocol: http
+    endpoint: https://ci.internal.example/api/builds/99
+    method: GET
+    poll:
+      interval: 100ms
+      within: 3s
+      max_attempts: 5
+      backoff: exponential
+      max_interval: 400ms
+      jitter: 0.1
+      until:
+        - response.status == 200 && json.state == "READY"
+    mock:
+      responses:
+        - status: 503
+          body:
+            error: warming_up
+        - status: 202
+          body:
+            state: QUEUED
+            progress: 40
+        - status: 200
+          body:
+            state: READY
+            artifactUrl: https://cdn.example/build-99.tgz
+      on_exhausted: repeat_last
+    extract:
+      artifact_url: json.artifactUrl
+      final_state: json.state
+    validate:
+      - response.status == 200
+      - json.state == "READY"
+
+  - name: verify_polled_artifact
+    description: Confirm final extracted artifact URL from converged poll attempt
+    protocol: script
+    script: |
+      if context.artifact_url != "https://cdn.example/build-99.tgz" {
+        throw "Unexpected artifact URL: " + context.artifact_url;
+      }
+      typed.poll_converged = true;

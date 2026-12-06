@@ -1,0 +1,82 @@
+test: cookbook.cfg.loops_count_and_slice
+description: "Layer 2: Fixed count loop, dynamic context count loop, and bounded CSV collection slice (over/from + count)"
+config:
+  mode: realtime
+  virtual_users: 1
+  timeout: 20s
+  strict_variables: true
+  trace_mode: full
+
+data_sources:
+  - name: users
+    source: csv
+    path: cookbook/data/users.csv
+    sampling: sequential
+
+scenario:
+  - name: seed_limits
+    description: Initialize counters and dynamic loop bound in typed context
+    protocol: script
+    script: |
+      typed.count_hits = 0;
+      typed.dyn_hits = 0;
+      typed.dynamic_limit = 2;
+      typed.sliced_ids = [];
+
+  - name: fixed_count_loop
+    description: Execute exactly 3 iterations with numeric count
+    loop:
+      count: 3
+    do:
+      - name: bump_fixed
+        protocol: script
+        script: |
+          typed.count_hits = as_int(typed.count_hits) + 1;
+
+  - name: dynamic_count_loop
+    description: Execute N iterations driven by a context variable
+    loop:
+      count: "${dynamic_limit}"
+    do:
+      - name: bump_dynamic
+        protocol: script
+        script: |
+          typed.dyn_hits = as_int(typed.dyn_hits) + 1;
+
+  - name: bounded_csv_slice_loop
+    description: Take only the first 3 rows from users.csv via over/from + count
+    loop:
+      over: user
+      from: "${$data_sources.users}"
+      count: 3
+    do:
+      - name: post_sliced_user
+        protocol: http
+        endpoint: http://localhost:8082/post
+        method: POST
+        body:
+          id: "${user.user_id}"
+        extract:
+          echo_id: json.json.id
+        validate:
+          - response.status == 200
+          - json.json.id == "${user.user_id}"
+
+      - name: append_sliced_id
+        protocol: script
+        script: |
+          let arr = typed.sliced_ids;
+          arr.push(context.echo_id);
+          typed.sliced_ids = arr;
+
+  - name: verify_loop_modes
+    description: Verify all 3 loop variants produced exact expected counts and slice items
+    protocol: script
+    script: |
+      if as_int(typed.count_hits) != 3 || as_int(typed.dyn_hits) != 2 {
+        throw "Unexpected loop hit counts";
+      }
+      if typed.sliced_ids.len() != 3 || typed.sliced_ids[0] != "u-101" || typed.sliced_ids[2] != "u-103" {
+        throw "Unexpected bounded CSV slice items";
+      }
+      typed.loop_modes_ok = true;

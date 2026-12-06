@@ -1,0 +1,76 @@
+test: cookbook.rhai.state_machine_routing
+description: "Layer 6: Rhai risk/underwriting decision engine routing execution via on_success / on_failure without accidental fallthrough"
+config:
+  mode: realtime
+  virtual_users: 1
+  timeout: 20s
+  strict_variables: true
+  trace_mode: full
+
+scenario:
+  - name: prepare_application
+    description: Seed credit application parameters into typed context
+    protocol: script
+    script: |
+      typed.applicant = #{
+        id: "app-77",
+        credit_score: 540,
+        dti: 0.58,
+        requested: 25000
+      };
+      typed.decision_reason = "pending";
+
+  - name: evaluate_underwriting_rules
+    description: Evaluate risk rules in Rhai and throw on REJECT so CFG routes to manual rejection branch
+    protocol: script
+    script: |
+      fn score_risk(app) {
+        if app.credit_score < 600 || app.dti > 0.50 {
+          return "REJECT";
+        }
+        return "APPROVE";
+      }
+
+      let decision = score_risk(typed.applicant);
+      if decision == "REJECT" {
+        // Mutating typed before throw rolls back atomically on failure
+        typed.decision_reason = "mutated_before_throw_should_rollback";
+        throw "UNDERWRITING_REJECTED";
+      }
+      typed.decision_reason = "AUTO_APPROVED";
+    on_success: fast_track_approve
+    on_failure: route_manual_rejection
+
+  - name: fast_track_approve
+    description: Only executed when underwriting succeeds
+    protocol: script
+    script: |
+      typed.final_route = "FAST_TRACK";
+    on_success: underwriting_audit_done
+
+  - name: route_manual_rejection
+    description: Rejection compensation branch posting audit notice to downstream service
+    protocol: http
+    endpoint: http://localhost:8082/post
+    method: POST
+    body:
+      applicantId: "${applicant.id}"
+      priorState: "${decision_reason}"
+      outcome: MANUAL_REVIEW_REQUIRED
+    extract:
+      audit_outcome: json.json.outcome
+    validate:
+      - response.status == 200
+      - json.json.applicantId == "app-77"
+      - json.json.priorState == "pending"
+      - json.json.outcome == "MANUAL_REVIEW_REQUIRED"
+    on_success: underwriting_audit_done
+
+  - name: underwriting_audit_done
+    description: Converged terminal verification step
+    protocol: script
+    script: |
+      if context.audit_outcome != "MANUAL_REVIEW_REQUIRED" {
+        throw "Expected MANUAL_REVIEW_REQUIRED";
+      }
+      typed.state_machine_complete = true;

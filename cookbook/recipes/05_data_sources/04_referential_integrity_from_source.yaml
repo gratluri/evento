@@ -1,0 +1,79 @@
+test: cookbook.data.referential_integrity
+description: "Layer 4: Multi-source referential integrity linking a downstream faker generator to CSV and nested NDJSON rows via from_source()"
+config:
+  mode: realtime
+  virtual_users: 4
+  timeout: 15s
+  strict_variables: true
+  trace_mode: full
+
+data_sources:
+  - name: users
+    source: csv
+    path: cookbook/data/users.csv
+    sampling: sequential
+
+  - name: events
+    source: json
+    path: cookbook/data/events.ndjson
+    sampling: sequential
+
+  - name: envelope
+    generator: faker
+    fields:
+      trace_id: uuid
+      buyer_id: from_source(users.user_id)
+      buyer_email: from_source(users.email)
+      event_ref: from_source(events.event_id)
+      event_region: from_source(events.nested.region)
+      order_amount: from_source(events.amount)
+      audit_code: "chk-${$random.int(100, 999)}"
+
+scenario:
+  - name: assert_referential_integrity
+    description: Verify envelope fields match the exact CSV and nested NDJSON rows drawn for this VU iteration
+    protocol: script
+    script: |
+      if typed["envelope.buyer_id"] != typed["users.user_id"] {
+        throw "Referential mismatch on users.user_id";
+      }
+      if typed["envelope.buyer_email"] != typed["users.email"] {
+        throw "Referential mismatch on users.email";
+      }
+      if typed["envelope.event_ref"] != typed["events.event_id"] {
+        throw "Referential mismatch on events.event_id";
+      }
+      if typed["envelope.event_region"] != typed.events.nested.region {
+        throw "Referential mismatch on events.nested.region";
+      }
+      if as_float(typed["envelope.order_amount"]) != as_float(typed["events.amount"]) {
+        throw "Referential mismatch on events.amount";
+      }
+      typed.ref_integrity_ok = true;
+
+  - name: post_correlated_envelope
+    description: Dispatch the correlated envelope and verify relational consistency at the server
+    protocol: http
+    endpoint: http://localhost:8082/post
+    method: POST
+    headers:
+      Content-Type: application/json
+    body: |
+      {
+        "trace_id": "${envelope.trace_id}",
+        "buyer_id": "${envelope.buyer_id}",
+        "buyer_email": "${envelope.buyer_email}",
+        "event_ref": "${envelope.event_ref}",
+        "event_region": "${envelope.event_region}",
+        "order_amount": ${envelope.order_amount},
+        "audit_code": "${envelope.audit_code}"
+      }
+    extract:
+      echo_buyer_email: json.json.buyer_email
+      echo_event_region: json.json.event_region
+    validate:
+      - response.status == 200
+      - json.json.buyer_id == "${users.user_id}"
+      - json.json.buyer_email == "${users.email}"
+      - json.json.event_ref == "${events.event_id}"
+      - json.json.event_region == "${events.nested.region}"

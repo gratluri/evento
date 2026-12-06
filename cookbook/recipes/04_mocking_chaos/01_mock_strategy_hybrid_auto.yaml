@@ -1,0 +1,47 @@
+test: cookbook.mock.hybrid_auto_strategy
+description: "Layer 1: mock_strategy: auto combining a mocked unbuilt service with a real downstream HTTP service"
+config:
+  mode: realtime
+  mock_strategy: auto
+  virtual_users: 1
+  timeout: 20s
+  strict_variables: true
+  trace_mode: full
+
+scenario:
+  - name: authorize_payment_mock
+    description: Mock an unbuilt payment gateway using $faker, $request.body, and $mock.call_count
+    protocol: http
+    endpoint: https://payments.internal.example/authorize
+    method: POST
+    body:
+      amount: 89.50
+      currency: USD
+    mock:
+      response:
+        status: 201
+        headers:
+          x-mock-call: "${$mock.call_count}"
+        body:
+          authCode: "${$faker.uuid()}"
+          echoAmount: "${$request.body.amount}"
+    extract:
+      auth_code: json.authCode
+      mock_call: header.x-mock-call
+    validate:
+      - response.status == 201
+      - json.authCode exists
+
+  - name: record_order_live
+    description: Step without mock executes against the real httpbin endpoint using mocked auth_code
+    protocol: http
+    endpoint: http://localhost:8082/post
+    method: POST
+    body:
+      authCode: "${auth_code}"
+      amount: 89.50
+    extract:
+      recorded_auth: json.json.authCode
+    validate:
+      - response.status == 200
+      - json.json.authCode == "${auth_code}"

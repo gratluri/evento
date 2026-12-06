@@ -1,0 +1,80 @@
+test: cookbook.cfg.within_and_loop_recovery
+description: "Layer 10: Structured within(since) temporal convergence + loop abort recovery via outer on_failure"
+config:
+  mode: realtime
+  mock_strategy: required
+  virtual_users: 1
+  timeout: 20s
+  strict_variables: true
+  trace_mode: full
+
+scenario:
+  - name: trigger_async_job
+    description: Trigger background job and capture jobId
+    protocol: http
+    endpoint: https://jobs.internal.example/start
+    method: POST
+    mock:
+      response:
+        status: 202
+        body:
+          jobId: "${$faker.uuid()}"
+    extract:
+      job_id: json.jobId
+    validate:
+      - response.status == 202
+
+  - name: converge_within_sla
+    description: Converge from 503 to 200 within 3s SLA window anchored since trigger_async_job
+    protocol: http
+    endpoint: "https://jobs.internal.example/status/${job_id}"
+    method: GET
+    within:
+      duration: 3s
+      since: trigger_async_job
+    mock:
+      responses:
+        - status: 503
+          body:
+            ready: false
+        - status: 200
+          body:
+            ready: true
+            jobId: "${job_id}"
+      on_exhausted: repeat_last
+    extract:
+      converged: json.ready
+    validate:
+      - response.status == 200
+      - json.ready == true
+
+  - name: aborting_loop
+    description: Loop fails on iteration 2, aborts iteration 3, and routes via outer on_failure
+    loop:
+      count: 3
+    do:
+      - name: flaky_loop_item
+        protocol: http
+        endpoint: https://batch.internal.example/item
+        method: POST
+        mock:
+          responses:
+            - status: 200
+              body:
+                ok: true
+            - status: 500
+              body:
+                err: boom
+          on_exhausted: repeat_last
+        validate:
+          - response.status == 200
+    on_failure: recover_aborted_loop
+
+  - name: recover_aborted_loop
+    description: Handle aborted loop cleanly after verifying temporal convergence succeeded
+    protocol: script
+    script: |
+      if !as_bool(typed.converged) {
+        throw "Expected converge_within_sla to succeed";
+      }
+      typed.loop_abort_recovered = true;

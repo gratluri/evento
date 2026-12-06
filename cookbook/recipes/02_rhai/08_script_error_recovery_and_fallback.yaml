@@ -1,0 +1,50 @@
+test: cookbook.rhai.error_recovery_fallback
+description: "Layer 8: Recover cleanly from a runtime Rhai parse error via on_failure while verifying atomic context rollback"
+config:
+  mode: realtime
+  virtual_users: 1
+  timeout: 20s
+  strict_variables: true
+  trace_mode: full
+
+scenario:
+  - name: seed_corrupt_input
+    description: Seed a malformed string input and a safe fallback value
+    protocol: script
+    script: |
+      context.raw_limit = "not-a-valid-integer";
+      typed.safe_fallback_limit = 50;
+
+  - name: parse_strict_limit
+    description: Attempt strict integer parsing; dirty_marker before failure must NOT leak into recovery
+    protocol: script
+    script: |
+      typed.dirty_marker = "should_not_persist";
+      typed.effective_limit = as_int(context.raw_limit);
+    on_success: send_with_limit
+    on_failure: apply_fallback_limit
+
+  - name: apply_fallback_limit
+    description: Verify dirty_marker rolled back atomically and apply safe_fallback_limit
+    protocol: script
+    script: |
+      if "dirty_marker" in typed {
+        throw "Atomic rollback violation: dirty_marker leaked after script failure";
+      }
+      typed.effective_limit = as_int(typed.safe_fallback_limit);
+      typed.fallback_applied = true;
+
+  - name: send_with_limit
+    description: Proceed downstream using the recovered effective_limit
+    protocol: http
+    endpoint: http://localhost:8082/post
+    method: POST
+    body:
+      limit: "${effective_limit}"
+      fallbackApplied: "${fallback_applied}"
+    extract:
+      posted_limit: json.json.limit
+    validate:
+      - response.status == 200
+      - json.json.limit == 50
+      - json.json.fallbackApplied == true

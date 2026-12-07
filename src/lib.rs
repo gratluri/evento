@@ -8,3 +8,4 @@ pub mod profiles;
 pub mod protocols;
 pub mod simulator;
 pub mod telemetry;
+pub mod testcases;

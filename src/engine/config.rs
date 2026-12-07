@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::time::Duration;
 
-/// Parses human-readable duration strings such as `"250ms"`, `"5s"`, `"2m"`, `"1h"`.
+/// Parses human-readable duration strings such as `"250ms"`, `"5s"`, `"2m"`, `"1h"`, `"30d"`.
 #[must_use]
 pub fn parse_duration(s: &str) -> Option<Duration> {
     let trimmed = s.trim();
@@ -15,15 +15,43 @@ pub fn parse_duration(s: &str) -> Option<Duration> {
             .trim()
             .parse::<u64>()
             .ok()
-            .map(|m| Duration::from_secs(m * 60))
+            .and_then(|m| m.checked_mul(60))
+            .map(Duration::from_secs)
     } else if let Some(h_str) = trimmed.strip_suffix('h') {
         h_str
             .trim()
             .parse::<u64>()
             .ok()
-            .map(|h| Duration::from_secs(h * 3600))
+            .and_then(|h| h.checked_mul(3600))
+            .map(Duration::from_secs)
+    } else if let Some(d_str) = trimmed.strip_suffix('d') {
+        d_str
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .and_then(|d| d.checked_mul(86_400))
+            .map(Duration::from_secs)
     } else {
         None
+    }
+}
+
+/// Parses a Sled run retention TTL string (`"0"` disables TTL pruning; e.g. `"30d"`, `"72h"`).
+pub fn parse_retention_ttl(s: &str) -> Result<Option<Duration>, String> {
+    let trimmed = s.trim();
+    if matches!(trimmed, "0" | "0ms" | "0s" | "0m" | "0h" | "0d") {
+        return Ok(None);
+    }
+    let dur = parse_duration(trimmed).ok_or_else(|| {
+        format!(
+            "invalid retention TTL '{}': expected duration like '30d', '72h', '10m', or '0' to disable",
+            s
+        )
+    })?;
+    if dur.is_zero() {
+        Ok(None)
+    } else {
+        Ok(Some(dur))
     }
 }
 
@@ -49,6 +77,15 @@ pub struct StorageConfig {
 
     /// Maximum total active Virtual Users permitted concurrently
     pub max_active_vus: u32,
+
+    /// Retention TTL for terminal runs in Sled (`None` disables TTL pruning; default: 30d)
+    pub retention_ttl: Option<Duration>,
+
+    /// Optional maximum completed run count retained in Sled
+    pub retention_max_runs: Option<usize>,
+
+    /// Background Sled retention sweep interval (default: 10m)
+    pub retention_sweep_interval: Duration,
 }
 
 impl Default for StorageConfig {
@@ -74,6 +111,22 @@ impl Default for StorageConfig {
             .filter(|&v| v > 0)
             .unwrap_or(500);
 
+        let retention_ttl = std::env::var("EVENTO_RETENTION_TTL")
+            .ok()
+            .and_then(|s| parse_retention_ttl(&s).ok())
+            .unwrap_or(Some(Duration::from_secs(30 * 86_400)));
+
+        let retention_max_runs = std::env::var("EVENTO_RETENTION_MAX_RUNS")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|&v| v > 0);
+
+        let retention_sweep_interval = std::env::var("EVENTO_RETENTION_SWEEP_INTERVAL")
+            .ok()
+            .and_then(|s| parse_duration(&s))
+            .filter(|d| !d.is_zero())
+            .unwrap_or(Duration::from_secs(600));
+
         Self {
             data_dir,
             sled_cache_capacity: 1024 * 1024 * 1024,
@@ -82,6 +135,9 @@ impl Default for StorageConfig {
             postgres_url,
             max_concurrent_runs,
             max_active_vus,
+            retention_ttl,
+            retention_max_runs,
+            retention_sweep_interval,
         }
     }
 }
@@ -113,7 +169,27 @@ mod tests {
         assert_eq!(parse_duration("5s"), Some(Duration::from_secs(5)));
         assert_eq!(parse_duration("2m"), Some(Duration::from_secs(120)));
         assert_eq!(parse_duration("1h"), Some(Duration::from_secs(3600)));
+        assert_eq!(
+            parse_duration("30d"),
+            Some(Duration::from_secs(30 * 86_400))
+        );
         assert_eq!(parse_duration(" 15s "), Some(Duration::from_secs(15)));
         assert_eq!(parse_duration("invalid"), None);
+    }
+
+    #[test]
+    fn test_parse_retention_ttl_valid_zero_and_invalid() {
+        assert_eq!(
+            parse_retention_ttl("30d").unwrap(),
+            Some(Duration::from_secs(30 * 86_400))
+        );
+        assert_eq!(
+            parse_retention_ttl("72h").unwrap(),
+            Some(Duration::from_secs(72 * 3600))
+        );
+        assert_eq!(parse_retention_ttl("0").unwrap(), None);
+        assert_eq!(parse_retention_ttl(" 0d ").unwrap(), None);
+        assert!(parse_retention_ttl("bogus").is_err());
+        assert!(parse_retention_ttl("").is_err());
     }
 }

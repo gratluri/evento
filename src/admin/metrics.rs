@@ -1,0 +1,604 @@
+use crate::admin::server::RunLimiter;
+use actix_web::{
+    body::MessageBody,
+    dev::{ServiceRequest, ServiceResponse},
+    middleware::Next,
+    web,
+};
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
+
+const HISTOGRAM_BUCKETS: [f64; 12] = [
+    0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0,
+];
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct RunMetricKey {
+    state: String,
+    namespace: String,
+    env: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct StepMetricKey {
+    protocol: String,
+    status: String,
+    namespace: String,
+    step: String,
+    env: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct StepDurationKey {
+    protocol: String,
+    namespace: String,
+    step: String,
+    env: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct HttpMetricKey {
+    route: String,
+    status: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct ScheduledRunKey {
+    target_type: String,
+    outcome: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct SuiteRunMetricKey {
+    suite: String,
+    state: String,
+}
+
+#[derive(Debug, Clone)]
+struct HistogramState {
+    bucket_counts: [u64; HISTOGRAM_BUCKETS.len()],
+    count: u64,
+    sum: f64,
+}
+
+impl Default for HistogramState {
+    fn default() -> Self {
+        Self {
+            bucket_counts: [0; HISTOGRAM_BUCKETS.len()],
+            count: 0,
+            sum: 0.0,
+        }
+    }
+}
+
+impl HistogramState {
+    fn observe(&mut self, value_secs: f64) {
+        let clamped = if value_secs.is_finite() && value_secs >= 0.0 {
+            value_secs
+        } else {
+            0.0
+        };
+        for (idx, bound) in HISTOGRAM_BUCKETS.iter().enumerate() {
+            if clamped <= *bound {
+                self.bucket_counts[idx] += 1;
+            }
+        }
+        self.count += 1;
+        self.sum += clamped;
+    }
+}
+
+/// Prometheus `0.0.4` metrics registry with bounded label cardinality (no `run_id` labels).
+#[derive(Debug, Default)]
+pub struct PrometheusMetrics {
+    runs_total: RwLock<BTreeMap<RunMetricKey, u64>>,
+    steps_total: RwLock<BTreeMap<StepMetricKey, u64>>,
+    step_duration_seconds: RwLock<BTreeMap<StepDurationKey, HistogramState>>,
+    http_requests_total: RwLock<BTreeMap<HttpMetricKey, u64>>,
+    sled_runs_stored: AtomicU64,
+    retention_pruned_runs_total: AtomicU64,
+    test_cases_total: RwLock<BTreeMap<String, u64>>,
+    suites_total: AtomicU64,
+    schedules_enabled: AtomicU64,
+    scheduled_runs_total: RwLock<BTreeMap<ScheduledRunKey, u64>>,
+    suite_runs_total: RwLock<BTreeMap<SuiteRunMetricKey, u64>>,
+    process_cpu_percent_bits: AtomicU64,
+    process_memory_used_bytes: AtomicU64,
+    process_memory_total_bytes: AtomicU64,
+}
+
+impl PrometheusMetrics {
+    /// Creates an empty Prometheus metrics registry.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Increments `evento_runs_total{state,namespace,env}`.
+    pub fn record_run(&self, state: &str, namespace: &str, env: &str) {
+        let key = RunMetricKey {
+            state: state.to_string(),
+            namespace: namespace.to_string(),
+            env: env.to_string(),
+        };
+        let mut guard = self.runs_total.write().unwrap_or_else(|e| e.into_inner());
+        *guard.entry(key).or_insert(0) += 1;
+    }
+
+    /// Increments `evento_steps_total{protocol,status,namespace,step,env}` and observes step latency.
+    pub fn record_step(
+        &self,
+        protocol: &str,
+        status: &str,
+        namespace: &str,
+        step: &str,
+        env: &str,
+        duration_secs: f64,
+    ) {
+        let step_key = StepMetricKey {
+            protocol: protocol.to_string(),
+            status: status.to_string(),
+            namespace: namespace.to_string(),
+            step: step.to_string(),
+            env: env.to_string(),
+        };
+        {
+            let mut guard = self.steps_total.write().unwrap_or_else(|e| e.into_inner());
+            *guard.entry(step_key).or_insert(0) += 1;
+        }
+        let hist_key = StepDurationKey {
+            protocol: protocol.to_string(),
+            namespace: namespace.to_string(),
+            step: step.to_string(),
+            env: env.to_string(),
+        };
+        let mut hguard = self
+            .step_duration_seconds
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        hguard.entry(hist_key).or_default().observe(duration_secs);
+    }
+
+    /// Increments `evento_http_requests_total{route,status}` using a normalized route pattern.
+    pub fn record_http_request(&self, route: &str, status: u16) {
+        let key = HttpMetricKey {
+            route: route.to_string(),
+            status: status.to_string(),
+        };
+        let mut guard = self
+            .http_requests_total
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard.entry(key).or_insert(0) += 1;
+    }
+
+    /// Adds pruned run count to `evento_retention_pruned_runs_total`.
+    pub fn add_retention_pruned(&self, count: u64) {
+        if count > 0 {
+            self.retention_pruned_runs_total
+                .fetch_add(count, Ordering::Relaxed);
+        }
+    }
+
+    /// Sets `evento_sled_runs_stored`.
+    pub fn set_sled_runs_stored(&self, count: u64) {
+        self.sled_runs_stored.store(count, Ordering::Relaxed);
+    }
+
+    /// Updates `evento_test_cases_total`, `evento_suites_total`, and `evento_schedules_enabled`.
+    pub fn set_testcase_inventory(&self, summary: &crate::testcases::store::TestCaseCountsSummary) {
+        {
+            let mut guard = self
+                .test_cases_total
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            *guard = summary.test_cases_by_status.clone();
+        }
+        self.suites_total
+            .store(summary.suites_total, Ordering::Relaxed);
+        self.schedules_enabled
+            .store(summary.schedules_enabled, Ordering::Relaxed);
+    }
+
+    /// Increments `evento_scheduled_runs_total{target_type,outcome}`.
+    pub fn record_scheduled_run(&self, target_type: &str, outcome: &str) {
+        let key = ScheduledRunKey {
+            target_type: target_type.to_string(),
+            outcome: outcome.to_string(),
+        };
+        let mut guard = self
+            .scheduled_runs_total
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard.entry(key).or_insert(0) += 1;
+    }
+
+    /// Increments `evento_suite_runs_total{suite,state}`.
+    pub fn record_suite_run(&self, suite: &str, state: &str) {
+        let key = SuiteRunMetricKey {
+            suite: suite.to_string(),
+            state: state.to_string(),
+        };
+        let mut guard = self
+            .suite_runs_total
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard.entry(key).or_insert(0) += 1;
+    }
+
+    /// Updates `evento_process_*` resource gauges from the background `sysinfo` sampler.
+    pub fn set_process_resources(&self, cpu_percent: f64, mem_used: u64, mem_total: u64) {
+        let clean_cpu = if cpu_percent.is_finite() {
+            cpu_percent
+        } else {
+            0.0
+        };
+        self.process_cpu_percent_bits
+            .store(clean_cpu.to_bits(), Ordering::Relaxed);
+        self.process_memory_used_bytes
+            .store(mem_used, Ordering::Relaxed);
+        self.process_memory_total_bytes
+            .store(mem_total, Ordering::Relaxed);
+    }
+
+    /// Renders all metrics in Prometheus text exposition format (`0.0.4`).
+    #[must_use]
+    pub fn render(&self, limiter: &RunLimiter) -> String {
+        let mut out = String::with_capacity(2048);
+
+        let active_runs = limiter.active_runs.load(Ordering::Relaxed);
+        let active_vus = limiter.active_vus.load(Ordering::Relaxed);
+        write_gauge(
+            &mut out,
+            "evento_active_runs",
+            "Current number of active test runs",
+            active_runs,
+        );
+        write_gauge(
+            &mut out,
+            "evento_active_vus",
+            "Current number of active Virtual Users",
+            active_vus,
+        );
+        write_gauge(
+            &mut out,
+            "evento_max_concurrent_runs",
+            "Configured maximum concurrent test runs",
+            limiter.max_concurrent_runs,
+        );
+        write_gauge(
+            &mut out,
+            "evento_max_active_vus",
+            "Configured maximum concurrent active Virtual Users",
+            limiter.max_active_vus,
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP evento_runs_total Total finished test runs by state, namespace, and env"
+        );
+        let _ = writeln!(out, "# TYPE evento_runs_total counter");
+        for (k, v) in self
+            .runs_total
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+        {
+            let _ = writeln!(
+                out,
+                "evento_runs_total{{state=\"{}\",namespace=\"{}\",env=\"{}\"}} {}",
+                escape_label_value(&k.state),
+                escape_label_value(&k.namespace),
+                escape_label_value(&k.env),
+                v
+            );
+        }
+
+        let _ = writeln!(
+            out,
+            "# HELP evento_steps_total Total executed steps by protocol, status, namespace, step, and env"
+        );
+        let _ = writeln!(out, "# TYPE evento_steps_total counter");
+        for (k, v) in self
+            .steps_total
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+        {
+            let _ = writeln!(
+                out,
+                "evento_steps_total{{protocol=\"{}\",status=\"{}\",namespace=\"{}\",step=\"{}\",env=\"{}\"}} {}",
+                escape_label_value(&k.protocol),
+                escape_label_value(&k.status),
+                escape_label_value(&k.namespace),
+                escape_label_value(&k.step),
+                escape_label_value(&k.env),
+                v
+            );
+        }
+
+        let _ = writeln!(
+            out,
+            "# HELP evento_step_duration_seconds Step execution latency distribution in seconds"
+        );
+        let _ = writeln!(out, "# TYPE evento_step_duration_seconds histogram");
+        for (k, hist) in self
+            .step_duration_seconds
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+        {
+            let proto = escape_label_value(&k.protocol);
+            let ns = escape_label_value(&k.namespace);
+            let step = escape_label_value(&k.step);
+            let env = escape_label_value(&k.env);
+            for (idx, bound) in HISTOGRAM_BUCKETS.iter().enumerate() {
+                let _ = writeln!(
+                    out,
+                    "evento_step_duration_seconds_bucket{{protocol=\"{proto}\",namespace=\"{ns}\",step=\"{step}\",env=\"{env}\",le=\"{bound}\"}} {}",
+                    hist.bucket_counts[idx]
+                );
+            }
+            let _ = writeln!(
+                out,
+                "evento_step_duration_seconds_bucket{{protocol=\"{proto}\",namespace=\"{ns}\",step=\"{step}\",env=\"{env}\",le=\"+Inf\"}} {}",
+                hist.count
+            );
+            let _ = writeln!(
+                out,
+                "evento_step_duration_seconds_sum{{protocol=\"{proto}\",namespace=\"{ns}\",step=\"{step}\",env=\"{env}\"}} {:.6}",
+                hist.sum
+            );
+            let _ = writeln!(
+                out,
+                "evento_step_duration_seconds_count{{protocol=\"{proto}\",namespace=\"{ns}\",step=\"{step}\",env=\"{env}\"}} {}",
+                hist.count
+            );
+        }
+
+        let _ = writeln!(
+            out,
+            "# HELP evento_http_requests_total Total HTTP requests handled by the Evento admin server"
+        );
+        let _ = writeln!(out, "# TYPE evento_http_requests_total counter");
+        for (k, v) in self
+            .http_requests_total
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+        {
+            let _ = writeln!(
+                out,
+                "evento_http_requests_total{{route=\"{}\",status=\"{}\"}} {}",
+                escape_label_value(&k.route),
+                escape_label_value(&k.status),
+                v
+            );
+        }
+
+        write_gauge(
+            &mut out,
+            "evento_sled_runs_stored",
+            "Number of test runs currently stored in Sled",
+            self.sled_runs_stored.load(Ordering::Relaxed),
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP evento_retention_pruned_runs_total Total runs removed by Sled retention pruning"
+        );
+        let _ = writeln!(out, "# TYPE evento_retention_pruned_runs_total counter");
+        let _ = writeln!(
+            out,
+            "evento_retention_pruned_runs_total {}",
+            self.retention_pruned_runs_total.load(Ordering::Relaxed)
+        );
+
+        let cpu_pct = f64::from_bits(self.process_cpu_percent_bits.load(Ordering::Relaxed));
+        let _ = writeln!(
+            out,
+            "# HELP evento_process_cpu_percent Latest sampled evento process CPU usage percentage"
+        );
+        let _ = writeln!(out, "# TYPE evento_process_cpu_percent gauge");
+        let _ = writeln!(out, "evento_process_cpu_percent {:.4}", cpu_pct);
+
+        write_gauge(
+            &mut out,
+            "evento_process_memory_used_bytes",
+            "Latest sampled evento process resident memory (RSS) in bytes",
+            self.process_memory_used_bytes.load(Ordering::Relaxed),
+        );
+        write_gauge(
+            &mut out,
+            "evento_process_memory_total_bytes",
+            "Latest sampled total system memory in bytes",
+            self.process_memory_total_bytes.load(Ordering::Relaxed),
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP evento_test_cases_total Number of managed test cases by status"
+        );
+        let _ = writeln!(out, "# TYPE evento_test_cases_total gauge");
+        for (status, count) in self
+            .test_cases_total
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+        {
+            let _ = writeln!(
+                out,
+                "evento_test_cases_total{{status=\"{}\"}} {}",
+                escape_label_value(status),
+                count
+            );
+        }
+
+        write_gauge(
+            &mut out,
+            "evento_suites_total",
+            "Number of configured test suites",
+            self.suites_total.load(Ordering::Relaxed),
+        );
+        write_gauge(
+            &mut out,
+            "evento_schedules_enabled",
+            "Number of currently enabled execution schedules",
+            self.schedules_enabled.load(Ordering::Relaxed),
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP evento_scheduled_runs_total Total scheduler evaluation outcomes by target type and outcome"
+        );
+        let _ = writeln!(out, "# TYPE evento_scheduled_runs_total counter");
+        for (k, v) in self
+            .scheduled_runs_total
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+        {
+            let _ = writeln!(
+                out,
+                "evento_scheduled_runs_total{{target_type=\"{}\",outcome=\"{}\"}} {}",
+                escape_label_value(&k.target_type),
+                escape_label_value(&k.outcome),
+                v
+            );
+        }
+
+        let _ = writeln!(
+            out,
+            "# HELP evento_suite_runs_total Total finished suite runs by suite name and state"
+        );
+        let _ = writeln!(out, "# TYPE evento_suite_runs_total counter");
+        for (k, v) in self
+            .suite_runs_total
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+        {
+            let _ = writeln!(
+                out,
+                "evento_suite_runs_total{{suite=\"{}\",state=\"{}\"}} {}",
+                escape_label_value(&k.suite),
+                escape_label_value(&k.state),
+                v
+            );
+        }
+
+        out
+    }
+}
+
+fn write_gauge(out: &mut String, name: &str, help: &str, value: impl std::fmt::Display) {
+    let _ = writeln!(out, "# HELP {name} {help}");
+    let _ = writeln!(out, "# TYPE {name} gauge");
+    let _ = writeln!(out, "{name} {value}");
+}
+
+/// Escapes Prometheus label values according to the `0.0.4` text exposition format.
+#[must_use]
+pub fn escape_label_value(raw: &str) -> String {
+    let mut escaped = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' => escaped.push_str("\\\\"),
+            '"' => escaped.push_str("\\\""),
+            '\n' => escaped.push_str("\\n"),
+            other => escaped.push(other),
+        }
+    }
+    escaped
+}
+
+/// Actix-web middleware recording normalized HTTP route counts into [`PrometheusMetrics`].
+pub async fn http_metrics_middleware(
+    req: ServiceRequest,
+    next: Next<impl MessageBody + 'static>,
+) -> actix_web::Result<ServiceResponse<impl MessageBody>> {
+    let prom_opt = req
+        .app_data::<web::Data<crate::admin::server::AppState>>()
+        .map(|s| Arc::clone(&s.prometheus));
+    let res = next.call(req).await?;
+    if let Some(prom) = prom_opt {
+        let route = res
+            .request()
+            .match_pattern()
+            .unwrap_or_else(|| "/unmatched".to_string());
+        prom.record_http_request(&route, res.status().as_u16());
+    }
+    Ok(res)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_escape_label_value() {
+        assert_eq!(escape_label_value("a\\b\"c\nd"), "a\\\\b\\\"c\\nd");
+    }
+
+    #[test]
+    fn test_prometheus_exposition_buckets_labels_and_cardinality() {
+        let prom = PrometheusMetrics::new();
+        let limiter = RunLimiter::new(10, 500);
+
+        prom.record_run("completed", "orders/\"read\"\nfast", "dev");
+        prom.record_step(
+            "http",
+            "success",
+            "orders/\"read\"\nfast",
+            "get\"order\nstep",
+            "dev",
+            0.008,
+        );
+        prom.record_step(
+            "http",
+            "failed",
+            "orders/\"read\"\nfast",
+            "get\"order\nstep",
+            "dev",
+            0.120,
+        );
+        prom.record_http_request("/api/v1/tests/runs/{run_id}", 200);
+        prom.add_retention_pruned(3);
+        prom.set_sled_runs_stored(7);
+        prom.set_process_resources(12.5, 1024, 4096);
+
+        let body = prom.render(&limiter);
+        assert!(body.contains("# TYPE evento_runs_total counter"));
+        assert!(body.contains("evento_max_concurrent_runs 10"));
+        assert!(body.contains("evento_max_active_vus 500"));
+        assert!(body.contains(
+            "evento_runs_total{state=\"completed\",namespace=\"orders/\\\"read\\\"\\nfast\",env=\"dev\"} 1"
+        ));
+        assert!(body.contains(
+            "evento_steps_total{protocol=\"http\",status=\"success\",namespace=\"orders/\\\"read\\\"\\nfast\",step=\"get\\\"order\\nstep\",env=\"dev\"} 1"
+        ));
+        assert!(body.contains(
+            "evento_steps_total{protocol=\"http\",status=\"failed\",namespace=\"orders/\\\"read\\\"\\nfast\",step=\"get\\\"order\\nstep\",env=\"dev\"} 1"
+        ));
+        // 0.008 falls into le=0.01..+Inf (count=1); 0.120 falls into le=0.25..+Inf (total count=2)
+        assert!(body.contains("le=\"0.005\"} 0"));
+        assert!(body.contains("le=\"0.01\"} 1"));
+        assert!(body.contains("le=\"0.25\"} 2"));
+        assert!(body.contains("le=\"+Inf\"} 2"));
+        assert!(body.contains(
+            "evento_step_duration_seconds_count{protocol=\"http\",namespace=\"orders/\\\"read\\\"\\nfast\",step=\"get\\\"order\\nstep\",env=\"dev\"} 2"
+        ));
+        assert!(body.contains(
+            "evento_http_requests_total{route=\"/api/v1/tests/runs/{run_id}\",status=\"200\"} 1"
+        ));
+        assert!(body.contains("evento_sled_runs_stored 7"));
+        assert!(body.contains("evento_retention_pruned_runs_total 3"));
+        assert!(body.contains("evento_process_cpu_percent 12.5000"));
+        assert!(
+            !body.contains("run_id="),
+            "run_id must never appear as a metric label"
+        );
+    }
+}

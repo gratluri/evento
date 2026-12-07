@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   ChevronLeft,
   ChevronRight,
+  FileCode2,
   Menu,
   Moon,
   RefreshCw,
@@ -23,7 +24,7 @@ import { Switch } from '@/components/ui/switch';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { cn } from '@/lib/utils';
 
-export type ActiveTab = 'dashboard' | 'runs' | 'profiles';
+export type ActiveTab = 'dashboard' | 'runs' | 'testcases' | 'profiles';
 
 interface AppShellProps {
   activeTab: ActiveTab;
@@ -82,6 +83,7 @@ export function AppShell({
   }> = [
     { id: 'dashboard', label: 'Dashboard', icon: AdminApiIcon },
     { id: 'runs', label: 'Test Runs', icon: ControlFlowDagIcon },
+    { id: 'testcases', label: 'Test Cases', icon: FileCode2 },
     { id: 'profiles', label: 'Profiles', icon: ShieldCheck },
   ];
 

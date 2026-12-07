@@ -91,6 +91,14 @@ evento-client list --server http://localhost:8080
 evento-client status --server http://localhost:8080 --run-id <RUN_ID>
 ```
 
+#### Prometheus `/metrics` & Grafana Observability
+
+`evento server` exposes Prometheus `0.0.4` telemetry at `GET http://localhost:8080/metrics`, updated live as each Virtual User step completes (including `evento_process_cpu_percent`, `evento_process_memory_used_bytes` RSS, `evento_runs_total`, `evento_steps_total`, and `evento_step_duration_seconds` labeled by `protocol`, `namespace`, `step`, and `env` without unbounded `run_id` cardinality). Query moving p95 latency per test case in Grafana:
+
+```promql
+histogram_quantile(0.95, sum by (le, namespace) (rate(evento_step_duration_seconds_bucket[1m])))
+```
+
 ### 3. Connect an AI Agent via MCP
 
 #### Stdio Transport (Claude Code / Cursor / Antigravity)
@@ -126,6 +134,22 @@ Available MCP tools:
 - `get_run_results` — Fetches step results and summary for a `run_id`.
 - `list_runs` — Lists stored runs and their states.
 - `cancel_run` — Cancels an active run.
+- `create_test_case`, `update_test_case`, `get_test_case`, `list_test_cases`, `delete_test_case`, `run_test_case` — Manage versioned test cases (`draft`/`active`/`archived`), tags, and `story_ref` metadata.
+- `create_suite`, `list_suites`, `run_suite`, `schedule_test_case`, `update_schedule`, `verify_story_tests` — Group suites (`fail_fast`, `concurrency`), create/modify cron and one-time schedules, and gate story acceptance criteria.
+
+### 4. Managed Test Cases, Suites & Schedules (`evento testcases` / `suites` / `schedules`)
+
+```bash
+# Import a folder of YAML plans into managed Sled storage
+evento testcases --server http://localhost:8080 import cookbook/recipes/04_mocking_chaos --tag smoke --upsert
+
+# Create and run a suite with concurrency and fail-fast options
+evento suites --server http://localhost:8080 create --name smoke-gate --tag smoke --concurrency 4
+evento suites --server http://localhost:8080 run <SUITE_ID> --wait
+
+# Schedule recurring cron (with IANA timezone) or one-time execution
+evento schedules --server http://localhost:8080 create --name nightly-smoke --suite-id <SUITE_ID> --cron "0 2 * * *" --timezone America/Chicago
+```
 
 ## Supported Protocols
 

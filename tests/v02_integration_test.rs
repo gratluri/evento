@@ -259,9 +259,13 @@ async fn test_mcp_backend_full_agent_workflow() {
     let (store, _tmp) = make_temp_store();
     let backend = McpBackend::Embedded {
         profiles: Arc::new(evento::profiles::SledProfileStore::new(store.clone()).unwrap()),
+        testcases: Arc::new(evento::testcases::store::SledTestCaseStore::new(
+            store.clone(),
+        )),
         sled: store,
         postgres: Arc::new(RwLock::new(None)),
         limiter: Arc::new(RunLimiter::new(4, 50)),
+        prometheus: None,
     };
 
     // 1. Spec & templates
@@ -3783,8 +3787,12 @@ scenario:
     let backend = McpBackend::Embedded {
         sled: store.clone(),
         profiles: Arc::new(evento::profiles::SledProfileStore::new(store.clone()).unwrap()),
+        testcases: Arc::new(evento::testcases::store::SledTestCaseStore::new(
+            store.clone(),
+        )),
         postgres: Arc::new(RwLock::new(None)),
         limiter: Arc::new(RunLimiter::new(10, 100)),
+        prometheus: None,
     };
     let run_args: std::collections::HashMap<String, Value> = [(
         "yaml_content".to_string(),
@@ -4919,9 +4927,13 @@ scenario:
     let (store_mcp, _tmp_mcp) = make_temp_store();
     let backend = McpBackend::Embedded {
         profiles: Arc::new(evento::profiles::SledProfileStore::new(store_mcp.clone()).unwrap()),
+        testcases: Arc::new(evento::testcases::store::SledTestCaseStore::new(
+            store_mcp.clone(),
+        )),
         sled: store_mcp,
         postgres: Arc::new(RwLock::new(None)),
         limiter: Arc::new(RunLimiter::new(10, 100)),
+        prometheus: None,
     };
     let permissive_yaml = r#"
 test: mcp.strict_override

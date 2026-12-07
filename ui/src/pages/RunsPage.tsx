@@ -10,6 +10,7 @@ import {
 } from 'lucide-react';
 import { replayRun } from '@/api/client';
 import type { BatchReplayItemResult, RunDetail } from '@/api/types';
+import type { ActiveTab } from '@/components/AppShell';
 import { ReplayTrafficIcon } from '@/components/icons/evento-icons';
 import { ReplayDialog } from '@/components/ReplayDialog';
 import { RunInspector } from '@/components/RunInspector';
@@ -53,6 +54,7 @@ interface RunsPageProps {
   selectedRunId: string | null;
   onSelectRun: (runId: string | null) => void;
   onRefreshRuns: () => void;
+  onNavigateTab?: (tab: ActiveTab) => void;
 }
 
 export function RunsPage({
@@ -62,6 +64,7 @@ export function RunsPage({
   selectedRunId,
   onSelectRun,
   onRefreshRuns,
+  onNavigateTab,
 }: RunsPageProps) {
   const [searchQuery, setSearchQuery] = React.useState('');
   const [namespaceFilter, setNamespaceFilter] = React.useState('all');
@@ -569,6 +572,7 @@ export function RunsPage({
               onQuickReplay={(r) => void handleQuickReplay(r)}
               isQuickReplaying={replayingIds.has(selectedRun.run_id)}
               onOpenReplayOverrides={(r) => openReplayForRuns([r])}
+              onNavigateTab={onNavigateTab}
             />
           </div>
         )}

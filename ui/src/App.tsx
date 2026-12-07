@@ -13,6 +13,7 @@ import { AppShell, type ActiveTab } from '@/components/AppShell';
 import { DashboardPage } from '@/pages/DashboardPage';
 import { ProfilesPage } from '@/pages/ProfilesPage';
 import { RunsPage } from '@/pages/RunsPage';
+import { TestCasesPage } from '@/pages/TestCasesPage';
 
 interface RouteState {
   tab: ActiveTab;
@@ -23,6 +24,9 @@ function parseLocationRoute(): RouteState {
   const path = window.location.pathname;
   if (path === '/profiles') {
     return { tab: 'profiles', runId: null };
+  }
+  if (path === '/testcases') {
+    return { tab: 'testcases', runId: null };
   }
   if (path === '/runs') {
     return { tab: 'runs', runId: null };
@@ -36,6 +40,7 @@ function parseLocationRoute(): RouteState {
 
 function buildRoutePath(tab: ActiveTab, runId: string | null): string {
   if (tab === 'dashboard') return '/';
+  if (tab === 'testcases') return '/testcases';
   if (tab === 'profiles') return '/profiles';
   if (runId) return `/runs/${encodeURIComponent(runId)}`;
   return '/runs';
@@ -220,6 +225,8 @@ export function App() {
           onInspectRun={handleInspectRunFromDashboard}
           onViewAllRuns={() => handleSelectTab('runs')}
         />
+      ) : activeTab === 'testcases' ? (
+        <TestCasesPage onInspectRun={handleInspectRunFromDashboard} />
       ) : activeTab === 'profiles' ? (
         <ProfilesPage />
       ) : (
@@ -230,6 +237,7 @@ export function App() {
           selectedRunId={selectedRunId}
           onSelectRun={(id) => navigate('runs', id)}
           onRefreshRuns={() => void loadRuns()}
+          onNavigateTab={handleSelectTab}
         />
       )}
     </AppShell>

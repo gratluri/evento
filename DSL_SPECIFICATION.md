@@ -1129,10 +1129,17 @@ A core tenet of eDSL is production-grade observability baked in from day one. Te
 ### 10.1 Built-in Metrics
 
 The execution engine MUST automatically track standard technical telemetry without explicit configuration:
-*   `latency`: p50, p90, p95, p99 per step and scenario.
-*   `throughput`: requests/messages per second.
-*   `error_rate`: percentage of failed steps.
+*   `latency`: p50, p90, p95, p99 per step and scenario (persisted in `RunSummary` and streamed live to Prometheus via `evento_step_duration_seconds`).
+*   `throughput`: requests/messages per second (`RunSummary.throughput_steps_per_sec` and `rate(evento_steps_total[...])`).
+*   `error_rate`: percentage of failed steps (`RunSummary` and `status="failed"` on `evento_steps_total`).
 *   `protocol_specific`: e.g., Kafka consumer lag, DB connection pool usage.
+
+When running `evento server`, `GET /metrics` exposes live Prometheus `0.0.4` text exposition metrics with bounded label cardinality (`run_id` is never emitted as a label; loops use the static YAML `step` name rather than per-iteration task IDs):
+*   **Run & VU Concurrency Gauges:** `evento_active_runs`, `evento_active_vus`, `evento_max_concurrent_runs`, `evento_max_active_vus`.
+*   **Test Lifecycle Counters:** `evento_runs_total{state,namespace,env}` (where `namespace` is derived from `test` by replacing `.` with `/`).
+*   **Live Per-Step Counters & Histograms:** Recorded immediately as each VU finishes a step (`evento_steps_total{protocol,status,namespace,step,env}` and `evento_step_duration_seconds_{bucket,sum,count}{protocol,namespace,step,env}`), enabling real-time moving quantile graphs in Grafana during load tests.
+*   **Admin HTTP, Storage & Process Telemetry:** `evento_http_requests_total{route,status}`, `evento_sled_runs_stored`, `evento_retention_pruned_runs_total`, `evento_process_cpu_percent`, `evento_process_memory_used_bytes` (process RSS), and `evento_process_memory_total_bytes` (host RAM).
+*   **Managed Test Cases, Suites & Scheduler Telemetry:** `evento_test_cases_total{status}`, `evento_suites_total`, `evento_schedules_enabled`, `evento_scheduled_runs_total{target_type,outcome}`, and `evento_suite_runs_total{suite,state}`.
 
 ### 10.2 Custom Business Metrics (`track_metric`)
 
@@ -1152,9 +1159,10 @@ track_metric:
 
 ### 10.3 Metric Exporting
 
-All collected metrics (built-in and custom) can be forwarded to external systems via the `outputs` top-level array.
+`evento server` provides pull-based Prometheus scraping on `GET /metrics` today (see §10.1). Forwarding collected metrics to external push endpoints via the `outputs` top-level array is **[PLANNED / NOT YET IMPLEMENTED]**:
 
 ```yaml
+# [PLANNED / NOT YET IMPLEMENTED]
 outputs:
   - format: prometheus
     endpoint: http://prometheus:9090

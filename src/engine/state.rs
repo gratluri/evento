@@ -94,6 +94,14 @@ pub struct PlanMetadata {
     pub description: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replayed_from_run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_case_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_case_version: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suite_run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule_id: Option<String>,
 }
 
 /// A single execution unit within the plan (a flattened DAG node)

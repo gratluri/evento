@@ -31,6 +31,10 @@ export interface PlanMetadata {
   submitted_at: string;
   description?: string | null;
   replayed_from_run_id?: string | null;
+  test_case_id?: string | null;
+  test_case_version?: number | null;
+  suite_run_id?: string | null;
+  schedule_id?: string | null;
 }
 
 export interface ExecutionConfig {
@@ -226,6 +230,10 @@ export interface RunDetail {
   vu_stats?: VuStats[];
   business_rules?: BusinessRuleResult[];
   replayed_from_run_id?: string | null;
+  test_case_id?: string | null;
+  test_case_version?: number | null;
+  suite_run_id?: string | null;
+  schedule_id?: string | null;
   replayable?: boolean;
 }
 
@@ -406,4 +414,120 @@ export interface ConnectionProfileView {
   topic?: string | null;
   nodes?: string[] | null;
   keyspace?: string | null;
+}
+
+export type TestCaseStatus = 'draft' | 'active' | 'archived';
+
+export interface TestCaseRecord {
+  id: string;
+  namespace: string;
+  name: string;
+  description?: string | null;
+  yaml_content: string;
+  status: TestCaseStatus;
+  env?: string | null;
+  tags: string[];
+  owner?: string | null;
+  story_ref?: string | null;
+  version: number;
+  created_at: string;
+  updated_at: string;
+  last_run_id?: string | null;
+  last_run_state?: string | null;
+  last_run_at?: string | null;
+}
+
+export interface TestCaseVersion {
+  test_case_id: string;
+  version: number;
+  yaml_content: string;
+  status: TestCaseStatus;
+  env?: string | null;
+  tags: string[];
+  description?: string | null;
+  change_note?: string | null;
+  updated_by?: string | null;
+  created_at: string;
+}
+
+export interface SuiteRecord {
+  id: string;
+  name: string;
+  description?: string | null;
+  test_case_ids: string[];
+  tag_filter?: string[] | null;
+  env?: string | null;
+  concurrency: number;
+  fail_fast: boolean;
+  owner?: string | null;
+  created_at: string;
+  updated_at: string;
+  last_suite_run_id?: string | null;
+  last_suite_run_state?: string | null;
+}
+
+export type SuiteRunState = 'running' | 'passed' | 'failed' | 'cancelled';
+
+export interface SuiteRunMember {
+  test_case_id: string;
+  test_case_version: number;
+  namespace: string;
+  run_id?: string | null;
+  state: string;
+  error?: string | null;
+  elapsed_ms?: number | null;
+}
+
+export interface SuiteRunRecord {
+  suite_run_id: string;
+  suite_id?: string | null;
+  suite_name: string;
+  env?: string | null;
+  schedule_id?: string | null;
+  state: SuiteRunState;
+  fail_fast: boolean;
+  concurrency: number;
+  total: number;
+  passed: number;
+  failed: number;
+  skipped: number;
+  members: SuiteRunMember[];
+  started_at: string;
+  completed_at?: string | null;
+}
+
+export type ScheduleTarget =
+  | { type: 'test_case'; test_case_id: string }
+  | { type: 'suite'; suite_id: string };
+
+export type ScheduleKind =
+  | { type: 'once'; run_at: string }
+  | { type: 'cron'; expression: string };
+
+export interface ScheduleRecord {
+  id: string;
+  name: string;
+  target: ScheduleTarget;
+  kind: ScheduleKind;
+  timezone: string;
+  env_override?: string | null;
+  enabled: boolean;
+  next_run_at?: string | null;
+  last_run_at?: string | null;
+  last_outcome?: string | null;
+  last_run_id?: string | null;
+  last_suite_run_id?: string | null;
+  active_run_id?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ScheduleExecutionRecord {
+  exec_id: string;
+  schedule_id: string;
+  fired_at: string;
+  outcome: string;
+  run_id?: string | null;
+  suite_run_id?: string | null;
+  detail?: string | null;
 }

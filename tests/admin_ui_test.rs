@@ -1,4 +1,6 @@
-use actix_web::{App, http::StatusCode, test, web};
+use actix_web::{App, http::StatusCode, middleware::from_fn, test, web};
+use evento::admin::auth::{ServerAuthConfig, server_auth_middleware};
+use evento::admin::metrics::{PrometheusMetrics, http_metrics_middleware};
 use evento::admin::server::{
     AppState, RunLimiter, SystemMetricSnapshot, SystemStatus, configure_admin_routes,
 };
@@ -12,9 +14,10 @@ use tempfile::{TempDir, tempdir};
 use tokio::sync::RwLock;
 use tokio::time::{Duration, sleep};
 
-fn create_mock_state(
+fn create_mock_state_with_auth(
     max_concurrent_runs: usize,
     max_active_vus: u32,
+    auth: ServerAuthConfig,
 ) -> (web::Data<AppState>, TempDir) {
     let temp = tempdir().unwrap();
     let config = StorageConfig {
@@ -24,6 +27,9 @@ fn create_mock_state(
     let sled_store = Arc::new(SledStore::new(&config).unwrap());
     let profile_store =
         Arc::new(evento::profiles::SledProfileStore::new(sled_store.clone()).unwrap());
+    let testcase_store = Arc::new(evento::testcases::store::SledTestCaseStore::new(
+        sled_store.clone(),
+    ));
 
     let state = web::Data::new(AppState {
         status: Arc::new(RwLock::new(SystemStatus {
@@ -37,10 +43,26 @@ fn create_mock_state(
         metrics_history: Arc::new(RwLock::new(VecDeque::<SystemMetricSnapshot>::new())),
         sled: sled_store,
         profiles: profile_store,
+        testcases: testcase_store,
         postgres: Arc::new(RwLock::new(None)),
         limiter: Arc::new(RunLimiter::new(max_concurrent_runs, max_active_vus)),
+        auth: Arc::new(auth),
+        prometheus: Arc::new(PrometheusMetrics::new()),
+        retention_ttl: config.retention_ttl,
+        retention_max_runs: config.retention_max_runs,
     });
     (state, temp)
+}
+
+fn create_mock_state(
+    max_concurrent_runs: usize,
+    max_active_vus: u32,
+) -> (web::Data<AppState>, TempDir) {
+    create_mock_state_with_auth(
+        max_concurrent_runs,
+        max_active_vus,
+        ServerAuthConfig::disabled(),
+    )
 }
 
 #[actix_web::test]
@@ -1415,8 +1437,10 @@ async fn test_admin_api_and_mcp_profiles_crud_conflict_validate_tls_and_env_repl
     let backend = McpBackend::Embedded {
         sled: state.sled.clone(),
         profiles: state.profiles.clone(),
+        testcases: state.testcases.clone(),
         postgres: state.postgres.clone(),
         limiter: state.limiter.clone(),
+        prometheus: Some(state.prometheus.clone()),
     };
     let mcp_create: HashMap<String, Value> = [
         ("env".to_string(), Value::String("stage".to_string())),
@@ -1506,4 +1530,889 @@ async fn test_admin_api_and_mcp_profiles_crud_conflict_validate_tls_and_env_repl
 
 fn replay_resp_id(v: &Value) -> String {
     v["run_id"].as_str().unwrap().to_string()
+}
+
+fn seed_run_record(
+    sled: &SledStore,
+    run_id: &str,
+    namespace: &str,
+    env: &str,
+    state_json: &str,
+    started_at: chrono::DateTime<chrono::Utc>,
+    completed_at: Option<chrono::DateTime<chrono::Utc>>,
+) {
+    let plan_json = serde_json::json!({
+        "run_id": run_id,
+        "namespace": namespace,
+        "config": { "env": env },
+        "metadata": { "submitted_at": started_at.to_rfc3339() }
+    })
+    .to_string();
+    sled.store_run(run_id, &plan_json).unwrap();
+    sled.set_run_state(run_id, state_json).unwrap();
+    let meta_json = serde_json::json!({
+        "started_at": started_at.to_rfc3339(),
+        "completed_at": completed_at.map(|t| t.to_rfc3339()),
+        "elapsed_ms": 15
+    })
+    .to_string();
+    sled.set_run_meta(run_id, &meta_json).unwrap();
+    sled.store_run_yaml(run_id, "test: seeded.plan\n").unwrap();
+}
+
+#[actix_web::test]
+async fn test_server_auth_static_bearer_and_oidc_jwks_route_matrix() {
+    use actix_web::{HttpResponse, HttpServer, get};
+    use base64::Engine as _;
+    use chrono::Utc;
+    use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
+    use rand_core::OsRng;
+    use rsa::{RsaPrivateKey, pkcs8::EncodePrivateKey, traits::PublicKeyParts};
+    use std::net::TcpListener;
+
+    // 1. Auth disabled: all routes accessible without credentials
+    let (state_open, _tmp_open) = create_mock_state(10, 100);
+    let app_open = test::init_service(
+        App::new()
+            .app_data(state_open)
+            .wrap(from_fn(http_metrics_middleware))
+            .wrap(from_fn(server_auth_middleware))
+            .configure(configure_admin_routes),
+    )
+    .await;
+    for uri in [
+        "/health",
+        "/metrics",
+        "/",
+        "/api/status",
+        "/api/v1/tests/runs",
+    ] {
+        let resp =
+            test::call_service(&app_open, test::TestRequest::get().uri(uri).to_request()).await;
+        assert_eq!(resp.status(), StatusCode::OK, "open {uri} should be 200");
+    }
+
+    // 2. Static Bearer tokens (primary + rotated)
+    let auth_static =
+        ServerAuthConfig::from_env_and_cli(Some("tok-1, tok-2".to_string()), None, None).unwrap();
+    let (state_static, _tmp_static) = create_mock_state_with_auth(10, 100, auth_static);
+    let app_static = test::init_service(
+        App::new()
+            .app_data(state_static)
+            .wrap(from_fn(http_metrics_middleware))
+            .wrap(from_fn(server_auth_middleware))
+            .configure(configure_admin_routes),
+    )
+    .await;
+
+    // Public endpoints stay open without auth
+    for pub_uri in ["/health", "/metrics", "/"] {
+        let resp = test::call_service(
+            &app_static,
+            test::TestRequest::get().uri(pub_uri).to_request(),
+        )
+        .await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::OK,
+            "public {pub_uri} must bypass auth"
+        );
+    }
+
+    // Protected API endpoints reject missing or wrong Bearer token with 401
+    for priv_uri in ["/api/status", "/api/v1/tests/runs", "/api/v1/environments"] {
+        let unauth = test::call_service(
+            &app_static,
+            test::TestRequest::get().uri(priv_uri).to_request(),
+        )
+        .await;
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+        let bad_tok = test::call_service(
+            &app_static,
+            test::TestRequest::get()
+                .uri(priv_uri)
+                .insert_header(("Authorization", "Bearer wrong"))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(bad_tok.status(), StatusCode::UNAUTHORIZED);
+        let ok_tok2 = test::call_service(
+            &app_static,
+            test::TestRequest::get()
+                .uri(priv_uri)
+                .insert_header(("Authorization", "Bearer tok-2"))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(ok_tok2.status(), StatusCode::OK);
+    }
+
+    let prune_unauth = test::call_service(
+        &app_static,
+        test::TestRequest::post()
+            .uri("/api/v1/admin/retention/prune")
+            .to_request(),
+    )
+    .await;
+    assert_eq!(prune_unauth.status(), StatusCode::UNAUTHORIZED);
+    let prune_ok = test::call_service(
+        &app_static,
+        test::TestRequest::post()
+            .uri("/api/v1/admin/retention/prune")
+            .insert_header(("Authorization", "Bearer tok-1"))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(prune_ok.status(), StatusCode::OK);
+
+    // 3. OIDC RS256 against local mock discovery + JWKS server (valid, expired, wrong aud, rotated kid)
+    let key1 = RsaPrivateKey::new(&mut OsRng, 2048).unwrap();
+    let key2 = RsaPrivateKey::new(&mut OsRng, 2048).unwrap();
+    let make_jwk = |kid: &str, k: &RsaPrivateKey| {
+        let pk = k.to_public_key();
+        serde_json::json!({
+            "kty": "RSA",
+            "kid": kid,
+            "use": "sig",
+            "alg": "RS256",
+            "n": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(pk.n().to_bytes_be()),
+            "e": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(pk.e().to_bytes_be()),
+        })
+    };
+    let sign_jwt = |kid: &str, k: &RsaPrivateKey, iss: &str, aud: &str, exp_delta: i64| {
+        let pem = k.to_pkcs8_pem(rsa::pkcs8::LineEnding::LF).unwrap();
+        let mut hdr = Header::new(Algorithm::RS256);
+        hdr.kid = Some(kid.to_string());
+        encode(
+            &hdr,
+            &serde_json::json!({
+                "sub": "ci-bot",
+                "iss": iss,
+                "aud": aud,
+                "exp": Utc::now().timestamp() + exp_delta
+            }),
+            &EncodingKey::from_rsa_pem(pem.as_bytes()).unwrap(),
+        )
+        .unwrap()
+    };
+
+    let jwks_state = Arc::new(std::sync::RwLock::new(serde_json::json!({
+        "keys": [make_jwk("kid-1", &key1)]
+    })));
+    let jwks_srv = Arc::clone(&jwks_state);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let issuer = format!("http://127.0.0.1:{port}");
+    let jwks_uri = format!("{issuer}/jwks.json");
+
+    #[get("/.well-known/openid-configuration")]
+    async fn oidc_disc(uri: web::Data<String>) -> HttpResponse {
+        HttpResponse::Ok().json(serde_json::json!({ "jwks_uri": uri.get_ref() }))
+    }
+
+    let jwks_server = HttpServer::new(move || {
+        let st = Arc::clone(&jwks_srv);
+        App::new()
+            .app_data(web::Data::new(jwks_uri.clone()))
+            .service(oidc_disc)
+            .route(
+                "/jwks.json",
+                web::get().to(move || {
+                    let s = Arc::clone(&st);
+                    async move { HttpResponse::Ok().json(s.read().unwrap().clone()) }
+                }),
+            )
+    })
+    .workers(1)
+    .listen(listener)
+    .unwrap()
+    .run();
+    let jwks_handle = jwks_server.handle();
+    tokio::spawn(jwks_server);
+
+    let auth_oidc = ServerAuthConfig::from_env_and_cli(
+        None,
+        Some(issuer.clone()),
+        Some("evento-api".to_string()),
+    )
+    .unwrap();
+    let (state_oidc, _tmp_oidc) = create_mock_state_with_auth(10, 100, auth_oidc);
+    let app_oidc = test::init_service(
+        App::new()
+            .app_data(state_oidc)
+            .wrap(from_fn(http_metrics_middleware))
+            .wrap(from_fn(server_auth_middleware))
+            .configure(configure_admin_routes),
+    )
+    .await;
+
+    let jwt_valid = sign_jwt("kid-1", &key1, &issuer, "evento-api", 300);
+    let resp_ok = test::call_service(
+        &app_oidc,
+        test::TestRequest::get()
+            .uri("/api/v1/tests/runs")
+            .insert_header(("Authorization", format!("Bearer {jwt_valid}")))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(resp_ok.status(), StatusCode::OK);
+
+    let jwt_expired = sign_jwt("kid-1", &key1, &issuer, "evento-api", -60);
+    let resp_exp = test::call_service(
+        &app_oidc,
+        test::TestRequest::get()
+            .uri("/api/v1/tests/runs")
+            .insert_header(("Authorization", format!("Bearer {jwt_expired}")))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(resp_exp.status(), StatusCode::UNAUTHORIZED);
+
+    let jwt_bad_aud = sign_jwt("kid-1", &key1, &issuer, "wrong-aud", 300);
+    let resp_aud = test::call_service(
+        &app_oidc,
+        test::TestRequest::get()
+            .uri("/api/v1/tests/runs")
+            .insert_header(("Authorization", format!("Bearer {jwt_bad_aud}")))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(resp_aud.status(), StatusCode::UNAUTHORIZED);
+
+    // Rotate JWK to kid-2
+    *jwks_state.write().unwrap() = serde_json::json!({ "keys": [make_jwk("kid-2", &key2)] });
+    let jwt_rotated = sign_jwt("kid-2", &key2, &issuer, "evento-api", 300);
+    let resp_rot = test::call_service(
+        &app_oidc,
+        test::TestRequest::get()
+            .uri("/api/v1/tests/runs")
+            .insert_header(("Authorization", format!("Bearer {jwt_rotated}")))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(resp_rot.status(), StatusCode::OK);
+
+    jwks_handle.stop(true).await;
+}
+
+#[actix_web::test]
+async fn test_mcp_sse_auth_proxy_rejects_unauth_and_streams_valid_bearer() {
+    use evento::mcp::server::{McpBackend, McpServer, McpTransport};
+    use futures_util::StreamExt as _;
+    use std::net::TcpListener;
+
+    let (state, _tmp) = create_mock_state(4, 20);
+    let backend = McpBackend::Embedded {
+        sled: state.sled.clone(),
+        profiles: state.profiles.clone(),
+        testcases: state.testcases.clone(),
+        postgres: state.postgres.clone(),
+        limiter: state.limiter.clone(),
+        prometheus: Some(state.prometheus.clone()),
+    };
+
+    let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mcp_port = probe.local_addr().unwrap().port();
+    drop(probe);
+
+    let auth = Arc::new(
+        ServerAuthConfig::from_env_and_cli(Some("mcp-secret-tok".to_string()), None, None).unwrap(),
+    );
+    let server = McpServer::new(
+        McpTransport::Sse {
+            host: "127.0.0.1".to_string(),
+            port: mcp_port,
+        },
+        backend,
+    )
+    .with_auth(auth);
+
+    let mcp_task = tokio::spawn(async move {
+        let _ = server.start().await;
+    });
+
+    let client = evento::admin::auth::build_http_client_with_bearer(None).unwrap();
+    let sse_url = format!("http://127.0.0.1:{mcp_port}/sse");
+
+    // Wait for proxy port to accept connections
+    let mut unauth_resp = None;
+    for _ in 0..40 {
+        if let Ok(resp) = client.get(&sse_url).send().await {
+            unauth_resp = Some(resp);
+            break;
+        }
+        sleep(Duration::from_millis(25)).await;
+    }
+    let unauth_resp = unauth_resp.expect("MCP SSE auth proxy did not start in time");
+    assert_eq!(unauth_resp.status().as_u16(), 401);
+
+    let bad_msg_resp = client
+        .post(format!(
+            "http://127.0.0.1:{mcp_port}/message?sessionId=test"
+        ))
+        .header("Authorization", "Bearer wrong")
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_msg_resp.status().as_u16(), 401);
+
+    let authed_client =
+        evento::admin::auth::build_http_client_with_bearer(Some("mcp-secret-tok")).unwrap();
+    let stream_resp = authed_client.get(&sse_url).send().await.unwrap();
+    assert_eq!(stream_resp.status().as_u16(), 200);
+    let ct = stream_resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(ct.contains("text/event-stream"), "got content-type: {ct}");
+
+    let mut stream = stream_resp.bytes_stream();
+    let first_chunk = tokio::time::timeout(Duration::from_secs(3), stream.next())
+        .await
+        .expect("timed out reading first SSE event")
+        .expect("SSE stream ended early")
+        .unwrap();
+    let text = String::from_utf8_lossy(&first_chunk);
+    assert!(
+        text.contains("endpoint") && text.contains("message"),
+        "expected SSE endpoint event, got: {text}"
+    );
+
+    mcp_task.abort();
+}
+
+#[actix_web::test]
+async fn test_runs_pagination_filtering_and_backwards_compat() {
+    use chrono::Utc;
+    use evento::mcp::server::McpBackend;
+    use std::collections::HashMap;
+
+    let (state, _tmp) = create_mock_state(10, 100);
+    let now = Utc::now();
+    let sec = chrono::Duration::seconds(1);
+
+    seed_run_record(
+        &state.sled,
+        "run-1",
+        "orders/create",
+        "dev",
+        "\"Completed\"",
+        now,
+        Some(now),
+    );
+    seed_run_record(
+        &state.sled,
+        "run-2",
+        "orders/update",
+        "stage",
+        r#"{"Failed":"http 503"}"#,
+        now + sec * 10,
+        Some(now + sec * 10),
+    );
+    seed_run_record(
+        &state.sled,
+        "run-3",
+        "payments/charge",
+        "stage",
+        "\"Completed\"",
+        now + sec * 20,
+        Some(now + sec * 20),
+    );
+    seed_run_record(
+        &state.sled,
+        "run-4",
+        "orders/cancel",
+        "dev",
+        "\"Running\"",
+        now + sec * 30,
+        None,
+    );
+
+    let app = test::init_service(
+        App::new()
+            .app_data(state.clone())
+            .wrap(from_fn(http_metrics_middleware))
+            .wrap(from_fn(server_auth_middleware))
+            .configure(configure_admin_routes),
+    )
+    .await;
+
+    // Bare GET without query params stays backwards-compatible Vec<String>
+    let bare_json: Vec<String> = test::read_body_json(
+        test::call_service(
+            &app,
+            test::TestRequest::get()
+                .uri("/api/v1/tests/runs")
+                .to_request(),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(bare_json.len(), 4);
+
+    // Paginated GET sorts newest-first with limit/offset
+    let page_json: Value = test::read_body_json(
+        test::call_service(
+            &app,
+            test::TestRequest::get()
+                .uri("/api/v1/tests/runs?limit=2&offset=1")
+                .to_request(),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(page_json["total"], 4);
+    assert_eq!(page_json["limit"], 2);
+    assert_eq!(page_json["offset"], 1);
+    let items = page_json["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["run_id"], "run-3");
+    assert_eq!(items[1]["run_id"], "run-2");
+
+    // Combined namespace + state + env filtering (pass & empty non-match cases)
+    let filtered: Value = test::read_body_json(
+        test::call_service(
+            &app,
+            test::TestRequest::get()
+                .uri("/api/v1/tests/runs?namespace=orders&state=failed&env=stage")
+                .to_request(),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(filtered["total"], 1);
+    assert_eq!(filtered["items"][0]["run_id"], "run-2");
+
+    let empty_filter: Value = test::read_body_json(
+        test::call_service(
+            &app,
+            test::TestRequest::get()
+                .uri("/api/v1/tests/runs?namespace=nonexistent&offset=50")
+                .to_request(),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(empty_filter["total"], 0);
+    assert!(empty_filter["items"].as_array().unwrap().is_empty());
+
+    // MCP list_runs with pagination & filters
+    let backend = McpBackend::Embedded {
+        sled: state.sled.clone(),
+        profiles: state.profiles.clone(),
+        testcases: state.testcases.clone(),
+        postgres: state.postgres.clone(),
+        limiter: state.limiter.clone(),
+        prometheus: Some(state.prometheus.clone()),
+    };
+    let mcp_args: HashMap<String, Value> = [
+        ("state".to_string(), Value::String("active".to_string())),
+        ("limit".to_string(), serde_json::json!(10)),
+    ]
+    .into_iter()
+    .collect();
+    let mcp_res: Value =
+        serde_json::from_str(&backend.handle_tool("list_runs", &mcp_args).await).unwrap();
+    assert_eq!(mcp_res["total"], 1);
+    assert_eq!(mcp_res["items"][0]["run_id"], "run-4");
+}
+
+#[actix_web::test]
+async fn test_retention_prune_endpoint_protects_active_runs_and_profiles() {
+    use chrono::Utc;
+    use evento::profiles::AuthProfile;
+
+    let (state, _tmp) = create_mock_state(10, 100);
+    let now = Utc::now();
+    let day = chrono::Duration::days(1);
+
+    seed_run_record(
+        &state.sled,
+        "old-done",
+        "orders/read",
+        "dev",
+        "\"Completed\"",
+        now - day * 45,
+        Some(now - day * 45),
+    );
+    seed_run_record(
+        &state.sled,
+        "recent-done",
+        "orders/read",
+        "dev",
+        "\"Completed\"",
+        now - day * 2,
+        Some(now - day * 2),
+    );
+    seed_run_record(
+        &state.sled,
+        "old-running",
+        "orders/read",
+        "dev",
+        "\"Running\"",
+        now - day * 60,
+        None,
+    );
+    seed_run_record(
+        &state.sled,
+        "old-submitted",
+        "orders/read",
+        "dev",
+        "\"Submitted\"",
+        now - day * 60,
+        None,
+    );
+    state
+        .profiles
+        .create_auth(
+            Some("dev"),
+            "kept_auth",
+            AuthProfile::Bearer {
+                token: "keep-token".to_string(),
+            },
+        )
+        .unwrap();
+
+    let app = test::init_service(
+        App::new()
+            .app_data(state.clone())
+            .wrap(from_fn(http_metrics_middleware))
+            .wrap(from_fn(server_auth_middleware))
+            .configure(configure_admin_routes),
+    )
+    .await;
+
+    // Invalid JSON returns 400
+    let bad_resp = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/admin/retention/prune")
+            .set_payload("{bad-json")
+            .to_request(),
+    )
+    .await;
+    assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+
+    // Valid prune removes old-done while protecting active runs & profiles
+    let prune_resp = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/admin/retention/prune")
+            .to_request(),
+    )
+    .await;
+    assert_eq!(prune_resp.status(), StatusCode::OK);
+    let report: Value = test::read_body_json(prune_resp).await;
+    assert_eq!(report["scanned"], 4);
+    assert_eq!(report["deleted"], 1);
+    assert_eq!(report["skipped_active"], 2);
+
+    assert!(state.sled.get_run("old-done").unwrap().is_none());
+    assert!(state.sled.get_run("recent-done").unwrap().is_some());
+    assert!(state.sled.get_run("old-running").unwrap().is_some());
+    assert!(state.sled.get_run("old-submitted").unwrap().is_some());
+    assert!(
+        state
+            .profiles
+            .get_auth_masked(Some("dev"), "kept_auth")
+            .is_ok()
+    );
+}
+
+#[actix_web::test]
+async fn test_prometheus_metrics_endpoint_records_runs_steps_http_and_retention() {
+    let (state, _tmp) = create_mock_state(10, 100);
+    let app = test::init_service(
+        App::new()
+            .app_data(state.clone())
+            .wrap(from_fn(http_metrics_middleware))
+            .wrap(from_fn(server_auth_middleware))
+            .configure(configure_admin_routes),
+    )
+    .await;
+
+    let ok_yaml = r#"
+test: prom.orders.ok
+config:
+  env: dev
+  mock_strategy: required
+  virtual_users: 1
+scenario:
+  - name: step_ok
+    protocol: https
+    endpoint: /api/orders
+    mock:
+      response:
+        status: 200
+"#;
+    let run_resp = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/tests/run")
+            .set_json(serde_json::json!({ "yaml_content": ok_yaml }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(run_resp.status(), StatusCode::ACCEPTED);
+    let run_json: Value = test::read_body_json(run_resp).await;
+    let run_id = run_json["run_id"].as_str().unwrap().to_string();
+
+    for _ in 0..60 {
+        let get_r = test::call_service(
+            &app,
+            test::TestRequest::get()
+                .uri(&format!("/api/v1/tests/runs/{run_id}"))
+                .to_request(),
+        )
+        .await;
+        let body: Value = test::read_body_json(get_r).await;
+        if body["state"] == "Completed" {
+            break;
+        }
+        sleep(Duration::from_millis(25)).await;
+    }
+
+    // Trigger prune and scrape /metrics
+    let _ = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/admin/retention/prune")
+            .set_json(serde_json::json!({ "max_runs": 0 }))
+            .to_request(),
+    )
+    .await;
+
+    let metrics_resp =
+        test::call_service(&app, test::TestRequest::get().uri("/metrics").to_request()).await;
+    assert_eq!(metrics_resp.status(), StatusCode::OK);
+    let ct = metrics_resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert_eq!(ct, "text/plain; version=0.0.4; charset=utf-8");
+
+    let text = String::from_utf8(test::read_body(metrics_resp).await.to_vec()).unwrap();
+    assert!(text.contains("evento_active_runs 0"));
+    assert!(text.contains("evento_max_concurrent_runs 10"));
+    assert!(text.contains("evento_max_active_vus 100"));
+    assert!(text.contains(
+        "evento_runs_total{state=\"completed\",namespace=\"prom/orders/ok\",env=\"dev\"} 1"
+    ));
+    assert!(text.contains(
+        "evento_steps_total{protocol=\"https\",status=\"success\",namespace=\"prom/orders/ok\",step=\"step_ok\",env=\"dev\"} 1"
+    ));
+    assert!(text.contains(
+        "evento_step_duration_seconds_count{protocol=\"https\",namespace=\"prom/orders/ok\",step=\"step_ok\",env=\"dev\"} 1"
+    ));
+    assert!(
+        text.contains("evento_http_requests_total{route=\"/api/v1/tests/run\",status=\"202\"} 1")
+    );
+    assert!(text.contains("evento_retention_pruned_runs_total 1"));
+    assert!(text.contains("evento_sled_runs_stored 0"));
+    assert!(
+        !text.contains("run_id="),
+        "high-cardinality run_id must not appear in metrics"
+    );
+}
+
+#[actix_web::test]
+async fn test_prometheus_live_per_step_metrics_and_bounded_loop_labels() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let target_server = actix_web::HttpServer::new(|| {
+        App::new()
+            .route(
+                "/ok",
+                web::get().to(|| async {
+                    actix_web::HttpResponse::Ok().json(serde_json::json!({ "ok": true }))
+                }),
+            )
+            .route(
+                "/fail",
+                web::get().to(|| async {
+                    actix_web::HttpResponse::InternalServerError()
+                        .json(serde_json::json!({ "error": "boom" }))
+                }),
+            )
+    })
+    .listen(listener)
+    .unwrap()
+    .run();
+    let server_handle = target_server.handle();
+    tokio::spawn(target_server);
+
+    let (state, _temp) = create_mock_state(10, 100);
+    let app = test::init_service(
+        App::new()
+            .app_data(state.clone())
+            .wrap(from_fn(http_metrics_middleware))
+            .configure(configure_admin_routes),
+    )
+    .await;
+
+    let base = format!("http://{addr}");
+    let loop_yaml = format!(
+        r#"test: prom.live.loop_test
+config:
+  env: stage
+  mock_strategy: disabled
+  virtual_users: 1
+scenario:
+  - name: item_loop
+    loop:
+      count: 3
+    do:
+      - name: fetch_item
+        protocol: http
+        endpoint: {base}/ok
+        method: GET
+        validate:
+          - response.status == 200
+      - name: pause_between
+        delay: 350ms
+"#
+    );
+
+    let run_resp = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/tests/run")
+            .set_json(serde_json::json!({ "yaml_content": loop_yaml }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(run_resp.status(), StatusCode::ACCEPTED);
+    let run_json: Value = test::read_body_json(run_resp).await;
+    let run_id = run_json["run_id"].as_str().unwrap().to_string();
+
+    // Poll /metrics while the run is still active and verify step metrics update before completion
+    let mut saw_mid_run_step = false;
+    for _ in 0..40 {
+        let metrics_resp =
+            test::call_service(&app, test::TestRequest::get().uri("/metrics").to_request()).await;
+        let text = String::from_utf8(test::read_body(metrics_resp).await.to_vec()).unwrap();
+        if text.contains("evento_active_runs 1")
+            && (text.contains(
+                "evento_steps_total{protocol=\"http\",status=\"success\",namespace=\"prom/live/loop_test\",step=\"fetch_item\",env=\"stage\"} 1",
+            ) || text.contains(
+                "evento_steps_total{protocol=\"http\",status=\"success\",namespace=\"prom/live/loop_test\",step=\"fetch_item\",env=\"stage\"} 2",
+            ))
+        {
+            saw_mid_run_step = true;
+            break;
+        }
+        sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        saw_mid_run_step,
+        "expected fetch_item step count to stream into /metrics while run is still active"
+    );
+
+    for _ in 0..80 {
+        let get_r = test::call_service(
+            &app,
+            test::TestRequest::get()
+                .uri(&format!("/api/v1/tests/runs/{run_id}"))
+                .to_request(),
+        )
+        .await;
+        let body: Value = test::read_body_json(get_r).await;
+        if body["state"] == "Completed" {
+            break;
+        }
+        sleep(Duration::from_millis(50)).await;
+    }
+
+    // Trigger a failing HTTP step against /fail (negative path)
+    let fail_yaml = format!(
+        r#"test: prom.live.fail_test
+config:
+  env: stage
+  mock_strategy: disabled
+  virtual_users: 1
+scenario:
+  - name: fail_probe
+    protocol: http
+    endpoint: {base}/fail
+    method: GET
+"#
+    );
+    let fail_resp = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/tests/run")
+            .set_json(serde_json::json!({ "yaml_content": fail_yaml }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(fail_resp.status(), StatusCode::ACCEPTED);
+    let fail_json: Value = test::read_body_json(fail_resp).await;
+    let fail_id = fail_json["run_id"].as_str().unwrap().to_string();
+
+    let mut fail_done = false;
+    for _ in 0..80 {
+        let get_r = test::call_service(
+            &app,
+            test::TestRequest::get()
+                .uri(&format!("/api/v1/tests/runs/{fail_id}"))
+                .to_request(),
+        )
+        .await;
+        let body: Value = test::read_body_json(get_r).await;
+        if body["state"].get("Failed").is_some() {
+            fail_done = true;
+            break;
+        }
+        sleep(Duration::from_millis(25)).await;
+    }
+    assert!(fail_done, "expected fail_test run to reach Failed state");
+
+    let metrics_resp =
+        test::call_service(&app, test::TestRequest::get().uri("/metrics").to_request()).await;
+    assert_eq!(metrics_resp.status(), StatusCode::OK);
+    let text = String::from_utf8(test::read_body(metrics_resp).await.to_vec()).unwrap();
+
+    assert!(
+        text.contains(
+            "evento_steps_total{protocol=\"http\",status=\"success\",namespace=\"prom/live/loop_test\",step=\"fetch_item\",env=\"stage\"} 3"
+        ),
+        "metrics:\n{text}"
+    );
+    assert!(
+        text.contains(
+            "evento_step_duration_seconds_count{protocol=\"http\",namespace=\"prom/live/loop_test\",step=\"fetch_item\",env=\"stage\"} 3"
+        ),
+        "metrics:\n{text}"
+    );
+    assert!(
+        text.contains(
+            "evento_steps_total{protocol=\"delay\",status=\"success\",namespace=\"prom/live/loop_test\",step=\"pause_between\",env=\"stage\"} 3"
+        ),
+        "metrics:\n{text}"
+    );
+    assert!(
+        text.contains(
+            "evento_steps_total{protocol=\"http\",status=\"failed\",namespace=\"prom/live/fail_test\",step=\"fail_probe\",env=\"stage\"} 1"
+        ),
+        "metrics:\n{text}"
+    );
+    assert!(
+        text.contains(
+            "evento_runs_total{state=\"failed\",namespace=\"prom/live/fail_test\",env=\"stage\"} 1"
+        ),
+        "metrics:\n{text}"
+    );
+    assert!(
+        !text.contains("_iter_"),
+        "dynamic loop task_id suffixes must never leak into step labels"
+    );
+    assert!(
+        !text.contains("run_id="),
+        "high-cardinality run_id must never appear in metrics"
+    );
+
+    server_handle.stop(true).await;
 }

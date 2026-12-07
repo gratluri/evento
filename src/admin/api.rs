@@ -248,11 +248,13 @@ async fn submit_run(data: web::Data<AppState>, req: web::Json<RunRequest>) -> im
     // 5. Spawn background manager holding the RAII RunPermit
     let sled_clone = data.sled.clone();
     let pg_opt = data.postgres.read().await.clone();
+    let prom_clone = data.prometheus.clone();
     let run_id_clone = run_id.clone();
     task::spawn(async move {
         let _permit = permit;
         let manager = RunManager::with_postgres(exec_plan, sled_clone, pg_opt)
-            .with_profiles(profile_registry);
+            .with_profiles(profile_registry)
+            .with_prometheus(prom_clone);
         if let Err(e) = manager.execute().await {
             error!(run_id = %run_id_clone, error = %format!("{e:#}"), "run manager failed");
         }
@@ -265,11 +267,106 @@ async fn submit_run(data: web::Data<AppState>, req: web::Json<RunRequest>) -> im
     })
 }
 
+#[derive(Debug, Deserialize, Default)]
+struct ListRunsQuery {
+    #[serde(default)]
+    limit: Option<usize>,
+    #[serde(default)]
+    offset: Option<usize>,
+    #[serde(default)]
+    namespace: Option<String>,
+    #[serde(default)]
+    state: Option<String>,
+    #[serde(default)]
+    env: Option<String>,
+    #[serde(default)]
+    test_case_id: Option<String>,
+    #[serde(default)]
+    suite_run_id: Option<String>,
+    #[serde(default)]
+    schedule_id: Option<String>,
+}
+
 #[get("/api/v1/tests/runs")]
-async fn list_runs(data: web::Data<AppState>) -> impl Responder {
-    match data.sled.list_runs() {
-        Ok(runs) => HttpResponse::Ok().json(runs),
+async fn list_runs(data: web::Data<AppState>, query: web::Query<ListRunsQuery>) -> impl Responder {
+    let q = query.into_inner();
+    let has_pagination_or_filter = q.limit.is_some()
+        || q.offset.is_some()
+        || q.namespace.is_some()
+        || q.state.is_some()
+        || q.env.is_some()
+        || q.test_case_id.is_some()
+        || q.suite_run_id.is_some()
+        || q.schedule_id.is_some();
+
+    if !has_pagination_or_filter {
+        return match data.sled.list_runs() {
+            Ok(runs) => HttpResponse::Ok().json(runs),
+            Err(e) => {
+                HttpResponse::InternalServerError().body(format!("Error listing runs: {}", e))
+            }
+        };
+    }
+
+    let filter = crate::engine::storage::sled_store::RunListFilter {
+        limit: q.limit,
+        offset: q.offset,
+        namespace: q.namespace,
+        state: q.state,
+        env: q.env,
+        test_case_id: q.test_case_id,
+        suite_run_id: q.suite_run_id,
+        schedule_id: q.schedule_id,
+    };
+    match data.sled.list_runs_paginated(&filter) {
+        Ok(page) => HttpResponse::Ok().json(page),
         Err(e) => HttpResponse::InternalServerError().body(format!("Error listing runs: {}", e)),
+    }
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct PruneRetentionRequest {
+    #[serde(default)]
+    ttl_secs: Option<u64>,
+    #[serde(default)]
+    max_runs: Option<usize>,
+}
+
+#[post("/api/v1/admin/retention/prune")]
+async fn prune_retention(data: web::Data<AppState>, body: web::Bytes) -> impl Responder {
+    let req: PruneRetentionRequest = if body.is_empty() {
+        PruneRetentionRequest::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(v) => v,
+            Err(e) => {
+                return HttpResponse::BadRequest().json(serde_json::json!({
+                    "error": format!("Invalid retention prune JSON: {}", e),
+                    "code": "invalid_request"
+                }));
+            }
+        }
+    };
+
+    let ttl = match req.ttl_secs {
+        Some(0) => None,
+        Some(secs) => Some(std::time::Duration::from_secs(secs)),
+        None => data.retention_ttl,
+    };
+    let max_runs = req.max_runs.or(data.retention_max_runs);
+
+    match data.sled.prune_runs(ttl, max_runs, chrono::Utc::now()) {
+        Ok(report) => {
+            data.prometheus.add_retention_pruned(report.deleted as u64);
+            if let Ok(remaining) = data.sled.list_runs() {
+                data.prometheus.set_sled_runs_stored(remaining.len() as u64);
+            }
+            HttpResponse::Ok().json(report)
+        }
+        Err(e) => HttpResponse::InternalServerError().json(serde_json::json!({
+            "error": format!("Retention prune failed: {}", e),
+            "code": "retention_error"
+        })),
     }
 }
 
@@ -321,6 +418,21 @@ async fn get_run(data: web::Data<AppState>, path: web::Path<String>) -> impl Res
             "replayed_from_run_id".to_string(),
             serde_json::json!(parent_id),
         );
+    }
+    if let (Some(meta_plan), Some(obj)) = (
+        plan_val.get("metadata").and_then(|v| v.as_object()),
+        response.as_object_mut(),
+    ) {
+        for key in [
+            "test_case_id",
+            "test_case_version",
+            "suite_run_id",
+            "schedule_id",
+        ] {
+            if let Some(val) = meta_plan.get(key) {
+                obj.insert(key.to_string(), val.clone());
+            }
+        }
     }
     if let (Some(meta), Some(obj)) = (meta_opt, response.as_object_mut()) {
         obj.insert("started_at".to_string(), serde_json::json!(meta.started_at));
@@ -589,11 +701,13 @@ async fn execute_replay_one(
 
     let sled_clone = data.sled.clone();
     let pg_opt = data.postgres.read().await.clone();
+    let prom_clone = data.prometheus.clone();
     let run_id_clone = new_run_id.clone();
     task::spawn(async move {
         let _permit = permit;
         let manager = RunManager::with_postgres(exec_plan, sled_clone, pg_opt)
-            .with_profiles(profile_registry);
+            .with_profiles(profile_registry)
+            .with_prometheus(prom_clone);
         if let Err(e) = manager.execute().await {
             error!(run_id = %run_id_clone, error = %format!("{e:#}"), "replayed run manager failed");
         }
@@ -1044,6 +1158,7 @@ pub fn configure_api_routes(cfg: &mut web::ServiceConfig) {
         .service(get_run_results)
         .service(get_run_summary)
         .service(cancel_run)
+        .service(prune_retention)
         .service(get_metrics_history)
         .service(list_environments)
         .service(list_profiles_in_env)
@@ -1052,4 +1167,5 @@ pub fn configure_api_routes(cfg: &mut web::ServiceConfig) {
         .service(update_profile_in_env)
         .service(delete_profile_in_env)
         .service(validate_tls_profile_endpoint);
+    crate::admin::testcases_api::configure_testcase_routes(cfg);
 }

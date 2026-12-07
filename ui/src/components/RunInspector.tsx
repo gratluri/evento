@@ -54,6 +54,8 @@ import {
 } from '@/lib/format';
 import { cn } from '@/lib/utils';
 
+import type { ActiveTab } from '@/components/AppShell';
+
 interface RunInspectorProps {
   run: RunDetail;
   allRuns: RunDetail[];
@@ -63,6 +65,7 @@ interface RunInspectorProps {
   onQuickReplay: (run: RunDetail) => void;
   isQuickReplaying?: boolean;
   onOpenReplayOverrides: (run: RunDetail) => void;
+  onNavigateTab?: (tab: ActiveTab) => void;
 }
 
 export function RunInspector({
@@ -74,6 +77,7 @@ export function RunInspector({
   onQuickReplay,
   isQuickReplaying = false,
   onOpenReplayOverrides,
+  onNavigateTab,
 }: RunInspectorProps) {
   const [summary, setSummary] = React.useState<RunSummary | null>(null);
   const [results, setResults] = React.useState<StepResult[]>([]);
@@ -193,6 +197,14 @@ export function RunInspector({
   const rulesAndMetricsCount = rules.length + customMetrics.length + failures.length;
   const parentRunId =
     run.replayed_from_run_id ?? run.plan?.metadata?.replayed_from_run_id ?? null;
+  const testCaseId =
+    run.test_case_id ?? run.plan?.metadata?.test_case_id ?? null;
+  const testCaseVersion =
+    run.test_case_version ?? run.plan?.metadata?.test_case_version ?? null;
+  const suiteRunId =
+    run.suite_run_id ?? run.plan?.metadata?.suite_run_id ?? null;
+  const scheduleId =
+    run.schedule_id ?? run.plan?.metadata?.schedule_id ?? null;
   const childReplays = React.useMemo(
     () =>
       allRuns.filter(
@@ -247,8 +259,42 @@ export function RunInspector({
               Submitted: {formatTimestamp(run.plan?.metadata?.submitted_at)} · Result:{' '}
               <span className="font-semibold text-foreground">{stateInfo.detail}</span>
             </p>
-            {(parentRunId || childReplays.length > 0) && (
+            {(parentRunId || childReplays.length > 0 || testCaseId || suiteRunId || scheduleId) && (
               <div className="flex flex-wrap items-center gap-2 pt-1 text-xs">
+                {testCaseId && (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    className="h-6 px-2 text-[11px] font-mono"
+                    onClick={() => onNavigateTab?.('testcases')}
+                  >
+                    Test Case {testCaseId.substring(0, 8)}
+                    {testCaseVersion ? ` v${testCaseVersion}` : ''}
+                  </Button>
+                )}
+                {suiteRunId && (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    className="h-6 px-2 text-[11px] font-mono"
+                    onClick={() => onNavigateTab?.('testcases')}
+                  >
+                    Suite Run {suiteRunId.substring(0, 8)}
+                  </Button>
+                )}
+                {scheduleId && (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    className="h-6 px-2 text-[11px] font-mono"
+                    onClick={() => onNavigateTab?.('testcases')}
+                  >
+                    Schedule {scheduleId.substring(0, 8)}
+                  </Button>
+                )}
                 {parentRunId && (
                   <Button
                     type="button"

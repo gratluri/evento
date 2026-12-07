@@ -308,6 +308,10 @@ impl Compiler {
                 submitted_at: Utc::now(),
                 description: plan.description.clone(),
                 replayed_from_run_id: None,
+                test_case_id: None,
+                test_case_version: None,
+                suite_run_id: None,
+                schedule_id: None,
             },
         })
     }

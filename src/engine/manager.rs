@@ -26,6 +26,7 @@ pub struct RunManager {
     pub store: Arc<SledStore>,
     pub postgres: Option<Arc<PostgresStore>>,
     pub profiles: Option<Arc<ProfileRegistry>>,
+    pub prometheus: Option<Arc<crate::admin::metrics::PrometheusMetrics>>,
 }
 
 struct VuRunOutcome {
@@ -220,6 +221,7 @@ impl RunManager {
             store,
             postgres: None,
             profiles: None,
+            prometheus: None,
         }
     }
 
@@ -233,6 +235,7 @@ impl RunManager {
             store,
             postgres,
             profiles: None,
+            prometheus: None,
         }
     }
 
@@ -240,6 +243,16 @@ impl RunManager {
     #[must_use]
     pub fn with_profiles(mut self, profiles: Arc<ProfileRegistry>) -> Self {
         self.profiles = Some(profiles);
+        self
+    }
+
+    /// Attaches a Prometheus metrics registry for recording finished run and step telemetry.
+    #[must_use]
+    pub fn with_prometheus(
+        mut self,
+        prometheus: Arc<crate::admin::metrics::PrometheusMetrics>,
+    ) -> Self {
+        self.prometheus = Some(prometheus);
         self
     }
 
@@ -288,6 +301,9 @@ impl RunManager {
             let _ = pg
                 .update_run_status(uid, &format!("Failed: {}", reason))
                 .await;
+        }
+        if let Some(prom) = &self.prometheus {
+            prom.record_run("failed", &self.plan.namespace, &self.plan.config.env);
         }
         Ok(())
     }
@@ -457,6 +473,7 @@ impl RunManager {
             let store_clone = self.store.clone();
             let data_sources_clone = data_sources.clone();
             let pool_manager_clone = pool_manager.clone();
+            let prometheus_clone = self.prometheus.clone();
             let parent_span = tracing::Span::current();
             let start_delay =
                 compute_vu_start_delay(vu_id, vus, plan_clone.config.ramp_up.as_ref());
@@ -500,7 +517,8 @@ impl RunManager {
                     let mut worker =
                         VuWorker::with_deadline(vu_id, plan_clone, store_clone, run_deadline)
                             .with_data_sources(data_sources_clone)
-                            .with_pool_manager(Some(pool_manager_clone));
+                            .with_pool_manager(Some(pool_manager_clone))
+                            .with_prometheus(prometheus_clone);
 
                     let timeout_duration = hard_timeout_deadline
                         .saturating_duration_since(tokio::time::Instant::now());
@@ -681,6 +699,17 @@ impl RunManager {
         };
         if let Ok(meta_json) = serde_json::to_string(&final_meta) {
             self.store.set_run_meta(&run_id, &meta_json)?;
+        }
+
+        if let Some(prom) = &self.prometheus {
+            let state_label = if is_cancelled {
+                "cancelled"
+            } else if !combined_errors.is_empty() {
+                "failed"
+            } else {
+                "completed"
+            };
+            prom.record_run(state_label, &self.plan.namespace, &self.plan.config.env);
         }
 
         // 5. Export metrics and status to optional Postgres analytics sink

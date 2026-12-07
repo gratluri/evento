@@ -29,6 +29,7 @@ pub mod profiles;
 pub mod protocols;
 pub mod simulator;
 pub mod telemetry;
+pub mod testcases;
 
 struct EphemeralDir(std::path::PathBuf);
 
@@ -295,7 +296,9 @@ async fn main() -> Result<()> {
             port,
             server,
             data_dir,
+            auth_token,
         } => {
+            let effective_token = auth_token.or_else(|| std::env::var("EVENTO_AUTH_TOKEN").ok());
             let transport_cfg = match transport {
                 McpTransportArg::Sse => McpTransport::Sse { host, port },
                 McpTransportArg::Stdio => McpTransport::Stdio,
@@ -304,7 +307,7 @@ async fn main() -> Result<()> {
             let backend = if let Some(server_url) = server {
                 McpBackend::Remote {
                     server_url,
-                    client: engine::context::build_http_client(false),
+                    client: admin::auth::build_http_client_with_bearer(effective_token.as_deref())?,
                 }
             } else {
                 let mut config = StorageConfig::default();
@@ -313,6 +316,7 @@ async fn main() -> Result<()> {
                 }
                 let sled = Arc::new(SledStore::new(&config)?);
                 let profiles = Arc::new(SledProfileStore::new(sled.clone())?);
+                let testcases = Arc::new(testcases::store::SledTestCaseStore::new(sled.clone()));
                 let pg = if config.postgres_url.is_some() {
                     PostgresStore::new(&config).await.ok().map(Arc::new)
                 } else {
@@ -325,12 +329,19 @@ async fn main() -> Result<()> {
                 McpBackend::Embedded {
                     sled,
                     profiles,
+                    testcases,
                     postgres: Arc::new(RwLock::new(pg)),
                     limiter,
+                    prometheus: None,
                 }
             };
 
-            let mcp_server = McpServer::new(transport_cfg, backend);
+            let mcp_auth = Arc::new(admin::auth::ServerAuthConfig::from_env_and_cli(
+                effective_token,
+                None,
+                None,
+            )?);
+            let mcp_server = McpServer::new(transport_cfg, backend).with_auth(mcp_auth);
             mcp_server.start().await?;
         }
         Commands::Server {
@@ -343,6 +354,12 @@ async fn main() -> Result<()> {
             max_concurrent_runs,
             max_active_vus,
             profiles,
+            auth_token,
+            oidc_issuer,
+            oidc_audience,
+            retention_ttl,
+            retention_max_runs,
+            retention_sweep_interval,
         } => {
             let mut config = StorageConfig::default();
             if let Some(url) = postgres_url {
@@ -362,6 +379,31 @@ async fn main() -> Result<()> {
             if let Some(max_vus) = max_active_vus {
                 config.max_active_vus = max_vus.max(1);
             }
+            if let Some(ttl_str) = retention_ttl {
+                config.retention_ttl = engine::config::parse_retention_ttl(&ttl_str)
+                    .map_err(|e| anyhow::anyhow!(e))?;
+            } else if let Ok(env_ttl) = std::env::var("EVENTO_RETENTION_TTL") {
+                config.retention_ttl = engine::config::parse_retention_ttl(&env_ttl)
+                    .map_err(|e| anyhow::anyhow!(e))?;
+            }
+            if let Some(max_ret) = retention_max_runs {
+                config.retention_max_runs = if max_ret == 0 { None } else { Some(max_ret) };
+            }
+            if let Some(sweep_str) = retention_sweep_interval {
+                let d = engine::config::parse_duration(&sweep_str).ok_or_else(|| {
+                    anyhow::anyhow!("invalid --retention-sweep-interval '{}'", sweep_str)
+                })?;
+                if d.is_zero() {
+                    anyhow::bail!("--retention-sweep-interval must be > 0");
+                }
+                config.retention_sweep_interval = d;
+            }
+
+            let server_auth = Arc::new(admin::auth::ServerAuthConfig::from_env_and_cli(
+                auth_token,
+                oidc_issuer,
+                oidc_audience,
+            )?);
 
             if let Some(profiles_path) = profiles {
                 let overlay = FileProfileLoader::load_file(&profiles_path)?;
@@ -372,14 +414,76 @@ async fn main() -> Result<()> {
             }
 
             let embedded_mcp = if no_mcp { None } else { Some(mcp_port) };
-            admin::server::start_admin_server(host, port, config, embedded_mcp).await?;
+            admin::server::start_admin_server(host, port, config, embedded_mcp, server_auth)
+                .await?;
         }
         Commands::Profiles {
             server,
             data_dir,
+            auth_token,
             action,
         } => {
-            if let Err(err) = handle_profiles_cli(server.as_deref(), data_dir, action).await {
+            if let Err(err) =
+                handle_profiles_cli(server.as_deref(), data_dir, auth_token.as_deref(), action)
+                    .await
+            {
+                eprintln!("Error: {err}");
+                drop(telemetry_guard);
+                process::exit(1);
+            }
+        }
+        Commands::Testcases {
+            server,
+            data_dir,
+            auth_token,
+            action,
+        } => {
+            if let Err(err) = cli::testcases::handle_testcases_cli(
+                server.as_deref(),
+                data_dir,
+                auth_token.as_deref(),
+                action,
+            )
+            .await
+            {
+                eprintln!("Error: {err}");
+                drop(telemetry_guard);
+                process::exit(1);
+            }
+        }
+        Commands::Suites {
+            server,
+            data_dir,
+            auth_token,
+            action,
+        } => {
+            if let Err(err) = cli::testcases::handle_suites_cli(
+                server.as_deref(),
+                data_dir,
+                auth_token.as_deref(),
+                action,
+            )
+            .await
+            {
+                eprintln!("Error: {err}");
+                drop(telemetry_guard);
+                process::exit(1);
+            }
+        }
+        Commands::Schedules {
+            server,
+            data_dir,
+            auth_token,
+            action,
+        } => {
+            if let Err(err) = cli::testcases::handle_schedules_cli(
+                server.as_deref(),
+                data_dir,
+                auth_token.as_deref(),
+                action,
+            )
+            .await
+            {
                 eprintln!("Error: {err}");
                 drop(telemetry_guard);
                 process::exit(1);
@@ -417,8 +521,12 @@ fn parse_profile_spec_file<T: serde::de::DeserializeOwned>(path: &std::path::Pat
 async fn handle_profiles_cli(
     server_url: Option<&str>,
     data_dir: Option<std::path::PathBuf>,
+    auth_token: Option<&str>,
     action: ProfileCommands,
 ) -> Result<()> {
+    let resolved_token = auth_token
+        .map(str::to_string)
+        .or_else(|| std::env::var("EVENTO_AUTH_TOKEN").ok());
     if let ProfileCommands::ValidateTls {
         file,
         ca_cert,
@@ -441,7 +549,7 @@ async fn handle_profiles_cli(
             }
         };
         if let Some(base) = server_url {
-            let client = engine::context::build_http_client(false);
+            let client = admin::auth::build_http_client_with_bearer(resolved_token.as_deref())?;
             let url = format!(
                 "{}/api/v1/profiles/validate-tls",
                 base.trim_end_matches('/')
@@ -467,7 +575,7 @@ async fn handle_profiles_cli(
     }
 
     if let Some(base) = server_url {
-        let client = engine::context::build_http_client(false);
+        let client = admin::auth::build_http_client_with_bearer(resolved_token.as_deref())?;
         let base = base.trim_end_matches('/');
         match action {
             ProfileCommands::List { env, kind } => {

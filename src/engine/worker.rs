@@ -33,6 +33,7 @@ pub struct VuWorker {
     pub store: Arc<SledStore>,
     pub data_sources: Option<Arc<DataSourceRegistry>>,
     pub pool_manager: Option<Arc<PoolManager>>,
+    pub prometheus: Option<Arc<crate::admin::metrics::PrometheusMetrics>>,
     pub async_tasks: HashMap<String, tokio::task::JoinHandle<()>>,
     pub mock_call_counts: HashMap<String, usize>,
 }
@@ -56,6 +57,7 @@ impl VuWorker {
             store,
             data_sources: None,
             pool_manager: None,
+            prometheus: None,
             async_tasks: HashMap::new(),
             mock_call_counts: HashMap::new(),
         }
@@ -73,6 +75,43 @@ impl VuWorker {
     pub fn with_pool_manager(mut self, pool_manager: Option<Arc<PoolManager>>) -> Self {
         self.pool_manager = pool_manager;
         self
+    }
+
+    /// Attaches the live [`PrometheusMetrics`] registry for per-step latency & counter updates.
+    #[must_use]
+    pub fn with_prometheus(
+        mut self,
+        prometheus: Option<Arc<crate::admin::metrics::PrometheusMetrics>>,
+    ) -> Self {
+        self.prometheus = prometheus;
+        self
+    }
+
+    /// Records live step count and duration into Prometheus using static bounded labels.
+    fn observe_step_metric(
+        &self,
+        task: &ExecutionTask,
+        request_protocol: Option<&str>,
+        status: &StepStatus,
+        latency_ms: u64,
+    ) {
+        if let Some(prom) = &self.prometheus {
+            let protocol = infer_step_protocol(task, request_protocol);
+            let status_label = if matches!(status, StepStatus::Success) {
+                "success"
+            } else {
+                "failed"
+            };
+            // Always use static `task.step_name` rather than `task.task_id` (`_iter_N`) to keep cardinality bounded.
+            prom.record_step(
+                protocol,
+                status_label,
+                &self.plan.namespace,
+                &task.step_name,
+                &self.plan.config.env,
+                latency_ms as f64 / 1000.0,
+            );
+        }
     }
 
     fn result_storage_key(&self, task_id: &str, attempt: u32) -> String {
@@ -108,6 +147,7 @@ impl VuWorker {
             context_before: vars.clone(),
             context_after: vars,
         };
+        self.observe_step_metric(task, None, &status, 0);
         let key = self.result_storage_key(&task.task_id, 1);
         self.store.set_vu_context(
             &self.plan.run_id,
@@ -258,7 +298,10 @@ impl VuWorker {
                 if task.step_definition.r#async.unwrap_or(false) {
                     let mut ctx_clone = context.clone();
                     let mut worker_clone =
-                        VuWorker::new(self.vu_id, self.plan.clone(), self.store.clone());
+                        VuWorker::new(self.vu_id, self.plan.clone(), self.store.clone())
+                            .with_data_sources(self.data_sources.clone())
+                            .with_pool_manager(self.pool_manager.clone())
+                            .with_prometheus(self.prometheus.clone());
                     worker_clone.iteration = self.iteration;
 
                     let handle = tokio::spawn(async move {
@@ -531,6 +574,8 @@ impl VuWorker {
             };
 
             let status = outcome.status;
+            let request_protocol = outcome.request.as_ref().map(|r| r.protocol.clone());
+            self.observe_step_metric(task, request_protocol.as_deref(), &status, latency_ms);
             let result = StepResult {
                 run_id: self.plan.run_id.clone(),
                 vu_id: self.vu_id,
@@ -1069,6 +1114,8 @@ impl VuWorker {
         context_after: HashMap<String, String>,
     ) -> Result<()> {
         let context_diff = compute_context_diff(&context_before, &context_after);
+        let request_protocol = request.as_ref().map(|r| r.protocol.clone());
+        self.observe_step_metric(task, request_protocol.as_deref(), &status, latency_ms);
         let include_payloads = match self.plan.config.trace_mode.as_str() {
             "full" => true,
             "failures_only" => matches!(status, StepStatus::Failed(_)),
@@ -1410,7 +1457,10 @@ impl VuWorker {
 
         for (branch_idx, branch_steps) in branches.iter().enumerate() {
             let mut branch_worker =
-                VuWorker::new(self.vu_id, self.plan.clone(), self.store.clone());
+                VuWorker::new(self.vu_id, self.plan.clone(), self.store.clone())
+                    .with_data_sources(self.data_sources.clone())
+                    .with_pool_manager(self.pool_manager.clone())
+                    .with_prometheus(self.prometheus.clone());
             branch_worker.iteration = self.iteration;
             let mut branch_ctx = ctx.clone();
             let steps_owned = branch_steps.clone();
@@ -1471,6 +1521,7 @@ impl VuWorker {
         }
 
         let latency_ms = (Utc::now() - start).num_milliseconds().max(0) as u64;
+        self.observe_step_metric(task, Some("parallel"), &overall_status, latency_ms);
         let context_after = ctx.redacted_variables();
         let context_diff = compute_context_diff(&context_before, &context_after);
         let result = StepResult {
@@ -2732,6 +2783,23 @@ pub(crate) fn compute_poll_sleep(
         with_jitter.min(max_interval)
     } else {
         capped
+    }
+}
+
+fn infer_step_protocol<'a>(task: &'a ExecutionTask, request_protocol: Option<&'a str>) -> &'a str {
+    if let Some(proto) = request_protocol.or(task.step_definition.protocol.as_deref()) {
+        return proto;
+    }
+    if task.step_definition.delay.is_some() {
+        "delay"
+    } else if task.step_definition.poll.is_some() {
+        "poll"
+    } else if task.step_definition.parallel.is_some() {
+        "parallel"
+    } else if task.step_definition.script.is_some() {
+        "script"
+    } else {
+        "http"
     }
 }
 

@@ -9,9 +9,18 @@ import type {
   ReplayRunResponse,
   RunDetail,
   RunSummary,
+  ScheduleExecutionRecord,
+  ScheduleKind,
+  ScheduleRecord,
+  ScheduleTarget,
   StepResult,
+  SuiteRecord,
+  SuiteRunRecord,
   SystemMetricSnapshot,
   SystemStatus,
+  TestCaseRecord,
+  TestCaseStatus,
+  TestCaseVersion,
   TlsProfileView,
   TlsValidationResult,
 } from './types';
@@ -214,10 +223,11 @@ async function fetchProfileJson<T>(url: string, init?: RequestInit): Promise<T> 
         error?: string;
         code?: string;
         referencing_connections?: string[];
+        references?: string[];
       };
       if (parsed.error) message = parsed.error;
       code = parsed.code;
-      refs = parsed.referencing_connections;
+      refs = parsed.referencing_connections ?? parsed.references;
     } catch {
       // keep raw text
     }
@@ -304,4 +314,234 @@ export async function validateTlsProfile(
     valid: response.ok,
     error: response.ok ? undefined : `TLS validation failed with status ${response.status}`,
   };
+}
+
+export function fetchTestCases(
+  filters?: {
+    search?: string;
+    tag?: string;
+    status?: TestCaseStatus;
+    story_ref?: string;
+    env?: string;
+  },
+  signal?: AbortSignal,
+): Promise<TestCaseRecord[]> {
+  const params = new URLSearchParams();
+  if (filters?.search) params.set('search', filters.search);
+  if (filters?.tag) params.set('tag', filters.tag);
+  if (filters?.status) params.set('status', filters.status);
+  if (filters?.story_ref) params.set('story_ref', filters.story_ref);
+  if (filters?.env) params.set('env', filters.env);
+  const qs = params.toString();
+  return fetchProfileJson<TestCaseRecord[]>(
+    `/api/v1/testcases${qs ? `?${qs}` : ''}`,
+    { signal },
+  );
+}
+
+export function createTestCase(payload: {
+  yaml_content: string;
+  name?: string;
+  description?: string;
+  status?: TestCaseStatus;
+  env?: string;
+  tags?: string[];
+  owner?: string;
+  story_ref?: string;
+  change_note?: string;
+}): Promise<TestCaseRecord> {
+  return fetchProfileJson<TestCaseRecord>('/api/v1/testcases', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+}
+
+export function updateTestCase(
+  id: string,
+  payload: {
+    yaml_content?: string;
+    name?: string;
+    description?: string;
+    status?: TestCaseStatus;
+    env?: string;
+    tags?: string[];
+    owner?: string;
+    story_ref?: string;
+    change_note?: string;
+  },
+): Promise<TestCaseRecord> {
+  return fetchProfileJson<TestCaseRecord>(
+    `/api/v1/testcases/${encodeURIComponent(id)}`,
+    {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    },
+  );
+}
+
+export function deleteTestCase(
+  id: string,
+  force = false,
+): Promise<{ deleted: boolean; id: string }> {
+  return fetchProfileJson<{ deleted: boolean; id: string }>(
+    `/api/v1/testcases/${encodeURIComponent(id)}?force=${force}`,
+    { method: 'DELETE' },
+  );
+}
+
+export function fetchTestCaseVersions(
+  id: string,
+  signal?: AbortSignal,
+): Promise<TestCaseVersion[]> {
+  return fetchProfileJson<TestCaseVersion[]>(
+    `/api/v1/testcases/${encodeURIComponent(id)}/versions`,
+    { signal },
+  );
+}
+
+export function runTestCase(
+  id: string,
+  payload?: { version?: number; env?: string },
+): Promise<{
+  run_id: string;
+  namespace: string;
+  test_case_id: string;
+  test_case_version: number;
+  status: string;
+}> {
+  return fetchProfileJson(
+    `/api/v1/testcases/${encodeURIComponent(id)}/run`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload ?? {}),
+    },
+  );
+}
+
+export function fetchSuites(signal?: AbortSignal): Promise<SuiteRecord[]> {
+  return fetchProfileJson<SuiteRecord[]>('/api/v1/suites', { signal });
+}
+
+export function createSuite(payload: {
+  name: string;
+  description?: string;
+  test_case_ids: string[];
+  tag_filter?: string[];
+  env?: string;
+  concurrency?: number;
+  fail_fast?: boolean;
+}): Promise<SuiteRecord> {
+  return fetchProfileJson<SuiteRecord>('/api/v1/suites', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+}
+
+export function deleteSuite(
+  id: string,
+  force = false,
+): Promise<{ deleted: boolean; id: string }> {
+  return fetchProfileJson<{ deleted: boolean; id: string }>(
+    `/api/v1/suites/${encodeURIComponent(id)}?force=${force}`,
+    { method: 'DELETE' },
+  );
+}
+
+export function runSuite(
+  id: string,
+  payload?: { env?: string },
+): Promise<SuiteRunRecord> {
+  return fetchProfileJson<SuiteRunRecord>(
+    `/api/v1/suites/${encodeURIComponent(id)}/run`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload ?? {}),
+    },
+  );
+}
+
+export function fetchSuiteRuns(
+  suiteId?: string,
+  signal?: AbortSignal,
+): Promise<SuiteRunRecord[]> {
+  const qs = suiteId ? `?suite_id=${encodeURIComponent(suiteId)}` : '';
+  return fetchProfileJson<SuiteRunRecord[]>(`/api/v1/suite-runs${qs}`, {
+    signal,
+  });
+}
+
+export function fetchSchedules(signal?: AbortSignal): Promise<ScheduleRecord[]> {
+  return fetchProfileJson<ScheduleRecord[]>('/api/v1/schedules', { signal });
+}
+
+export function createSchedule(payload: {
+  name: string;
+  target: ScheduleTarget;
+  kind: ScheduleKind;
+  timezone?: string;
+  env_override?: string;
+  enabled?: boolean;
+}): Promise<ScheduleRecord> {
+  return fetchProfileJson<ScheduleRecord>('/api/v1/schedules', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+}
+
+export function updateSchedule(
+  id: string,
+  payload: {
+    name?: string;
+    target?: ScheduleTarget;
+    kind?: ScheduleKind;
+    timezone?: string;
+    env_override?: string;
+    enabled?: boolean;
+  },
+): Promise<ScheduleRecord> {
+  return fetchProfileJson<ScheduleRecord>(
+    `/api/v1/schedules/${encodeURIComponent(id)}`,
+    {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    },
+  );
+}
+
+export function toggleSchedule(
+  id: string,
+  enabled?: boolean,
+): Promise<ScheduleRecord> {
+  return fetchProfileJson<ScheduleRecord>(
+    `/api/v1/schedules/${encodeURIComponent(id)}/toggle`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled }),
+    },
+  );
+}
+
+export function deleteSchedule(id: string): Promise<{ deleted: boolean }> {
+  return fetchProfileJson<{ deleted: boolean }>(
+    `/api/v1/schedules/${encodeURIComponent(id)}`,
+    { method: 'DELETE' },
+  );
+}
+
+export function fetchScheduleHistory(
+  id: string,
+  signal?: AbortSignal,
+): Promise<ScheduleExecutionRecord[]> {
+  return fetchProfileJson<ScheduleExecutionRecord[]>(
+    `/api/v1/schedules/${encodeURIComponent(id)}/history`,
+    { signal },
+  );
 }

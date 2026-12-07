@@ -1,6 +1,6 @@
 [package]
 name = "evento"
-version = "0.4.1"
+version = "0.4.2"
 edition = "2024"
 description = "AI-first, multi-protocol integration, chaos, and load testing platform with an embedded MCP server"
 license = "Apache-2.0"
@@ -36,6 +36,8 @@ sled = "0.34"
 dirs = "5.0"
 uuid = { version = "1.7", features = ["v4", "serde"] }
 chrono = { version = "0.4", features = ["serde"] }
+chrono-tz = "0.10"
+cron = "0.15"
 async-trait = "0.1"
 sqlx = { version = "0.8", features = ["runtime-tokio-rustls", "postgres", "uuid", "chrono"] }
 actix-web = "4.4"
@@ -43,7 +45,7 @@ rust-embed = "8"
 mime_guess = "2"
 sysinfo = "0.30"
 
-reqwest = { version = "0.11", features = ["json", "rustls-tls", "cookies"] }
+reqwest = { version = "0.11", features = ["json", "rustls-tls", "cookies", "stream"] }
 rand = "0.10.2"
 rskafka = "0.5.0"
 scylla = "0.14"
@@ -64,7 +66,12 @@ aes-gcm = "0.10"
 base64 = "0.22"
 hex = "0.4"
 simple-ldap = { version = "11", default-features = false, features = ["pool", "tls-rustls"] }
+jsonwebtoken = "9"
+subtle = "2"
+futures-util = "0.3"
 
 [dev-dependencies]
 tempfile = "3.8"
 scraper = "0.18"
+rsa = { version = "0.9", features = ["pem"] }
+rand_core = { version = "0.6", features = ["getrandom"] }

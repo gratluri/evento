@@ -1,6 +1,5 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use reqwest::Client;
 use serde_json::Value;
 use std::fs;
 use std::path::PathBuf;
@@ -12,6 +11,10 @@ use std::path::PathBuf;
     about = "CLI for interacting with Evento Server"
 )]
 struct Cli {
+    /// Optional Bearer auth token for authenticated Evento Server (overrides EVENTO_AUTH_TOKEN)
+    #[arg(long, global = true, value_name = "TOKEN")]
+    auth_token: Option<String>,
+
     #[command(subcommand)]
     command: Commands,
 }
@@ -53,7 +56,10 @@ async fn main() -> Result<()> {
             .unwrap_or_else(|| "evento-client".to_string()),
         ..Default::default()
     })?;
-    let client = Client::new();
+    let token = cli
+        .auth_token
+        .or_else(|| std::env::var("EVENTO_AUTH_TOKEN").ok());
+    let client = evento::admin::auth::build_http_client_with_bearer(token.as_deref())?;
 
     match cli.command {
         Commands::Run { server, plan } => {

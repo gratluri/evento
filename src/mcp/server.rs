@@ -1,14 +1,17 @@
+use crate::admin::auth::ServerAuthConfig;
+use crate::admin::metrics::PrometheusMetrics;
 use crate::admin::server::RunLimiter;
 use crate::dsl::dsl_parser::TestPlan;
 use crate::engine::compiler::{Compiler, validate_profile_references};
 use crate::engine::manager::RunManager;
 use crate::engine::state::{RunOperationalStats, RunState, StepResult};
 use crate::engine::storage::postgres_store::PostgresStore;
-use crate::engine::storage::sled_store::SledStore;
+use crate::engine::storage::sled_store::{RunListFilter, SledStore};
 use crate::metrics::summarize_results_with_meta;
 use crate::profiles::{
     AuthProfile, ConnectionProfile, ProfileKind, ProfileRegistry, SledProfileStore, TlsProfile,
 };
+use crate::testcases::store::SledTestCaseStore;
 use anyhow::Result;
 use mcp_core::{
     server::Server,
@@ -30,7 +33,7 @@ fn backend_slot() -> &'static RwLock<Option<Arc<McpBackend>>> {
     ACTIVE_MCP_BACKEND.get_or_init(|| RwLock::new(None))
 }
 
-fn dispatch_tool(
+pub(crate) fn dispatch_tool(
     tool_name: &'static str,
     request: CallToolRequest,
 ) -> Pin<Box<dyn Future<Output = CallToolResponse> + Send>> {
@@ -115,8 +118,10 @@ pub enum McpBackend {
     Embedded {
         sled: Arc<SledStore>,
         profiles: Arc<SledProfileStore>,
+        testcases: Arc<SledTestCaseStore>,
         postgres: Arc<RwLock<Option<Arc<PostgresStore>>>>,
         limiter: Arc<RunLimiter>,
+        prometheus: Option<Arc<PrometheusMetrics>>,
     },
     Remote {
         server_url: String,
@@ -174,10 +179,32 @@ impl McpBackend {
                     Err(e) => json!({ "error": e.to_string() }).to_string(),
                 }
             }
-            "list_runs" => match self.list_runs().await {
-                Ok(val) => val.to_string(),
-                Err(e) => json!({ "error": e.to_string() }).to_string(),
-            },
+            "list_runs" => {
+                let filter = RunListFilter {
+                    limit: args
+                        .get("limit")
+                        .and_then(|v| v.as_u64())
+                        .map(|n| n as usize),
+                    offset: args
+                        .get("offset")
+                        .and_then(|v| v.as_u64())
+                        .map(|n| n as usize),
+                    namespace: args
+                        .get("namespace")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string),
+                    state: args
+                        .get("state")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string),
+                    env: args.get("env").and_then(|v| v.as_str()).map(str::to_string),
+                    ..Default::default()
+                };
+                match self.list_runs(&filter).await {
+                    Ok(val) => val.to_string(),
+                    Err(e) => json!({ "error": e.to_string() }).to_string(),
+                }
+            }
             "cancel_run" => {
                 let Some(run_id) = args.get("run_id").and_then(|v| v.as_str()) else {
                     return json!({ "error": "Missing required 'run_id' string argument." })
@@ -253,7 +280,14 @@ impl McpBackend {
                     Err(e) => json!({ "valid": false, "error": e.to_string() }).to_string(),
                 }
             }
-            other => json!({ "error": format!("Unknown tool: {}", other) }).to_string(),
+            other => {
+                if let Some(out) =
+                    crate::mcp::testcases::try_handle_testcase_tool(self, other, args).await
+                {
+                    return out;
+                }
+                json!({ "error": format!("Unknown tool: {}", other) }).to_string()
+            }
         }
     }
 
@@ -298,6 +332,8 @@ impl McpBackend {
                 profiles,
                 postgres,
                 limiter,
+                prometheus,
+                ..
             } => {
                 let test_plan = TestPlan::from_yaml_str(yaml_content)?;
                 let mut exec_plan = Compiler::compile(&test_plan)?;
@@ -323,19 +359,26 @@ impl McpBackend {
 
                 let pg_opt = postgres.read().await.clone();
                 let sled_clone = sled.clone();
+                let prom_opt = prometheus.clone();
 
                 if wait {
                     let _permit = permit;
-                    let manager = RunManager::with_postgres(exec_plan, sled_clone, pg_opt)
+                    let mut manager = RunManager::with_postgres(exec_plan, sled_clone, pg_opt)
                         .with_profiles(profile_registry);
+                    if let Some(prom) = prom_opt {
+                        manager = manager.with_prometheus(prom);
+                    }
                     manager.execute().await?;
                     self.get_run_results(&run_id).await
                 } else {
                     let run_id_bg = run_id.clone();
                     tokio::spawn(async move {
                         let _permit = permit;
-                        let manager = RunManager::with_postgres(exec_plan, sled_clone, pg_opt)
+                        let mut manager = RunManager::with_postgres(exec_plan, sled_clone, pg_opt)
                             .with_profiles(profile_registry);
+                        if let Some(prom) = prom_opt {
+                            manager = manager.with_prometheus(prom);
+                        }
                         if let Err(e) = manager.execute().await {
                             error!(run_id = %run_id_bg, error = %format!("{e:#}"), "mcp background run failed");
                         }
@@ -402,6 +445,10 @@ impl McpBackend {
                 self.get_run_results(&run_id).await
             }
         }
+    }
+
+    pub async fn get_run_results_public(&self, run_id: &str) -> Result<Value> {
+        self.get_run_results(run_id).await
     }
 
     async fn get_run_results(&self, run_id: &str) -> Result<Value> {
@@ -485,9 +532,26 @@ impl McpBackend {
         }
     }
 
-    async fn list_runs(&self) -> Result<Value> {
+    async fn list_runs(&self, filter: &RunListFilter) -> Result<Value> {
+        let has_filter = filter.limit.is_some()
+            || filter.offset.is_some()
+            || filter.namespace.is_some()
+            || filter.state.is_some()
+            || filter.env.is_some();
+
         match self {
             McpBackend::Embedded { sled, .. } => {
+                if has_filter {
+                    let page = sled.list_runs_paginated(filter)?;
+                    return Ok(json!({
+                        "runs": page.items,
+                        "items": page.items,
+                        "total": page.total,
+                        "limit": page.limit,
+                        "offset": page.offset
+                    }));
+                }
+
                 let run_ids = sled.list_runs()?;
                 let mut entries = Vec::with_capacity(run_ids.len());
                 for id in run_ids {
@@ -514,10 +578,48 @@ impl McpBackend {
             }
             McpBackend::Remote { server_url, client } => {
                 let base = server_url.trim_end_matches('/');
+                if has_filter {
+                    let mut url = reqwest::Url::parse(&format!("{}/api/v1/tests/runs", base))?;
+                    {
+                        let mut qp = url.query_pairs_mut();
+                        if let Some(lim) = filter.limit {
+                            qp.append_pair("limit", &lim.to_string());
+                        }
+                        if let Some(off) = filter.offset {
+                            qp.append_pair("offset", &off.to_string());
+                        }
+                        if let Some(ref ns) = filter.namespace {
+                            qp.append_pair("namespace", ns);
+                        }
+                        if let Some(ref st) = filter.state {
+                            qp.append_pair("state", st);
+                        }
+                        if let Some(ref env) = filter.env {
+                            qp.append_pair("env", env);
+                        }
+                    }
+                    let page: Value = client
+                        .get(url)
+                        .send()
+                        .await?
+                        .error_for_status()?
+                        .json()
+                        .await?;
+                    let items = page.get("items").cloned().unwrap_or_else(|| json!([]));
+                    return Ok(json!({
+                        "runs": items,
+                        "items": page.get("items").cloned().unwrap_or_else(|| json!([])),
+                        "total": page.get("total").cloned().unwrap_or_else(|| json!(0)),
+                        "limit": page.get("limit").cloned().unwrap_or_else(|| json!(50)),
+                        "offset": page.get("offset").cloned().unwrap_or_else(|| json!(0))
+                    }));
+                }
+
                 let ids: Vec<String> = client
                     .get(format!("{}/api/v1/tests/runs", base))
                     .send()
                     .await?
+                    .error_for_status()?
                     .json()
                     .await?;
                 let mut entries = Vec::with_capacity(ids.len());
@@ -1106,6 +1208,7 @@ scenario:
 pub struct McpServer {
     transport: McpTransport,
     backend: Arc<McpBackend>,
+    auth: Arc<ServerAuthConfig>,
 }
 
 impl McpServer {
@@ -1113,7 +1216,15 @@ impl McpServer {
         Self {
             transport,
             backend: Arc::new(backend),
+            auth: Arc::new(ServerAuthConfig::disabled()),
         }
+    }
+
+    /// Attaches opt-in Bearer / OIDC JWT authentication to MCP SSE transport.
+    #[must_use]
+    pub fn with_auth(mut self, auth: Arc<ServerAuthConfig>) -> Self {
+        self.auth = auth;
+        self
     }
 
     pub async fn start(&self) -> Result<()> {
@@ -1210,12 +1321,18 @@ impl McpServer {
         let list_runs_tool = Tool {
             name: "list_runs".to_string(),
             description: Some(
-                "List all recorded test runs with their run_id, namespace, and current state."
+                "List recorded test runs with optional newest-first pagination and filtering (limit, offset, namespace, state, env)."
                     .to_string(),
             ),
             input_schema: json!({
                 "type": "object",
-                "properties": {}
+                "properties": {
+                    "limit": { "type": "integer", "description": "Maximum items to return (1..=500, default 50)." },
+                    "offset": { "type": "integer", "description": "Zero-based pagination offset." },
+                    "namespace": { "type": "string", "description": "Filter by exact or base namespace prefix." },
+                    "state": { "type": "string", "description": "Filter by state: submitted, running, completed, failed, cancelled, or active." },
+                    "env": { "type": "string", "description": "Filter by profile environment namespace (e.g. default, dev, stage)." }
+                }
             }),
             annotations: None,
         };
@@ -1315,7 +1432,7 @@ impl McpServer {
 
         *backend_slot().write().await = Some(self.backend.clone());
 
-        let protocol = Server::builder(
+        let mut builder = Server::builder(
             "evento-mcp".to_string(),
             env!("CARGO_PKG_VERSION").to_string(),
             mcp_core::types::LATEST_PROTOCOL_VERSION,
@@ -1337,17 +1454,30 @@ impl McpServer {
         .register_tool(create_profile_tool, tool_create_profile)
         .register_tool(update_profile_tool, tool_update_profile)
         .register_tool(delete_profile_tool, tool_delete_profile)
-        .register_tool(validate_tls_profile_tool, tool_validate_tls_profile)
-        .build();
+        .register_tool(validate_tls_profile_tool, tool_validate_tls_profile);
+        for (tool, handler) in crate::mcp::testcases::testcase_tool_registrations() {
+            builder = builder.register_tool(tool, handler);
+        }
+        let protocol = builder.build();
 
         match &self.transport {
             McpTransport::Sse { host, port } => {
-                info!(
-                    "Starting Evento MCP SSE server on http://{}:{}/sse",
-                    host, port
-                );
-                let transport = ServerSseTransport::new(host.clone(), *port, protocol);
-                Server::start(transport).await?;
+                if self.auth.is_enabled() {
+                    start_authenticated_sse_proxy(
+                        host.clone(),
+                        *port,
+                        protocol,
+                        Arc::clone(&self.auth),
+                    )
+                    .await?;
+                } else {
+                    info!(
+                        "Starting Evento MCP SSE server on http://{}:{}/sse",
+                        host, port
+                    );
+                    let transport = ServerSseTransport::new(host.clone(), *port, protocol);
+                    Server::start(transport).await?;
+                }
             }
             McpTransport::Stdio => {
                 info!("Starting Evento MCP Stdio server");
@@ -1358,4 +1488,146 @@ impl McpServer {
 
         Ok(())
     }
+}
+
+struct McpProxyState {
+    upstream_port: u16,
+    auth: Arc<ServerAuthConfig>,
+    client: reqwest::Client,
+}
+
+async fn proxy_mcp_sse_request(
+    req: actix_web::HttpRequest,
+    body: actix_web::web::Bytes,
+    state: actix_web::web::Data<McpProxyState>,
+) -> actix_web::HttpResponse {
+    use actix_web::{HttpResponse, http::header};
+    use futures_util::StreamExt as _;
+
+    let auth_header = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok());
+    if let Err(reason) = state.auth.verify_bearer(auth_header).await {
+        return HttpResponse::Unauthorized()
+            .insert_header((header::WWW_AUTHENTICATE, "Bearer"))
+            .json(json!({
+                "error": reason,
+                "code": "unauthorized"
+            }));
+    }
+
+    let path_and_query = req
+        .uri()
+        .path_and_query()
+        .map(|pq| pq.as_str())
+        .unwrap_or(req.path());
+    let target = format!("http://127.0.0.1:{}{}", state.upstream_port, path_and_query);
+    let method = reqwest::Method::from_bytes(req.method().as_str().as_bytes())
+        .unwrap_or(reqwest::Method::GET);
+
+    let mut builder = state.client.request(method, &target);
+    for (name, val) in req.headers() {
+        let lower = name.as_str().to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "host" | "connection" | "content-length" | "transfer-encoding" | "authorization"
+        ) {
+            continue;
+        }
+        if let Ok(v) = val.to_str() {
+            builder = builder.header(name.as_str(), v);
+        }
+    }
+    if !body.is_empty() {
+        builder = builder.body(body.to_vec());
+    }
+
+    let upstream = match builder.send().await {
+        Ok(resp) => resp,
+        Err(e) => {
+            return HttpResponse::BadGateway().json(json!({
+                "error": format!("MCP upstream proxy error: {e}"),
+                "code": "mcp_upstream_error"
+            }));
+        }
+    };
+
+    let status = actix_web::http::StatusCode::from_u16(upstream.status().as_u16())
+        .unwrap_or(actix_web::http::StatusCode::BAD_GATEWAY);
+    let mut out = HttpResponse::build(status);
+    for (name, val) in upstream.headers() {
+        let lower = name.as_str().to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "connection" | "transfer-encoding" | "content-length"
+        ) {
+            continue;
+        }
+        if let Ok(v) = val.to_str() {
+            out.insert_header((name.as_str(), v));
+        }
+    }
+    let stream = upstream
+        .bytes_stream()
+        .map(|chunk| chunk.map_err(actix_web::error::ErrorBadGateway));
+    out.streaming(stream)
+}
+
+async fn start_authenticated_sse_proxy(
+    host: String,
+    port: u16,
+    protocol: mcp_core::protocol::Protocol,
+    auth: Arc<ServerAuthConfig>,
+) -> Result<()> {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let internal_port = listener.local_addr()?.port();
+    drop(listener);
+
+    let inner_handle = tokio::spawn(async move {
+        let transport = ServerSseTransport::new("127.0.0.1".to_string(), internal_port, protocol);
+        if let Err(e) = Server::start(transport).await {
+            error!("Internal MCP SSE transport failed: {}", e);
+        }
+    });
+
+    // Wait briefly until internal ServerSseTransport begins accepting TCP connections
+    for _ in 0..40 {
+        if tokio::net::TcpStream::connect(("127.0.0.1", internal_port))
+            .await
+            .is_ok()
+        {
+            break;
+        }
+        sleep(Duration::from_millis(25)).await;
+    }
+
+    crate::telemetry::ensure_rustls_crypto_provider();
+    let client = reqwest::Client::builder()
+        .use_rustls_tls()
+        .no_proxy()
+        .build()?;
+    let state = actix_web::web::Data::new(McpProxyState {
+        upstream_port: internal_port,
+        auth,
+        client,
+    });
+
+    info!(
+        "Starting authenticated Evento MCP SSE proxy on http://{}:{}/sse",
+        host, port
+    );
+
+    let srv = actix_web::HttpServer::new(move || {
+        actix_web::App::new()
+            .app_data(state.clone())
+            .default_service(actix_web::web::to(proxy_mcp_sse_request))
+    })
+    .bind((host.as_str(), port))?
+    .run();
+    let server_res = srv.await;
+
+    inner_handle.abort();
+    server_res?;
+    Ok(())
 }

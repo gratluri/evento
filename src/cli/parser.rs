@@ -97,6 +97,10 @@ pub enum Commands {
         /// Local Sled data directory when running standalone embedded MCP
         #[arg(long, value_name = "DIR")]
         data_dir: Option<PathBuf>,
+
+        /// Bearer auth token for remote server or authenticated SSE mode (overrides EVENTO_AUTH_TOKEN)
+        #[arg(long, value_name = "TOKEN")]
+        auth_token: Option<String>,
     },
     /// Start the Evento Server (Admin UI, REST API, Simulator, and optional MCP SSE)
     Server {
@@ -135,6 +139,30 @@ pub enum Commands {
         /// Optional YAML profiles file to seed into Sled on startup
         #[arg(long, value_name = "FILE")]
         profiles: Option<PathBuf>,
+
+        /// Opt-in Bearer token(s), comma-separated for rotation (overrides EVENTO_AUTH_TOKEN)
+        #[arg(long, value_name = "TOKEN")]
+        auth_token: Option<String>,
+
+        /// Opt-in OIDC issuer base URL for RS256/ES256 JWT validation (overrides EVENTO_OIDC_ISSUER)
+        #[arg(long, value_name = "URL")]
+        oidc_issuer: Option<String>,
+
+        /// Expected OIDC JWT audience claim (overrides EVENTO_OIDC_AUDIENCE)
+        #[arg(long, value_name = "AUD")]
+        oidc_audience: Option<String>,
+
+        /// Sled run retention TTL (e.g. '30d', '72h', or '0' to disable; overrides EVENTO_RETENTION_TTL)
+        #[arg(long, value_name = "DURATION")]
+        retention_ttl: Option<String>,
+
+        /// Optional maximum completed runs kept in Sled (overrides EVENTO_RETENTION_MAX_RUNS)
+        #[arg(long, value_name = "COUNT")]
+        retention_max_runs: Option<usize>,
+
+        /// Background retention sweep interval (e.g. '10m'; overrides EVENTO_RETENTION_SWEEP_INTERVAL)
+        #[arg(long, value_name = "DURATION")]
+        retention_sweep_interval: Option<String>,
     },
     /// Manage environment-namespaced auth, TLS, and connection profiles
     Profiles {
@@ -146,8 +174,45 @@ pub enum Commands {
         #[arg(long, global = true, value_name = "DIR")]
         data_dir: Option<PathBuf>,
 
+        /// Bearer auth token when operating against an authenticated --server (overrides EVENTO_AUTH_TOKEN)
+        #[arg(long, global = true, value_name = "TOKEN")]
+        auth_token: Option<String>,
+
         #[command(subcommand)]
         action: ProfileCommands,
+    },
+    /// Manage persistent test cases, versions, and batch YAML import/export
+    Testcases {
+        #[arg(short, long, global = true, value_name = "URL")]
+        server: Option<String>,
+        #[arg(long, global = true, value_name = "DIR")]
+        data_dir: Option<PathBuf>,
+        #[arg(long, global = true, value_name = "TOKEN")]
+        auth_token: Option<String>,
+        #[command(subcommand)]
+        action: TestcaseCommands,
+    },
+    /// Manage named test suites and suite runs
+    Suites {
+        #[arg(short, long, global = true, value_name = "URL")]
+        server: Option<String>,
+        #[arg(long, global = true, value_name = "DIR")]
+        data_dir: Option<PathBuf>,
+        #[arg(long, global = true, value_name = "TOKEN")]
+        auth_token: Option<String>,
+        #[command(subcommand)]
+        action: SuiteCommands,
+    },
+    /// Manage recurring cron and one-time execution schedules
+    Schedules {
+        #[arg(short, long, global = true, value_name = "URL")]
+        server: Option<String>,
+        #[arg(long, global = true, value_name = "DIR")]
+        data_dir: Option<PathBuf>,
+        #[arg(long, global = true, value_name = "TOKEN")]
+        auth_token: Option<String>,
+        #[command(subcommand)]
+        action: ScheduleCommands,
     },
 }
 
@@ -213,4 +278,215 @@ pub enum ProfileCommands {
         #[arg(long, default_value_t = false)]
         insecure_skip_verify: bool,
     },
+}
+
+/// Manage persistent test cases, versions, and batch import/export
+#[derive(Subcommand, Debug)]
+pub enum TestcaseCommands {
+    /// List managed test cases
+    List {
+        #[arg(long)]
+        namespace_prefix: Option<String>,
+        #[arg(long)]
+        tag: Option<String>,
+        #[arg(long)]
+        status: Option<String>,
+        #[arg(long)]
+        story_ref: Option<String>,
+        #[arg(long)]
+        owner: Option<String>,
+        #[arg(long)]
+        env: Option<String>,
+        #[arg(long)]
+        search: Option<String>,
+    },
+    /// Fetch a single managed test case by id
+    Get { id: String },
+    /// Create a managed test case from a YAML plan file
+    Create {
+        #[arg(short, long, value_name = "FILE")]
+        file: PathBuf,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        description: Option<String>,
+        #[arg(long)]
+        status: Option<String>,
+        #[arg(long)]
+        env: Option<String>,
+        #[arg(long = "tag")]
+        tags: Vec<String>,
+        #[arg(long)]
+        owner: Option<String>,
+        #[arg(long)]
+        story_ref: Option<String>,
+    },
+    /// Update an existing managed test case (creates a new immutable version)
+    Update {
+        id: String,
+        #[arg(short, long, value_name = "FILE")]
+        file: Option<PathBuf>,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        status: Option<String>,
+        #[arg(long)]
+        env: Option<String>,
+        #[arg(long = "tag")]
+        tags: Vec<String>,
+        #[arg(long)]
+        story_ref: Option<String>,
+        #[arg(long)]
+        change_note: Option<String>,
+    },
+    /// Delete a managed test case
+    Delete {
+        id: String,
+        #[arg(long, default_value_t = false)]
+        force: bool,
+    },
+    /// List immutable versions for a test case
+    Versions { id: String },
+    /// Run a managed test case on-demand
+    Run {
+        id: String,
+        #[arg(long)]
+        version: Option<u32>,
+        #[arg(long)]
+        env: Option<String>,
+        #[arg(long, default_value_t = false)]
+        wait: bool,
+    },
+    /// List run history linked to a test case
+    History { id: String },
+    /// Verify acceptance-criteria pass/fail across a story_ref or tag
+    Verify {
+        #[arg(long)]
+        story_ref: Option<String>,
+        #[arg(long)]
+        tag: Option<String>,
+    },
+    /// Import YAML test plans recursively from a folder into managed test cases
+    Import {
+        dir: PathBuf,
+        #[arg(long = "tag")]
+        tags: Vec<String>,
+        #[arg(long)]
+        env: Option<String>,
+        #[arg(long)]
+        status: Option<String>,
+        #[arg(long)]
+        owner: Option<String>,
+        #[arg(long)]
+        story_ref: Option<String>,
+        #[arg(long, default_value_t = false)]
+        upsert: bool,
+    },
+    /// Export managed test case YAMLs into a directory tree
+    Export {
+        dir: PathBuf,
+        #[arg(long)]
+        tag: Option<String>,
+    },
+}
+
+/// Manage named test suites and suite runs
+#[derive(Subcommand, Debug)]
+pub enum SuiteCommands {
+    /// List configured suites
+    List,
+    /// Create a suite targeting test case IDs and/or tags
+    Create {
+        #[arg(long)]
+        name: String,
+        #[arg(long = "tc")]
+        test_case_ids: Vec<String>,
+        #[arg(long = "tag")]
+        tag_filter: Vec<String>,
+        #[arg(long)]
+        env: Option<String>,
+        #[arg(long)]
+        concurrency: Option<u32>,
+        #[arg(long, default_value_t = false)]
+        fail_fast: bool,
+        #[arg(long)]
+        description: Option<String>,
+    },
+    /// Fetch a suite by id
+    Get { id: String },
+    /// Delete a suite
+    Delete {
+        id: String,
+        #[arg(long, default_value_t = false)]
+        force: bool,
+    },
+    /// Execute a suite
+    Run {
+        id: String,
+        #[arg(long)]
+        env: Option<String>,
+        #[arg(long, default_value_t = false)]
+        wait: bool,
+    },
+    /// List suite runs
+    Runs {
+        #[arg(long)]
+        suite_id: Option<String>,
+    },
+}
+
+/// Manage cron and one-time execution schedules
+#[derive(Subcommand, Debug)]
+pub enum ScheduleCommands {
+    /// List configured schedules
+    List,
+    /// Create a cron or one-time schedule targeting a test case or suite
+    Create {
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        test_case_id: Option<String>,
+        #[arg(long)]
+        suite_id: Option<String>,
+        #[arg(long)]
+        cron: Option<String>,
+        #[arg(long)]
+        run_at: Option<String>,
+        #[arg(long, default_value = "UTC")]
+        timezone: String,
+        #[arg(long)]
+        env: Option<String>,
+        #[arg(long, default_value_t = false)]
+        disabled: bool,
+    },
+    /// Fetch a schedule by id
+    Get { id: String },
+    /// Update an existing schedule's name, target, cadence, timezone, env, or enabled state
+    Update {
+        id: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        test_case_id: Option<String>,
+        #[arg(long)]
+        suite_id: Option<String>,
+        #[arg(long)]
+        cron: Option<String>,
+        #[arg(long)]
+        run_at: Option<String>,
+        #[arg(long)]
+        timezone: Option<String>,
+        #[arg(long)]
+        env: Option<String>,
+        #[arg(long)]
+        enabled: Option<bool>,
+    },
+    /// Pause an enabled schedule
+    Pause { id: String },
+    /// Resume a paused schedule
+    Resume { id: String },
+    /// Delete a schedule
+    Delete { id: String },
+    /// Show execution trigger history for a schedule
+    History { id: String },
 }

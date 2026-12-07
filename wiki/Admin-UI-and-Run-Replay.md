@@ -5,6 +5,7 @@ The Evento Admin UI (`ui/`) is built with React 19, TypeScript, Vite, Tailwind C
 ## Key Features
 
 - <img src="https://raw.githubusercontent.com/gratluri/evento/master/evento-asset-library/assets/icons/adaptive/throughput-rps.svg" width="18" height="18" alt="Metrics" /> **System Health & Live Metrics:** Core Engine, Sled, Postgres, and MCP status cards alongside CPU, Memory, Network I/O, and Test Lifecycle charts.
+- **Prometheus `/metrics` Exposition:** `GET /metrics` exports Prometheus `0.0.4` gauges, counters, and live per-step latency histograms (`evento_steps_total` and `evento_step_duration_seconds` labeled by `protocol`, `namespace`, `step`, and `env`, plus `evento_process_cpu_percent` and `evento_process_memory_used_bytes` RSS) for Grafana dashboards.
 - <img src="https://raw.githubusercontent.com/gratluri/evento/master/evento-asset-library/assets/icons/adaptive/status-verify.svg" width="18" height="18" alt="Status" /> **Gradient Failed Status Pills:** Failed runs display `Failed · {pct}%` with a green-to-rose linear gradient indicating the percentage of steps that succeeded.
 - <img src="https://raw.githubusercontent.com/gratluri/evento/master/evento-asset-library/assets/icons/adaptive/replay-traffic.svg" width="18" height="18" alt="Replay" /> **Single & Batch Run Replay:**
   - Click the highlighted **Replay** button on any replayable row or in the detail header to re-run immediately (`POST /api/v1/tests/runs/{run_id}/replay`).
@@ -12,4 +13,5 @@ The Evento Admin UI (`ui/`) is built with React 19, TypeScript, Vite, Tailwind C
   - Select multiple rows for batch replay (`POST /api/v1/tests/runs/replay`), with per-run outcomes (`202` / `207 Multi-Status` / `429`).
   - Follow parent (`Replayed from`) and child (`Replays`) lineage links in the Run Inspector.
 - <img src="https://raw.githubusercontent.com/gratluri/evento/master/evento-asset-library/assets/icons/adaptive/context-diff.svg" width="18" height="18" alt="Context Diff" /> **VU Step Timeline & Context Diffs:** Inspect per-VU step latency, assertions, added/modified/removed context variables, and redacted request/response traces.
+- **Managed Test Cases, Suites & Schedules:** Create and edit versioned YAML test cases (`draft|active|archived`), filter by tag or `story_ref`, inspect immutable `v1`/`v2` snapshots, run suites with aggregate pass/fail gates, manage cron and one-time schedules (`timezone`, trigger history), and trace lineage back from `RunInspector`.
 - **Collapsible Sidebar & Product Version:** Collapse the left menu to icon-only mode; the current `Evento v<version>` badge is pinned at bottom-left.

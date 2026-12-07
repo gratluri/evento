@@ -1,0 +1,10 @@
+# Negative Guardrail 11.A1: config.env MUST NOT reference {{...}} placeholders
+test: cookbook.negative.global_var_env_self_reference
+config:
+  env: "{{target_env}}"
+  virtual_users: 1
+scenario:
+  - name: unreachable_step
+    protocol: http
+    endpoint: http://127.0.0.1:8080/get
+    method: GET

@@ -2,13 +2,15 @@ use crate::admin::api::ReplayConfigOverrides;
 use crate::admin::metrics::PrometheusMetrics;
 use crate::admin::server::{LimitExceeded, RunLimiter};
 use crate::dsl::dsl_parser::TestPlan;
-use crate::engine::compiler::{Compiler, validate_profile_references};
-use crate::engine::context::redact_map;
+use crate::dsl::globals::inspect_yaml_header;
+use crate::engine::compiler::{
+    Compiler, scrub_plan_for_storage, validate_profile_references_with_vars,
+};
 use crate::engine::manager::RunManager;
 use crate::engine::state::RunState;
 use crate::engine::storage::postgres_store::PostgresStore;
 use crate::engine::storage::sled_store::SledStore;
-use crate::profiles::{ProfileRegistry, SledProfileStore};
+use crate::profiles::{CompositeSecretResolver, ProfileRegistry, SledProfileStore, normalize_env};
 use crate::testcases::models::{
     SuiteRecord, SuiteRunMember, SuiteRunRecord, SuiteRunState, TestCaseError,
 };
@@ -163,20 +165,45 @@ pub async fn launch_test_case_run(
         (tc.version, tc.yaml_content.clone(), tc.env.clone())
     };
 
-    let test_plan = TestPlan::from_yaml_str(&yaml_content)
-        .map_err(|e| LaunchError::Validation(e.to_string()))?;
-    let mut exec_plan =
-        Compiler::compile(&test_plan).map_err(|e| LaunchError::Validation(e.to_string()))?;
+    let profile_registry = Arc::new(ProfileRegistry::new(Some(Arc::clone(&ctx.profiles)), None));
+    let header =
+        inspect_yaml_header(&yaml_content).map_err(|e| LaunchError::Validation(e.to_string()))?;
 
-    // Inherit managed test case default env when YAML leaves env as 'default'.
-    if exec_plan.config.env == "default"
-        && let Some(tc_env) = default_env
+    let override_env = opts
+        .env
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            opts.overrides
+                .as_ref()
+                .and_then(|o| o.env.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+    let fallback_env = header.env.as_deref().or_else(|| {
+        default_env
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-    {
-        exec_plan.config.env = tc_env.to_string();
-    }
+    });
+    let effective_env = normalize_env(override_env.or(fallback_env));
+    let strict_override = opts
+        .strict_variables
+        .or_else(|| opts.overrides.as_ref().and_then(|o| o.strict_variables));
+
+    let resolver = CompositeSecretResolver::with_defaults();
+    let resolved_vars = profile_registry
+        .resolve_variables(&effective_env, header.test_namespace.as_deref(), &resolver)
+        .await
+        .map_err(|e| LaunchError::Validation(format!("Global variable error: {e}")))?;
+
+    let test_plan =
+        TestPlan::from_yaml_str_with_globals(&yaml_content, &resolved_vars, strict_override)
+            .map_err(|e| LaunchError::Validation(e.to_string()))?;
+    let mut exec_plan =
+        Compiler::compile(&test_plan).map_err(|e| LaunchError::Validation(e.to_string()))?;
+    exec_plan.config.env = effective_env;
 
     validate_and_apply_overrides(&mut exec_plan, &opts).map_err(LaunchError::Validation)?;
     exec_plan.metadata.test_case_id = Some(tc.id.clone());
@@ -184,8 +211,7 @@ pub async fn launch_test_case_run(
     exec_plan.metadata.suite_run_id = opts.suite_run_id.clone();
     exec_plan.metadata.schedule_id = opts.schedule_id.clone();
 
-    let profile_registry = Arc::new(ProfileRegistry::new(Some(Arc::clone(&ctx.profiles)), None));
-    validate_profile_references(&exec_plan, &profile_registry)
+    validate_profile_references_with_vars(&exec_plan, &profile_registry, Some(&resolved_vars))
         .map_err(|e| LaunchError::Validation(format!("Invalid profile reference: {e}")))?;
 
     let permit = ctx
@@ -196,10 +222,7 @@ pub async fn launch_test_case_run(
     let run_id = exec_plan.run_id.clone();
     let namespace = exec_plan.namespace.clone();
 
-    let mut storage_plan = exec_plan.clone();
-    if !storage_plan.initial_variables.is_empty() {
-        storage_plan.initial_variables = redact_map(&storage_plan.initial_variables);
-    }
+    let storage_plan = scrub_plan_for_storage(&exec_plan, &resolved_vars.secret_values);
 
     let plan_json =
         serde_json::to_string(&storage_plan).map_err(|e| LaunchError::Storage(e.to_string()))?;
@@ -222,11 +245,13 @@ pub async fn launch_test_case_run(
     let tc_store_clone = Arc::clone(&ctx.testcases);
     let tc_id_clone = tc.id.clone();
     let run_id_clone = run_id.clone();
+    let resolved_arc = Arc::new(resolved_vars);
 
     let handle = tokio::spawn(async move {
         let _permit = permit;
         let mut manager = RunManager::with_postgres(exec_plan, Arc::clone(&sled_clone), pg_opt)
-            .with_profiles(profile_registry);
+            .with_profiles(profile_registry)
+            .with_resolved_variables(resolved_arc);
         if let Some(prom) = prom_clone {
             manager = manager.with_prometheus(prom);
         }

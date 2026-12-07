@@ -218,12 +218,14 @@ pub enum Commands {
 
 #[derive(Subcommand, Debug)]
 pub enum ProfileCommands {
-    /// List profiles (filtered optionally by environment and kind)
+    /// List profiles (filtered optionally by environment, kind, and variable scope)
     List {
         #[arg(long, value_name = "ENV")]
         env: Option<String>,
         #[arg(long, value_name = "KIND")]
         kind: Option<String>,
+        #[arg(long, value_name = "SCOPE")]
+        scope: Option<String>,
     },
     /// Fetch a single masked profile by environment, kind, and name
     Get {
@@ -231,9 +233,11 @@ pub enum ProfileCommands {
         env: String,
         #[arg(long, value_name = "KIND")]
         kind: String,
+        #[arg(long, value_name = "SCOPE")]
+        scope: Option<String>,
         name: String,
     },
-    /// Create a new profile from a YAML/JSON definition file
+    /// Create a new profile from a YAML/JSON definition file or CLI flags (for variables)
     Create {
         #[arg(long, default_value = "default", value_name = "ENV")]
         env: String,
@@ -241,9 +245,19 @@ pub enum ProfileCommands {
         kind: String,
         name: String,
         #[arg(short, long, value_name = "FILE")]
-        file: PathBuf,
+        file: Option<PathBuf>,
+        #[arg(long, default_value = "*", value_name = "SCOPE")]
+        scope: String,
+        #[arg(long = "type", default_value = "string", value_name = "TYPE")]
+        var_type: String,
+        #[arg(long, value_name = "VALUE")]
+        value: Option<String>,
+        #[arg(long, default_value_t = false)]
+        secret: bool,
+        #[arg(long, value_name = "TEXT")]
+        description: Option<String>,
     },
-    /// Update an existing profile from a YAML/JSON definition file
+    /// Update an existing profile from a YAML/JSON definition file or CLI flags (for variables)
     Update {
         #[arg(long, default_value = "default", value_name = "ENV")]
         env: String,
@@ -251,7 +265,17 @@ pub enum ProfileCommands {
         kind: String,
         name: String,
         #[arg(short, long, value_name = "FILE")]
-        file: PathBuf,
+        file: Option<PathBuf>,
+        #[arg(long, default_value = "*", value_name = "SCOPE")]
+        scope: String,
+        #[arg(long = "type", default_value = "string", value_name = "TYPE")]
+        var_type: String,
+        #[arg(long, value_name = "VALUE")]
+        value: Option<String>,
+        #[arg(long, default_value_t = false)]
+        secret: bool,
+        #[arg(long, value_name = "TEXT")]
+        description: Option<String>,
     },
     /// Delete a profile (fails with conflict if referenced unless --force is passed)
     Delete {
@@ -259,6 +283,8 @@ pub enum ProfileCommands {
         env: String,
         #[arg(long, value_name = "KIND")]
         kind: String,
+        #[arg(long, value_name = "SCOPE")]
+        scope: Option<String>,
         name: String,
         #[arg(long, default_value_t = false)]
         force: bool,

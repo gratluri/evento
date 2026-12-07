@@ -1,12 +1,18 @@
 use crate::engine::storage::sled_store::SledStore;
 use crate::profiles::models::{
-    AuthProfile, ConnectionProfile, DEFAULT_ENV, EnvironmentSummary, ProfileError, ProfileKind,
-    ProfileView, StoredProfile, TlsCertMetadata, TlsProfile, normalize_env,
-    validate_profile_identifier,
+    AuthProfile, ConnectionProfile, DEFAULT_ENV, EnvironmentSummary, GLOBAL_VARIABLE_SCOPE,
+    ProfileError, ProfileKind, ProfileView, StoredProfile, TlsCertMetadata, TlsProfile,
+    VariableProfile, VariableValue, decode_scope_key, encode_scope_key, normalize_env,
+    validate_profile_identifier, validate_variable_scope,
 };
 use crate::profiles::secrets::{
-    Aes256GcmCipher, decrypt_auth_profile, decrypt_connection_profile, decrypt_tls_profile,
-    encrypt_auth_profile, encrypt_connection_profile, encrypt_tls_profile,
+    Aes256GcmCipher, CompositeSecretResolver, decrypt_auth_profile, decrypt_connection_profile,
+    decrypt_tls_profile, decrypt_variable_profile, encrypt_auth_profile,
+    encrypt_connection_profile, encrypt_tls_profile, encrypt_variable_profile,
+};
+use crate::profiles::variables::{
+    ResolvedVariables, candidate_scopes, interpolate_auth_profile, interpolate_connection_profile,
+    resolve_variable_graph, resolve_variable_graph_sync, validate_variable_cycles,
 };
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -30,7 +36,27 @@ fn parse_profile_key(key: &str) -> Option<(String, ProfileKind, String)> {
     Some((env, kind, name))
 }
 
-/// Encrypted Sled-backed storage for environment-namespaced auth, TLS, and connection profiles.
+fn variable_key(env: &str, scope: &str, name: &str) -> String {
+    format!(
+        "{PROFILE_KEY_PREFIX}{env}:variables:{}:{name}",
+        encode_scope_key(scope)
+    )
+}
+
+fn parse_variable_key(key: &str) -> Option<(String, String, String)> {
+    let rest = key.strip_prefix(PROFILE_KEY_PREFIX)?;
+    let mut parts = rest.splitn(4, ':');
+    let env = parts.next()?.to_string();
+    let kind_str = parts.next()?;
+    if kind_str != ProfileKind::Variables.as_str() {
+        return None;
+    }
+    let scope_key = parts.next()?;
+    let name = parts.next()?.to_string();
+    Some((env, decode_scope_key(scope_key).to_string(), name))
+}
+
+/// Encrypted Sled-backed storage for environment-namespaced auth, TLS, connection, and variable profiles.
 #[derive(Debug, Clone)]
 pub struct SledProfileStore {
     sled: Arc<SledStore>,
@@ -467,21 +493,243 @@ impl SledProfileStore {
     }
 
     // -------------------------------------------------------------------------
+    // Variables CRUD
+    // -------------------------------------------------------------------------
+
+    pub fn create_variable(
+        &self,
+        env: Option<&str>,
+        name: &str,
+        mut spec: VariableProfile,
+    ) -> Result<ProfileView<VariableProfile>, ProfileError> {
+        let env = validate_profile_identifier("env", &normalize_env(env))?;
+        let name = validate_profile_identifier("name", name)?;
+        spec.scope = validate_variable_scope(&spec.scope)?;
+        spec.validate()?;
+
+        let key = variable_key(&env, &spec.scope, &name);
+        if self.get_raw_checked(&key)?.is_some() {
+            return Err(ProfileError::AlreadyExists {
+                env,
+                kind: format!("variables (scope '{}')", spec.scope),
+                name,
+            });
+        }
+
+        let mut scope_vars = self.collect_scope_map_decrypted(&env, &spec.scope)?;
+        scope_vars.insert(name.clone(), spec.clone());
+        validate_variable_cycles(&scope_vars)?;
+
+        let encrypted_spec = encrypt_variable_profile(self.cipher.as_ref(), &spec)?;
+        let stored = StoredProfile {
+            name,
+            env,
+            version: 1,
+            updated_at: Utc::now(),
+            spec: encrypted_spec,
+        };
+        self.put_json(&key, &stored)?;
+        Ok(variable_view(StoredProfile { spec, ..stored }))
+    }
+
+    pub fn update_variable(
+        &self,
+        env: Option<&str>,
+        scope_override: Option<&str>,
+        name: &str,
+        mut spec: VariableProfile,
+    ) -> Result<ProfileView<VariableProfile>, ProfileError> {
+        let env = validate_profile_identifier("env", &normalize_env(env))?;
+        let name = validate_profile_identifier("name", name)?;
+        let raw_scope = scope_override.unwrap_or(&spec.scope);
+        let scope = validate_variable_scope(raw_scope)?;
+        spec.scope = scope.clone();
+
+        let existing = self.get_variable_decrypted(&env, &scope, &name)?;
+        spec.preserve_secrets_from(&existing.spec);
+        spec.validate()?;
+
+        let mut scope_vars = self.collect_scope_map_decrypted(&env, &scope)?;
+        scope_vars.insert(name.clone(), spec.clone());
+        validate_variable_cycles(&scope_vars)?;
+
+        let encrypted_spec = encrypt_variable_profile(self.cipher.as_ref(), &spec)?;
+        let stored = StoredProfile {
+            name: name.clone(),
+            env: env.clone(),
+            version: existing.version.saturating_add(1),
+            updated_at: Utc::now(),
+            spec: encrypted_spec,
+        };
+        self.put_json(&variable_key(&env, &scope, &name), &stored)?;
+        Ok(variable_view(StoredProfile { spec, ..stored }))
+    }
+
+    pub fn upsert_variable(
+        &self,
+        env: Option<&str>,
+        name: &str,
+        mut spec: VariableProfile,
+    ) -> Result<ProfileView<VariableProfile>, ProfileError> {
+        let norm_env = normalize_env(env);
+        let scope = validate_variable_scope(&spec.scope)?;
+        spec.scope = scope.clone();
+        if self
+            .get_raw_checked(&variable_key(&norm_env, &scope, name))?
+            .is_some()
+        {
+            self.update_variable(Some(&norm_env), Some(&scope), name, spec)
+        } else {
+            self.create_variable(Some(&norm_env), name, spec)
+        }
+    }
+
+    pub fn get_variable_decrypted(
+        &self,
+        env: &str,
+        scope: &str,
+        name: &str,
+    ) -> Result<StoredProfile<VariableProfile>, ProfileError> {
+        let norm_scope = validate_variable_scope(scope)?;
+        let key = variable_key(env, &norm_scope, name);
+        let stored: StoredProfile<VariableProfile> =
+            self.get_json(&key)?.ok_or_else(|| ProfileError::NotFound {
+                env: env.to_string(),
+                kind: format!("variables (scope '{norm_scope}')"),
+                name: name.to_string(),
+            })?;
+        let decrypted = decrypt_variable_profile(self.cipher.as_ref(), &stored.spec)?;
+        Ok(StoredProfile {
+            spec: decrypted,
+            ..stored
+        })
+    }
+
+    pub fn get_variable_masked(
+        &self,
+        env: Option<&str>,
+        scope: Option<&str>,
+        name: &str,
+    ) -> Result<ProfileView<VariableProfile>, ProfileError> {
+        let env = normalize_env(env);
+        let scope = scope.unwrap_or(GLOBAL_VARIABLE_SCOPE);
+        let stored = self.get_variable_decrypted(&env, scope, name)?;
+        Ok(variable_view(stored))
+    }
+
+    pub fn list_variables(
+        &self,
+        env: Option<&str>,
+        scope_filter: Option<&str>,
+    ) -> Result<Vec<ProfileView<VariableProfile>>, ProfileError> {
+        let norm_scope_filter = match scope_filter.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(s) => Some(validate_variable_scope(s)?),
+            None => None,
+        };
+        let list = self.list_variables_decrypted(env)?;
+        let mut out: Vec<ProfileView<VariableProfile>> = list
+            .into_iter()
+            .filter(|item| {
+                norm_scope_filter
+                    .as_ref()
+                    .is_none_or(|f| item.spec.scope == *f)
+            })
+            .map(variable_view)
+            .collect();
+        out.sort_by(|a, b| {
+            a.env
+                .cmp(&b.env)
+                .then_with(|| a.spec.scope.cmp(&b.spec.scope))
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        Ok(out)
+    }
+
+    pub fn list_variables_decrypted(
+        &self,
+        env: Option<&str>,
+    ) -> Result<Vec<StoredProfile<VariableProfile>>, ProfileError> {
+        let prefix = match env.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(e) => format!(
+                "{PROFILE_KEY_PREFIX}{e}:{}:",
+                ProfileKind::Variables.as_str()
+            ),
+            None => PROFILE_KEY_PREFIX.to_string(),
+        };
+        let entries = self.scan_raw_checked(&prefix)?;
+        let mut out = Vec::new();
+        for (key, bytes) in entries {
+            if let Some((_, _scope, _name)) = parse_variable_key(&key) {
+                let stored: StoredProfile<VariableProfile> = serde_json::from_slice(&bytes)
+                    .map_err(|e| {
+                        ProfileError::Storage(format!("corrupt variable profile '{key}': {e}"))
+                    })?;
+                let decrypted = decrypt_variable_profile(self.cipher.as_ref(), &stored.spec)?;
+                out.push(StoredProfile {
+                    spec: decrypted,
+                    ..stored
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn delete_variable(
+        &self,
+        env: Option<&str>,
+        scope: Option<&str>,
+        name: &str,
+    ) -> Result<(), ProfileError> {
+        let env = validate_profile_identifier("env", &normalize_env(env))?;
+        let name = validate_profile_identifier("name", name)?;
+        let scope = validate_variable_scope(scope.unwrap_or(GLOBAL_VARIABLE_SCOPE))?;
+        let key = variable_key(&env, &scope, &name);
+
+        if self.get_raw_checked(&key)?.is_none() {
+            return Err(ProfileError::NotFound {
+                env,
+                kind: format!("variables (scope '{scope}')"),
+                name,
+            });
+        }
+
+        self.sled
+            .delete_raw(&key)
+            .map_err(|e| ProfileError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    fn collect_scope_map_decrypted(
+        &self,
+        env: &str,
+        scope: &str,
+    ) -> Result<HashMap<String, VariableProfile>, ProfileError> {
+        let mut map = HashMap::new();
+        for item in self.list_variables_decrypted(Some(env))? {
+            if item.spec.scope == scope {
+                map.insert(item.name, item.spec);
+            }
+        }
+        Ok(map)
+    }
+
+    // -------------------------------------------------------------------------
     // Environments & Referential Delete Protection
     // -------------------------------------------------------------------------
 
     /// Lists all environment namespaces currently holding profiles (always including `"default"`).
     pub fn list_environments(&self) -> Result<Vec<EnvironmentSummary>, ProfileError> {
-        let mut counts: BTreeMap<String, (usize, usize, usize)> = BTreeMap::new();
-        counts.insert(DEFAULT_ENV.to_string(), (0, 0, 0));
+        let mut counts: BTreeMap<String, (usize, usize, usize, usize)> = BTreeMap::new();
+        counts.insert(DEFAULT_ENV.to_string(), (0, 0, 0, 0));
 
         for (key, _) in self.scan_raw_checked(PROFILE_KEY_PREFIX)? {
             if let Some((env, kind, _)) = parse_profile_key(&key) {
-                let entry = counts.entry(env).or_insert((0, 0, 0));
+                let entry = counts.entry(env).or_insert((0, 0, 0, 0));
                 match kind {
                     ProfileKind::Auth => entry.0 += 1,
                     ProfileKind::Tls => entry.1 += 1,
                     ProfileKind::Connections => entry.2 += 1,
+                    ProfileKind::Variables => entry.3 += 1,
                 }
             }
         }
@@ -489,11 +737,14 @@ impl SledProfileStore {
         Ok(counts
             .into_iter()
             .map(
-                |(name, (auth_count, tls_count, connection_count))| EnvironmentSummary {
-                    name,
-                    auth_count,
-                    tls_count,
-                    connection_count,
+                |(name, (auth_count, tls_count, connection_count, variable_count))| {
+                    EnvironmentSummary {
+                        name,
+                        auth_count,
+                        tls_count,
+                        connection_count,
+                        variable_count,
+                    }
                 },
             )
             .collect())
@@ -507,6 +758,10 @@ impl SledProfileStore {
         name: &str,
         force: bool,
     ) -> Result<(), ProfileError> {
+        if kind == ProfileKind::Variables {
+            return self.delete_variable(env, Some(GLOBAL_VARIABLE_SCOPE), name);
+        }
+
         let env = validate_profile_identifier("env", &normalize_env(env))?;
         let name = validate_profile_identifier("name", name)?;
         let key = profile_key(&env, kind, &name);
@@ -553,7 +808,7 @@ impl SledProfileStore {
             let referenced = match kind {
                 ProfileKind::Auth => conn.spec.auth_profile.as_deref() == Some(name),
                 ProfileKind::Tls => conn.spec.tls_profile.as_deref() == Some(name),
-                ProfileKind::Connections => false,
+                ProfileKind::Connections | ProfileKind::Variables => false,
             };
             if !referenced {
                 continue;
@@ -747,9 +1002,111 @@ fn connection_view(stored: StoredProfile<ConnectionProfile>) -> ProfileView<Conn
     }
 }
 
+fn variable_view(stored: StoredProfile<VariableProfile>) -> ProfileView<VariableProfile> {
+    let (masked_spec, has_secret) = stored.spec.masked();
+    ProfileView {
+        name: stored.name,
+        env: stored.env,
+        version: stored.version,
+        updated_at: stored.updated_at,
+        has_secret,
+        tls_metadata: None,
+        spec: masked_spec,
+    }
+}
+
 // =============================================================================
 // YAML File Loader & Unified Runtime Registry
 // =============================================================================
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum VariableYamlScalar {
+    Bool(bool),
+    Integer(i64),
+    Float(f64),
+    String(String),
+}
+
+impl VariableYamlScalar {
+    fn into_variable_value(self) -> VariableValue {
+        match self {
+            Self::Bool(b) => VariableValue::Bool(b),
+            Self::Integer(n) => VariableValue::Integer(n),
+            Self::Float(f) => VariableValue::Float(f),
+            Self::String(s) => VariableValue::String(s),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum VariableYamlValueField {
+    Tagged(VariableValue),
+    Scalar(VariableYamlScalar),
+}
+
+impl VariableYamlValueField {
+    fn into_variable_value(self) -> VariableValue {
+        match self {
+            Self::Tagged(v) => v,
+            Self::Scalar(s) => s.into_variable_value(),
+        }
+    }
+}
+
+fn default_yaml_var_scope() -> String {
+    GLOBAL_VARIABLE_SCOPE.to_string()
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct VariableYamlObject {
+    pub value: VariableYamlValueField,
+    #[serde(default = "default_yaml_var_scope")]
+    pub scope: String,
+    #[serde(default)]
+    pub secret: bool,
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+impl VariableYamlObject {
+    fn into_profile(self) -> VariableProfile {
+        VariableProfile {
+            value: self.value.into_variable_value(),
+            scope: self.scope,
+            secret: self.secret,
+            description: self.description,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum VariableYamlEntry {
+    Scalar(VariableYamlScalar),
+    Object(VariableYamlObject),
+    Multiple(Vec<VariableYamlObject>),
+}
+
+impl VariableYamlEntry {
+    fn into_profiles(self) -> Vec<VariableProfile> {
+        match self {
+            Self::Scalar(s) => vec![VariableProfile {
+                value: s.into_variable_value(),
+                scope: GLOBAL_VARIABLE_SCOPE.to_string(),
+                secret: false,
+                description: None,
+            }],
+            Self::Object(obj) => vec![obj.into_profile()],
+            Self::Multiple(items) => items
+                .into_iter()
+                .map(VariableYamlObject::into_profile)
+                .collect(),
+        }
+    }
+}
 
 #[derive(Debug, Default, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -760,6 +1117,8 @@ pub struct EnvironmentProfilesSection {
     pub tls_profiles: HashMap<String, TlsProfile>,
     #[serde(default)]
     pub connections: HashMap<String, ConnectionProfile>,
+    #[serde(default)]
+    pub variables: HashMap<String, VariableYamlEntry>,
 }
 
 /// Top-level schema for `~/.evento/profiles.yaml` and `--profiles <file>`.
@@ -774,6 +1133,8 @@ pub struct ProfilesFile {
     pub tls_profiles: HashMap<String, TlsProfile>,
     #[serde(default)]
     pub connections: HashMap<String, ConnectionProfile>,
+    #[serde(default)]
+    pub variables: HashMap<String, VariableYamlEntry>,
 }
 
 /// Validated in-memory profile overlay loaded from a YAML file.
@@ -782,6 +1143,7 @@ pub struct FileProfilesOverlay {
     auth: HashMap<(String, String), StoredProfile<AuthProfile>>,
     tls: HashMap<(String, String), StoredProfile<TlsProfile>>,
     connections: HashMap<(String, String), StoredProfile<ConnectionProfile>>,
+    variables: HashMap<(String, String, String), StoredProfile<VariableProfile>>,
 }
 
 /// Loads and validates `profiles.yaml` files for CLI runs and server seeding.
@@ -810,6 +1172,7 @@ impl FileProfileLoader {
         if !parsed.auth_profiles.is_empty()
             || !parsed.tls_profiles.is_empty()
             || !parsed.connections.is_empty()
+            || !parsed.variables.is_empty()
         {
             sections.push((
                 DEFAULT_ENV.to_string(),
@@ -817,6 +1180,7 @@ impl FileProfileLoader {
                     auth_profiles: parsed.auth_profiles,
                     tls_profiles: parsed.tls_profiles,
                     connections: parsed.connections,
+                    variables: parsed.variables,
                 },
             ));
         }
@@ -824,6 +1188,9 @@ impl FileProfileLoader {
             let valid_env = validate_profile_identifier("env", &env_name)?;
             sections.push((valid_env, sec));
         }
+
+        let mut cycle_groups: HashMap<(String, String), HashMap<String, VariableProfile>> =
+            HashMap::new();
 
         for (env, sec) in sections {
             for (name, spec) in sec.auth_profiles {
@@ -868,6 +1235,38 @@ impl FileProfileLoader {
                     },
                 );
             }
+            for (name, entry) in sec.variables {
+                let valid_name = validate_profile_identifier("variable", &name)?;
+                for mut spec in entry.into_profiles() {
+                    spec.scope = validate_variable_scope(&spec.scope)?;
+                    spec.validate()?;
+                    let key = (env.clone(), spec.scope.clone(), valid_name.clone());
+                    if overlay.variables.contains_key(&key) {
+                        return Err(ProfileError::Validation(format!(
+                            "duplicate variable '{valid_name}' in env '{env}' scope '{}'",
+                            spec.scope
+                        )));
+                    }
+                    cycle_groups
+                        .entry((env.clone(), spec.scope.clone()))
+                        .or_default()
+                        .insert(valid_name.clone(), spec.clone());
+                    overlay.variables.insert(
+                        key,
+                        StoredProfile {
+                            name: valid_name.clone(),
+                            env: env.clone(),
+                            version: 1,
+                            updated_at: now,
+                            spec,
+                        },
+                    );
+                }
+            }
+        }
+
+        for scope_map in cycle_groups.values() {
+            validate_variable_cycles(scope_map)?;
         }
 
         Ok(overlay)
@@ -903,6 +1302,10 @@ impl FileProfilesOverlay {
             store.upsert_connection(Some(env), name, item.spec.clone())?;
             count += 1;
         }
+        for ((env, _scope, name), item) in &self.variables {
+            store.upsert_variable(Some(env), name, item.spec.clone())?;
+            count += 1;
+        }
         Ok(count)
     }
 }
@@ -930,8 +1333,120 @@ impl ProfileRegistry {
         Self { sled, overlay }
     }
 
+    /// Collects raw variable definitions applying 2D precedence `(env, test_namespace) -> ... -> (default, *)`.
+    pub fn collect_effective_raw_variables(
+        &self,
+        env: &str,
+        test_namespace: Option<&str>,
+    ) -> Result<HashMap<String, StoredProfile<VariableProfile>>, ProfileError> {
+        let norm_env = normalize_env(Some(env));
+        let scopes = candidate_scopes(test_namespace);
+        let mut env_order = vec![norm_env.clone()];
+        if norm_env != DEFAULT_ENV {
+            env_order.push(DEFAULT_ENV.to_string());
+        }
+
+        // Index overlay and sled items by (env, scope) once so lookup walks in exact 2D priority order.
+        let mut overlay_index: HashMap<(String, String), Vec<StoredProfile<VariableProfile>>> =
+            HashMap::new();
+        if let Some(overlay) = &self.overlay {
+            for ((item_env, item_scope, _), stored) in &overlay.variables {
+                if env_order.iter().any(|e| e == item_env) {
+                    overlay_index
+                        .entry((item_env.clone(), item_scope.clone()))
+                        .or_default()
+                        .push(stored.clone());
+                }
+            }
+        }
+
+        let mut sled_index: HashMap<(String, String), Vec<StoredProfile<VariableProfile>>> =
+            HashMap::new();
+        if let Some(sled) = &self.sled {
+            for target_env in &env_order {
+                for stored in sled.list_variables_decrypted(Some(target_env))? {
+                    sled_index
+                        .entry((stored.env.clone(), stored.spec.scope.clone()))
+                        .or_default()
+                        .push(stored);
+                }
+            }
+        }
+
+        let mut collected: HashMap<String, StoredProfile<VariableProfile>> = HashMap::new();
+        for target_env in &env_order {
+            for scope in &scopes {
+                let key = (target_env.clone(), scope.clone());
+                if let Some(items) = overlay_index.get(&key) {
+                    for stored in items {
+                        collected
+                            .entry(stored.name.clone())
+                            .or_insert_with(|| stored.clone());
+                    }
+                }
+                if let Some(items) = sled_index.get(&key) {
+                    for stored in items {
+                        collected
+                            .entry(stored.name.clone())
+                            .or_insert_with(|| stored.clone());
+                    }
+                }
+            }
+        }
+
+        Ok(collected)
+    }
+
+    /// Resolves all effective global variables for `(env, test_namespace)` asynchronously.
+    pub async fn resolve_variables(
+        &self,
+        env: &str,
+        test_namespace: Option<&str>,
+        resolver: &CompositeSecretResolver,
+    ) -> Result<ResolvedVariables, ProfileError> {
+        let raw = self.collect_effective_raw_variables(env, test_namespace)?;
+        resolve_variable_graph(raw, resolver).await
+    }
+
+    /// Resolves all effective global variables for `(env, test_namespace)` synchronously.
+    pub fn resolve_variables_sync(
+        &self,
+        env: &str,
+        test_namespace: Option<&str>,
+        resolver: &CompositeSecretResolver,
+    ) -> Result<ResolvedVariables, ProfileError> {
+        let raw = self.collect_effective_raw_variables(env, test_namespace)?;
+        resolve_variable_graph_sync(raw, resolver)
+    }
+
     /// Resolves an auth profile using `(env, name)` then `("default", name)` fallback.
     pub fn resolve_auth(
+        &self,
+        env: &str,
+        name: &str,
+    ) -> Result<Option<StoredProfile<AuthProfile>>, ProfileError> {
+        self.resolve_auth_with_vars(env, name, None, false)
+    }
+
+    /// Resolves an auth profile and optionally interpolates `{{var}}` placeholders in memory.
+    pub fn resolve_auth_with_vars(
+        &self,
+        env: &str,
+        name: &str,
+        vars: Option<&ResolvedVariables>,
+        strict: bool,
+    ) -> Result<Option<StoredProfile<AuthProfile>>, ProfileError> {
+        let found = self.resolve_raw_auth(env, name)?;
+        match (found, vars) {
+            (Some(mut stored), Some(v)) => {
+                stored.spec = interpolate_auth_profile(&stored.spec, v, strict)?;
+                Ok(Some(stored))
+            }
+            (other, _) => Ok(other),
+        }
+    }
+
+    fn resolve_raw_auth(
         &self,
         env: &str,
         name: &str,
@@ -1000,6 +1515,32 @@ impl ProfileRegistry {
 
     /// Resolves a connection profile using `(env, name)` then `("default", name)` fallback.
     pub fn resolve_connection(
+        &self,
+        env: &str,
+        name: &str,
+    ) -> Result<Option<StoredProfile<ConnectionProfile>>, ProfileError> {
+        self.resolve_connection_with_vars(env, name, None, false)
+    }
+
+    /// Resolves a connection profile and optionally interpolates `{{var}}` placeholders in memory.
+    pub fn resolve_connection_with_vars(
+        &self,
+        env: &str,
+        name: &str,
+        vars: Option<&ResolvedVariables>,
+        strict: bool,
+    ) -> Result<Option<StoredProfile<ConnectionProfile>>, ProfileError> {
+        let found = self.resolve_raw_connection(env, name)?;
+        match (found, vars) {
+            (Some(mut stored), Some(v)) => {
+                stored.spec = interpolate_connection_profile(&stored.spec, v, strict)?;
+                Ok(Some(stored))
+            }
+            (other, _) => Ok(other),
+        }
+    }
+
+    fn resolve_raw_connection(
         &self,
         env: &str,
         name: &str,

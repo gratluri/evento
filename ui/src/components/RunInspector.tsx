@@ -532,6 +532,40 @@ export function RunInspector({
           </div>
         </div>
 
+        {/* Resolved Global Variables Audit Snapshot */}
+        {(() => {
+          const resolvedGlobals =
+            summary?.resolved_global_variables ?? run.resolved_global_variables ?? {};
+          const secretVarNames =
+            summary?.secret_variable_names ?? run.secret_variable_names ?? [];
+          const globalEntries = Object.entries(resolvedGlobals);
+          if (globalEntries.length === 0 && secretVarNames.length === 0) {
+            return null;
+          }
+          return (
+            <div
+              id="run-resolved-globals-card"
+              className="rounded-lg border border-border bg-muted/30 p-3.5 space-y-2"
+            >
+              <div className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+                Resolved Global Variables
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {globalEntries.map(([k, v]) => (
+                  <Badge key={k} variant="outline" className="font-mono text-[11px]">
+                    {k}={typeof v === 'string' ? v : JSON.stringify(v)}
+                  </Badge>
+                ))}
+                {secretVarNames.map((name) => (
+                  <Badge key={`secret-${name}`} variant="secondary" className="font-mono text-[11px]">
+                    {name}=[REDACTED]
+                  </Badge>
+                ))}
+              </div>
+            </div>
+          );
+        })()}
+
         {/* Tabbed Inspector */}
         <Tabs defaultValue="timeline">
           <TabsList className="w-full justify-start overflow-x-auto">

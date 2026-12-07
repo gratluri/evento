@@ -164,6 +164,8 @@ export interface RunSummary {
   custom_metrics?: CustomMetricSummary[];
   business_rules?: BusinessRuleResult[];
   replayed_from_run_id?: string | null;
+  resolved_global_variables?: Record<string, unknown>;
+  secret_variable_names?: string[];
 }
 
 export type StepStatus = 'Success' | { Failed: string };
@@ -235,6 +237,8 @@ export interface RunDetail {
   suite_run_id?: string | null;
   schedule_id?: string | null;
   replayable?: boolean;
+  resolved_global_variables?: Record<string, unknown>;
+  secret_variable_names?: string[];
 }
 
 export interface ReplayConfigOverrides {
@@ -284,13 +288,34 @@ export interface BatchReplayResponse {
   results: BatchReplayItemResult[];
 }
 
-export type ProfileKind = 'auth' | 'tls' | 'connections';
+export type ProfileKind = 'auth' | 'tls' | 'connections' | 'variables';
+
+export type VariableValueType = 'string' | 'integer' | 'float' | 'bool';
+
+export type VariableValue =
+  | { type: 'string'; value: string }
+  | { type: 'integer'; value: number }
+  | { type: 'float'; value: number }
+  | { type: 'bool'; value: boolean };
+
+export interface VariableProfileView {
+  name: string;
+  env: string;
+  version: number;
+  updated_at: string;
+  has_secret: boolean;
+  value: VariableValue;
+  scope: string;
+  secret: boolean;
+  description?: string | null;
+}
 
 export interface EnvironmentSummary {
   name: string;
   auth_count: number;
   tls_count: number;
   connection_count: number;
+  variable_count?: number;
 }
 
 export interface TlsCertMetadata {

@@ -2,7 +2,10 @@ use anyhow::{Context as _, Result};
 use clap::Parser;
 use cli::parser::{Cli, Commands, McpTransportArg, OutputFormat, ProfileCommands};
 use dsl::dsl_parser::TestPlan;
-use engine::compiler::{Compiler, validate_profile_references};
+use dsl::globals::inspect_yaml_header;
+use engine::compiler::{
+    Compiler, prepare_execution_plan, scrub_plan_for_storage, validate_profile_references_with_vars,
+};
 use engine::config::StorageConfig;
 use engine::manager::RunManager;
 use engine::state::{RunOperationalStats, RunState, StepResult};
@@ -11,8 +14,8 @@ use engine::storage::sled_store::SledStore;
 use mcp::server::{McpBackend, McpServer, McpTransport, validate_dsl_payload};
 use metrics::summarize_results_with_meta;
 use profiles::{
-    AuthProfile, ConnectionProfile, FileProfileLoader, ProfileKind, ProfileRegistry,
-    SledProfileStore, TlsProfile,
+    AuthProfile, CompositeSecretResolver, ConnectionProfile, FileProfileLoader, ProfileKind,
+    ProfileRegistry, SledProfileStore, TlsProfile, VariableProfile, VariableValue, normalize_env,
 };
 use std::fs;
 use std::process;
@@ -87,22 +90,7 @@ async fn main() -> Result<()> {
             env: env_override,
         } => {
             let raw_yaml = std::fs::read_to_string(&plan)?;
-            let test_plan = TestPlan::from_yaml_str(&raw_yaml)?;
-            let mut exec_plan = Compiler::compile(&test_plan)?;
-            if strict_vars {
-                exec_plan.config.strict_variables = true;
-            }
-            if let Some(env_name) = env_override
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                exec_plan.config.env = env_name.to_string();
-            }
-
             let file_overlay = load_cli_profiles_overlay(profiles_path.as_deref())?;
-            let run_id = exec_plan.run_id.clone();
-            let namespace = exec_plan.namespace.clone();
 
             let _ephemeral_guard;
             let mut config = StorageConfig::default();
@@ -119,11 +107,26 @@ async fn main() -> Result<()> {
             let profile_registry =
                 Arc::new(ProfileRegistry::new(Some(sled_profiles), file_overlay));
 
-            store.store_run(&run_id, &serde_json::to_string(&exec_plan)?)?;
+            let strict_override = strict_vars.then_some(true);
+            let (_test_plan, exec_plan, resolved_vars) = prepare_execution_plan(
+                &raw_yaml,
+                env_override.as_deref(),
+                strict_override,
+                &profile_registry,
+            )
+            .await?;
+
+            let run_id = exec_plan.run_id.clone();
+            let namespace = exec_plan.namespace.clone();
+            let storage_plan = scrub_plan_for_storage(&exec_plan, &resolved_vars.secret_values);
+
+            store.store_run(&run_id, &serde_json::to_string(&storage_plan)?)?;
             store.store_run_yaml(&run_id, &raw_yaml)?;
             store.set_run_state(&run_id, &serde_json::to_string(&RunState::Submitted)?)?;
 
-            let manager = RunManager::new(exec_plan, store.clone()).with_profiles(profile_registry);
+            let manager = RunManager::new(exec_plan, store.clone())
+                .with_profiles(profile_registry)
+                .with_resolved_variables(Arc::new(resolved_vars));
             manager.execute().await?;
 
             let raw_state = store
@@ -250,38 +253,59 @@ async fn main() -> Result<()> {
             env: env_override,
         } => {
             let content = fs::read_to_string(&plan)?;
-            let mut validation = validate_dsl_payload(&content);
-            let mut valid = validation
+            let file_overlay = load_cli_profiles_overlay(profiles_path.as_deref())?;
+
+            let mut validation = if let Some(overlay) = file_overlay {
+                let registry = ProfileRegistry::new(None, Some(overlay));
+                validate_with_registry(&content, env_override.as_deref(), &registry)?
+            } else if env_override.is_some() {
+                let registry = ProfileRegistry::empty();
+                validate_with_registry(&content, env_override.as_deref(), &registry)?
+            } else {
+                let registry = ProfileRegistry::empty();
+                match inspect_yaml_header(&content) {
+                    Ok(header) => {
+                        let resolved = profiles::ResolvedVariables::default();
+                        match TestPlan::from_yaml_str_with_globals(&content, &resolved, None) {
+                            Ok(test_plan) => match Compiler::compile(&test_plan) {
+                                Ok(exec_plan) => {
+                                    let _ = validate_profile_references_with_vars(
+                                        &exec_plan,
+                                        &registry,
+                                        Some(&resolved),
+                                    );
+                                    validate_dsl_payload(&content)
+                                }
+                                Err(_) => validate_dsl_payload(&content),
+                            },
+                            Err(e) => serde_json::json!({
+                                "valid": false,
+                                "errors": [format!("YAML parse error: {e}")],
+                                "unknown_keys": [],
+                                "namespace": header.test_namespace,
+                            }),
+                        }
+                    }
+                    Err(e) => serde_json::json!({
+                        "valid": false,
+                        "errors": [format!("YAML parse error: {e}")],
+                        "unknown_keys": []
+                    }),
+                }
+            };
+
+            let valid = validation
                 .get("valid")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-
-            if valid {
-                let file_overlay = load_cli_profiles_overlay(profiles_path.as_deref())?;
-                if file_overlay.is_some() || env_override.is_some() {
-                    let test_plan = TestPlan::from_yaml_str(&content)?;
-                    let mut exec_plan = Compiler::compile(&test_plan)?;
-                    if let Some(env_name) = env_override
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        exec_plan.config.env = env_name.to_string();
-                    }
-                    let registry = ProfileRegistry::new(None, file_overlay);
-                    if let Err(err) = validate_profile_references(&exec_plan, &registry) {
-                        valid = false;
-                        if let Some(obj) = validation.as_object_mut() {
-                            obj.insert("valid".to_string(), serde_json::json!(false));
-                            obj.insert(
-                                "errors".to_string(),
-                                serde_json::json!([format!("Profile validation error: {err}")]),
-                            );
-                        }
-                    } else if let Some(obj) = validation.as_object_mut() {
-                        obj.insert("env".to_string(), serde_json::json!(exec_plan.config.env));
-                    }
-                }
+            if !valid
+                && validation.get("errors").is_none()
+                && let Some(obj) = validation.as_object_mut()
+            {
+                obj.insert(
+                    "errors".to_string(),
+                    serde_json::json!(["Validation failed"]),
+                );
             }
 
             println!("{}", serde_json::to_string_pretty(&validation)?);
@@ -578,16 +602,20 @@ async fn handle_profiles_cli(
         let client = admin::auth::build_http_client_with_bearer(resolved_token.as_deref())?;
         let base = base.trim_end_matches('/');
         match action {
-            ProfileCommands::List { env, kind } => {
+            ProfileCommands::List { env, kind, scope } => {
                 if let (Some(e), Some(k)) = (&env, &kind) {
                     let parsed_kind: ProfileKind = k.parse()?;
-                    let resp = client
-                        .get(format!(
-                            "{base}/api/v1/environments/{e}/{}",
-                            parsed_kind.as_str()
-                        ))
-                        .send()
-                        .await?;
+                    let mut url =
+                        format!("{base}/api/v1/environments/{e}/{}", parsed_kind.as_str());
+                    if parsed_kind == ProfileKind::Variables
+                        && let Some(sc) = scope.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                    {
+                        url.push_str(&format!(
+                            "?scope={}",
+                            url::form_urlencoded::byte_serialize(sc.as_bytes()).collect::<String>()
+                        ));
+                    }
+                    let resp = client.get(url).send().await?;
                     return print_http_json_or_fail(resp).await;
                 }
                 let envs: Vec<profiles::EnvironmentSummary> = if let Some(e) = env {
@@ -596,6 +624,7 @@ async fn handle_profiles_cli(
                         auth_count: 0,
                         tls_count: 0,
                         connection_count: 0,
+                        variable_count: 0,
                     }]
                 } else {
                     client
@@ -612,19 +641,28 @@ async fn handle_profiles_cli(
                         ProfileKind::Auth,
                         ProfileKind::Tls,
                         ProfileKind::Connections,
+                        ProfileKind::Variables,
                     ],
                 };
                 let mut results = Vec::new();
                 for env_item in envs {
                     for k in &kinds {
-                        let resp = client
-                            .get(format!(
-                                "{base}/api/v1/environments/{}/{}",
-                                env_item.name,
-                                k.as_str()
-                            ))
-                            .send()
-                            .await?;
+                        let mut url = format!(
+                            "{base}/api/v1/environments/{}/{}",
+                            env_item.name,
+                            k.as_str()
+                        );
+                        if *k == ProfileKind::Variables
+                            && let Some(sc) =
+                                scope.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                        {
+                            url.push_str(&format!(
+                                "?scope={}",
+                                url::form_urlencoded::byte_serialize(sc.as_bytes())
+                                    .collect::<String>()
+                            ));
+                        }
+                        let resp = client.get(url).send().await?;
                         if resp.status().is_success() {
                             let arr: Vec<serde_json::Value> = resp.json().await?;
                             for mut item in arr {
@@ -638,15 +676,23 @@ async fn handle_profiles_cli(
                 }
                 println!("{}", serde_json::to_string_pretty(&results)?);
             }
-            ProfileCommands::Get { env, kind, name } => {
+            ProfileCommands::Get {
+                env,
+                kind,
+                scope,
+                name,
+            } => {
                 let k: ProfileKind = kind.parse()?;
-                let resp = client
-                    .get(format!(
-                        "{base}/api/v1/environments/{env}/{}/{name}",
-                        k.as_str()
-                    ))
-                    .send()
-                    .await?;
+                let mut url = format!("{base}/api/v1/environments/{env}/{}/{name}", k.as_str());
+                if k == ProfileKind::Variables
+                    && let Some(sc) = scope.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                {
+                    url.push_str(&format!(
+                        "?scope={}",
+                        url::form_urlencoded::byte_serialize(sc.as_bytes()).collect::<String>()
+                    ));
+                }
+                let resp = client.get(url).send().await?;
                 print_http_json_or_fail(resp).await?;
             }
             ProfileCommands::Create {
@@ -654,9 +700,30 @@ async fn handle_profiles_cli(
                 kind,
                 name,
                 file,
+                scope,
+                var_type,
+                value,
+                secret,
+                description,
             } => {
                 let k: ProfileKind = kind.parse()?;
-                let mut payload = parse_profile_spec_file::<serde_json::Value>(&file)?;
+                let mut payload = if let Some(path) = file {
+                    parse_profile_spec_file::<serde_json::Value>(&path)?
+                } else if k == ProfileKind::Variables {
+                    let raw_val = value.ok_or_else(|| {
+                        anyhow::anyhow!("create variables requires --value or --file")
+                    })?;
+                    let var = build_variable_profile_from_flags(
+                        &var_type,
+                        &raw_val,
+                        &scope,
+                        secret,
+                        description,
+                    )?;
+                    serde_json::to_value(var)?
+                } else {
+                    anyhow::bail!("--file is required for '{}' profiles", k.as_str());
+                };
                 if let Some(obj) = payload.as_object_mut() {
                     obj.insert("name".to_string(), serde_json::json!(name));
                 }
@@ -672,33 +739,66 @@ async fn handle_profiles_cli(
                 kind,
                 name,
                 file,
+                scope,
+                var_type,
+                value,
+                secret,
+                description,
             } => {
                 let k: ProfileKind = kind.parse()?;
-                let payload = parse_profile_spec_file::<serde_json::Value>(&file)?;
-                let resp = client
-                    .put(format!(
-                        "{base}/api/v1/environments/{env}/{}/{name}",
-                        k.as_str()
-                    ))
-                    .json(&payload)
-                    .send()
-                    .await?;
+                let payload = if let Some(path) = file {
+                    parse_profile_spec_file::<serde_json::Value>(&path)?
+                } else if k == ProfileKind::Variables {
+                    let raw_val = value.ok_or_else(|| {
+                        anyhow::anyhow!("update variables requires --value or --file")
+                    })?;
+                    let var = build_variable_profile_from_flags(
+                        &var_type,
+                        &raw_val,
+                        &scope,
+                        secret,
+                        description,
+                    )?;
+                    serde_json::to_value(var)?
+                } else {
+                    anyhow::bail!("--file is required for '{}' profiles", k.as_str());
+                };
+                let mut url = format!("{base}/api/v1/environments/{env}/{}/{name}", k.as_str());
+                if k == ProfileKind::Variables {
+                    let target_scope = payload
+                        .get("scope")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(&scope);
+                    url.push_str(&format!(
+                        "?scope={}",
+                        url::form_urlencoded::byte_serialize(target_scope.as_bytes())
+                            .collect::<String>()
+                    ));
+                }
+                let resp = client.put(url).json(&payload).send().await?;
                 print_http_json_or_fail(resp).await?;
             }
             ProfileCommands::Delete {
                 env,
                 kind,
+                scope,
                 name,
                 force,
             } => {
                 let k: ProfileKind = kind.parse()?;
-                let resp = client
-                    .delete(format!(
-                        "{base}/api/v1/environments/{env}/{}/{name}?force={force}",
-                        k.as_str()
-                    ))
-                    .send()
-                    .await?;
+                let mut url = format!(
+                    "{base}/api/v1/environments/{env}/{}/{name}?force={force}",
+                    k.as_str()
+                );
+                if k == ProfileKind::Variables
+                    && let Some(sc) = scope.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                {
+                    url.push_str(&format!(
+                        "&scope={}",
+                        url::form_urlencoded::byte_serialize(sc.as_bytes()).collect::<String>()
+                    ));
+                }
+                let resp = client.delete(url).send().await?;
                 print_http_json_or_fail(resp).await?;
             }
             ProfileCommands::ValidateTls { .. } => unreachable!(),
@@ -714,7 +814,7 @@ async fn handle_profiles_cli(
     let store = SledProfileStore::new(sled)?;
 
     match action {
-        ProfileCommands::List { env, kind } => {
+        ProfileCommands::List { env, kind, scope } => {
             let env_opt = env.as_deref();
             let k_opt = kind.as_deref().map(str::parse::<ProfileKind>).transpose()?;
             let mut combined: Vec<serde_json::Value> = Vec::new();
@@ -745,9 +845,23 @@ async fn handle_profiles_cli(
                     combined.push(v);
                 }
             }
+            if k_opt.is_none() || k_opt == Some(ProfileKind::Variables) {
+                for item in store.list_variables(env_opt, scope.as_deref())? {
+                    let mut v = serde_json::to_value(item)?;
+                    if let Some(obj) = v.as_object_mut() {
+                        obj.insert("kind".to_string(), serde_json::json!("variables"));
+                    }
+                    combined.push(v);
+                }
+            }
             println!("{}", serde_json::to_string_pretty(&combined)?);
         }
-        ProfileCommands::Get { env, kind, name } => {
+        ProfileCommands::Get {
+            env,
+            kind,
+            scope,
+            name,
+        } => {
             let k: ProfileKind = kind.parse()?;
             let val = match k {
                 ProfileKind::Auth => {
@@ -757,6 +871,11 @@ async fn handle_profiles_cli(
                 ProfileKind::Connections => {
                     serde_json::to_value(store.get_connection_masked(Some(&env), &name)?)?
                 }
+                ProfileKind::Variables => serde_json::to_value(store.get_variable_masked(
+                    Some(&env),
+                    scope.as_deref(),
+                    &name,
+                )?)?,
             };
             println!("{}", serde_json::to_string_pretty(&val)?);
         }
@@ -765,20 +884,47 @@ async fn handle_profiles_cli(
             kind,
             name,
             file,
+            scope,
+            var_type,
+            value,
+            secret,
+            description,
         } => {
             let k: ProfileKind = kind.parse()?;
             let val = match k {
                 ProfileKind::Auth => {
-                    let spec = parse_profile_spec_file::<AuthProfile>(&file)?;
+                    let path =
+                        file.ok_or_else(|| anyhow::anyhow!("--file is required for auth"))?;
+                    let spec = parse_profile_spec_file::<AuthProfile>(&path)?;
                     serde_json::to_value(store.create_auth(Some(&env), &name, spec)?)?
                 }
                 ProfileKind::Tls => {
-                    let spec = parse_profile_spec_file::<TlsProfile>(&file)?;
+                    let path = file.ok_or_else(|| anyhow::anyhow!("--file is required for tls"))?;
+                    let spec = parse_profile_spec_file::<TlsProfile>(&path)?;
                     serde_json::to_value(store.create_tls(Some(&env), &name, spec)?)?
                 }
                 ProfileKind::Connections => {
-                    let spec = parse_profile_spec_file::<ConnectionProfile>(&file)?;
+                    let path =
+                        file.ok_or_else(|| anyhow::anyhow!("--file is required for connections"))?;
+                    let spec = parse_profile_spec_file::<ConnectionProfile>(&path)?;
                     serde_json::to_value(store.create_connection(Some(&env), &name, spec)?)?
+                }
+                ProfileKind::Variables => {
+                    let spec = if let Some(path) = file {
+                        parse_profile_spec_file::<VariableProfile>(&path)?
+                    } else {
+                        let raw_val = value.ok_or_else(|| {
+                            anyhow::anyhow!("create variables requires --value or --file")
+                        })?;
+                        build_variable_profile_from_flags(
+                            &var_type,
+                            &raw_val,
+                            &scope,
+                            secret,
+                            description,
+                        )?
+                    };
+                    serde_json::to_value(store.create_variable(Some(&env), &name, spec)?)?
                 }
             };
             println!("{}", serde_json::to_string_pretty(&val)?);
@@ -788,20 +934,52 @@ async fn handle_profiles_cli(
             kind,
             name,
             file,
+            scope,
+            var_type,
+            value,
+            secret,
+            description,
         } => {
             let k: ProfileKind = kind.parse()?;
             let val = match k {
                 ProfileKind::Auth => {
-                    let spec = parse_profile_spec_file::<AuthProfile>(&file)?;
+                    let path =
+                        file.ok_or_else(|| anyhow::anyhow!("--file is required for auth"))?;
+                    let spec = parse_profile_spec_file::<AuthProfile>(&path)?;
                     serde_json::to_value(store.update_auth(Some(&env), &name, spec)?)?
                 }
                 ProfileKind::Tls => {
-                    let spec = parse_profile_spec_file::<TlsProfile>(&file)?;
+                    let path = file.ok_or_else(|| anyhow::anyhow!("--file is required for tls"))?;
+                    let spec = parse_profile_spec_file::<TlsProfile>(&path)?;
                     serde_json::to_value(store.update_tls(Some(&env), &name, spec)?)?
                 }
                 ProfileKind::Connections => {
-                    let spec = parse_profile_spec_file::<ConnectionProfile>(&file)?;
+                    let path =
+                        file.ok_or_else(|| anyhow::anyhow!("--file is required for connections"))?;
+                    let spec = parse_profile_spec_file::<ConnectionProfile>(&path)?;
                     serde_json::to_value(store.update_connection(Some(&env), &name, spec)?)?
+                }
+                ProfileKind::Variables => {
+                    let spec = if let Some(path) = file {
+                        parse_profile_spec_file::<VariableProfile>(&path)?
+                    } else {
+                        let raw_val = value.ok_or_else(|| {
+                            anyhow::anyhow!("update variables requires --value or --file")
+                        })?;
+                        build_variable_profile_from_flags(
+                            &var_type,
+                            &raw_val,
+                            &scope,
+                            secret,
+                            description,
+                        )?
+                    };
+                    serde_json::to_value(store.update_variable(
+                        Some(&env),
+                        Some(&spec.scope.clone()),
+                        &name,
+                        spec,
+                    )?)?
                 }
             };
             println!("{}", serde_json::to_string_pretty(&val)?);
@@ -809,11 +987,16 @@ async fn handle_profiles_cli(
         ProfileCommands::Delete {
             env,
             kind,
+            scope,
             name,
             force,
         } => {
             let k: ProfileKind = kind.parse()?;
-            store.delete(Some(&env), k, &name, force)?;
+            if k == ProfileKind::Variables {
+                store.delete_variable(Some(&env), scope.as_deref(), &name)?;
+            } else {
+                store.delete(Some(&env), k, &name, force)?;
+            }
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
@@ -827,6 +1010,133 @@ async fn handle_profiles_cli(
         ProfileCommands::ValidateTls { .. } => unreachable!(),
     }
     Ok(())
+}
+
+fn build_variable_profile_from_flags(
+    var_type: &str,
+    raw_value: &str,
+    scope: &str,
+    secret: bool,
+    description: Option<String>,
+) -> Result<VariableProfile> {
+    let effective_type = if secret { "string" } else { var_type };
+    let val = VariableValue::from_typed_str(effective_type, raw_value)?;
+    Ok(VariableProfile {
+        value: val,
+        scope: scope.to_string(),
+        secret,
+        description,
+    })
+}
+
+fn validate_with_registry(
+    yaml: &str,
+    env_override: Option<&str>,
+    registry: &ProfileRegistry,
+) -> Result<serde_json::Value> {
+    let raw = match dsl::schema_check::parse_merged_yaml_value(yaml) {
+        Ok(val) => val,
+        Err(e) => {
+            return Ok(serde_json::json!({
+                "valid": false,
+                "errors": [format!("YAML parse error: {e}")],
+                "unknown_keys": []
+            }));
+        }
+    };
+    let unknown_keys = dsl::schema_check::find_unknown_test_plan_keys_in_value(&raw);
+    if !unknown_keys.is_empty() {
+        let errors: Vec<String> = unknown_keys.iter().map(ToString::to_string).collect();
+        return Ok(serde_json::json!({
+            "valid": false,
+            "errors": errors,
+            "unknown_keys": unknown_keys
+        }));
+    }
+
+    let header = match inspect_yaml_header(yaml) {
+        Ok(h) => h,
+        Err(e) => {
+            return Ok(serde_json::json!({
+                "valid": false,
+                "errors": [format!("YAML error: {e}")],
+                "unknown_keys": []
+            }));
+        }
+    };
+    let effective_env = normalize_env(
+        env_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(header.env.as_deref()),
+    );
+    let resolver = CompositeSecretResolver::with_defaults();
+    let resolved = match registry.resolve_variables_sync(
+        &effective_env,
+        header.test_namespace.as_deref(),
+        &resolver,
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            return Ok(serde_json::json!({
+                "valid": false,
+                "errors": [format!("Global variable error: {e}")],
+                "unknown_keys": []
+            }));
+        }
+    };
+
+    let plan = match TestPlan::from_yaml_str_with_globals(yaml, &resolved, None) {
+        Ok(p) => p,
+        Err(e) => {
+            return Ok(serde_json::json!({
+                "valid": false,
+                "errors": [format!("YAML parse error: {e}")],
+                "unknown_keys": []
+            }));
+        }
+    };
+    let mut exec = match Compiler::compile(&plan) {
+        Ok(e) => e,
+        Err(e) => {
+            return Ok(serde_json::json!({
+                "valid": false,
+                "test": plan.test,
+                "errors": [format!("Compilation error: {e}")],
+                "unknown_keys": []
+            }));
+        }
+    };
+    exec.config.env = effective_env;
+    if let Err(e) = validate_profile_references_with_vars(&exec, registry, Some(&resolved)) {
+        return Ok(serde_json::json!({
+            "valid": false,
+            "test": plan.test,
+            "errors": [format!("Profile validation error: {e}")],
+            "unknown_keys": []
+        }));
+    }
+
+    let mocked_steps = exec
+        .tasks
+        .iter()
+        .filter(|t| t.step_definition.mock.is_some())
+        .count();
+    Ok(serde_json::json!({
+        "valid": true,
+        "test": plan.test,
+        "namespace": exec.namespace,
+        "env": exec.config.env,
+        "virtual_users": exec.config.virtual_users,
+        "mock_strategy": exec.config.mock_strategy,
+        "step_count": exec.tasks.len(),
+        "mocked_steps": mocked_steps,
+        "real_steps": exec.tasks.len().saturating_sub(mocked_steps),
+        "resolved_global_variables": resolved.non_secret_snapshot,
+        "secret_variable_names": resolved.secret_names,
+        "errors": [],
+        "unknown_keys": []
+    }))
 }
 
 async fn print_http_json_or_fail(resp: reqwest::Response) -> Result<()> {

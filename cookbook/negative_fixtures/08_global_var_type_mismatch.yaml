@@ -1,0 +1,10 @@
+# Negative Guardrail 11.A3: String variable supplied to numeric config.virtual_users fails pre-run type check
+test: cookbook.negative.global_var_type_mismatch
+config:
+  env: default
+  virtual_users: "{{bad_vus_str}}"
+scenario:
+  - name: bad_typed_step
+    protocol: http
+    endpoint: http://127.0.0.1:8080/get
+    method: GET

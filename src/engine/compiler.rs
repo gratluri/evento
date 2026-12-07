@@ -1,10 +1,13 @@
 use crate::dsl::dsl_parser::{
     DelayConfig, DoBlock, PollConfig, RampUp, Step, TestPlan, ValidationBlock,
 };
+use crate::dsl::globals::inspect_yaml_header;
 use crate::engine::config::parse_duration;
+use crate::engine::context::redact_map;
 use crate::engine::state::{
     CompiledRampUp, ExecutionConfig, ExecutionPlan, ExecutionTask, PlanMetadata, RampUpStrategy,
 };
+use crate::profiles::{CompositeSecretResolver, ProfileRegistry, ResolvedVariables, normalize_env};
 use anyhow::{Result, bail};
 use chrono::Utc;
 use std::collections::{HashMap, HashSet};
@@ -296,12 +299,24 @@ impl Compiler {
             validate_business_rules_block(validation)?;
         }
 
+        let plan_variables = plan
+            .config
+            .as_ref()
+            .and_then(|c| c.variables.as_ref())
+            .map(|vars| {
+                vars.iter()
+                    .map(|(k, v)| (k.clone(), yaml_to_json_value(v)))
+                    .collect::<HashMap<_, _>>()
+            })
+            .unwrap_or_default();
+
         Ok(ExecutionPlan {
             run_id,
             namespace,
             config,
             data_sources: plan.data_sources.clone().unwrap_or_default(),
             initial_variables: std::collections::HashMap::new(),
+            plan_variables,
             tasks,
             validation: plan.validation.clone(),
             metadata: PlanMetadata {
@@ -315,6 +330,10 @@ impl Compiler {
             },
         })
     }
+}
+
+fn yaml_to_json_value(val: &serde_yaml::Value) -> serde_json::Value {
+    serde_json::to_value(val).unwrap_or(serde_json::Value::Null)
 }
 
 fn validate_step_delay_and_poll(step: &Step) -> Result<()> {
@@ -640,16 +659,33 @@ pub fn validate_profile_references(
     plan: &ExecutionPlan,
     registry: &crate::profiles::ProfileRegistry,
 ) -> Result<()> {
+    validate_profile_references_with_vars(plan, registry, None)
+}
+
+/// Validates profile references while applying optional cross-profile `{{var}}` interpolation.
+pub fn validate_profile_references_with_vars(
+    plan: &ExecutionPlan,
+    registry: &ProfileRegistry,
+    vars: Option<&ResolvedVariables>,
+) -> Result<()> {
     let env = plan.config.env.as_str();
+    let strict = plan.config.strict_variables;
 
     if let Some(auth_name) = &plan.config.auth_profile {
-        ensure_auth_exists(registry, env, auth_name, "config.auth_profile")?;
+        ensure_auth_exists(
+            registry,
+            env,
+            auth_name,
+            "config.auth_profile",
+            vars,
+            strict,
+        )?;
     }
     if let Some(tls_name) = &plan.config.tls_profile {
         ensure_tls_exists(registry, env, tls_name, "config.tls_profile")?;
     }
     if let Some(conn_name) = &plan.config.connection {
-        ensure_connection_exists(registry, env, conn_name, "config.connection")?;
+        ensure_connection_exists(registry, env, conn_name, "config.connection", vars, strict)?;
     }
 
     for ds in &plan.data_sources {
@@ -665,6 +701,8 @@ pub fn validate_profile_references(
                 env,
                 conn_raw,
                 &format!("data_sources.{}.connection", ds.name),
+                vars,
+                strict,
             )?;
             if conn.spec.protocol != crate::profiles::ConnectionProtocol::Postgres {
                 bail!(
@@ -683,20 +721,99 @@ pub fn validate_profile_references(
             env,
             registry,
             plan.config.connection.as_deref(),
+            vars,
+            strict,
         )?;
     }
 
     Ok(())
 }
 
+/// Shared pre-run pipeline: inspects YAML headers, resolves 2D scoped globals, parameterizes AST, compiles, and validates profiles.
+pub async fn prepare_execution_plan(
+    yaml: &str,
+    env_override: Option<&str>,
+    strict_override: Option<bool>,
+    registry: &ProfileRegistry,
+) -> Result<(TestPlan, ExecutionPlan, ResolvedVariables)> {
+    let header = inspect_yaml_header(yaml)?;
+    let effective_env = normalize_env(env_override.or(header.env.as_deref()));
+    let resolver = CompositeSecretResolver::with_defaults();
+    let resolved_vars = registry
+        .resolve_variables(&effective_env, header.test_namespace.as_deref(), &resolver)
+        .await?;
+
+    let test_plan = TestPlan::from_yaml_str_with_globals(yaml, &resolved_vars, strict_override)?;
+    let mut exec_plan = Compiler::compile(&test_plan)?;
+    exec_plan.config.env = effective_env;
+    if let Some(strict) = strict_override {
+        exec_plan.config.strict_variables = strict;
+    }
+    validate_profile_references_with_vars(&exec_plan, registry, Some(&resolved_vars))?;
+    Ok((test_plan, exec_plan, resolved_vars))
+}
+
+/// Returns a copy of `plan` safe for Sled storage by redacting secret keys and scrubbing secret values.
+#[must_use]
+pub fn scrub_plan_for_storage(plan: &ExecutionPlan, secret_values: &[String]) -> ExecutionPlan {
+    let mut sanitized = plan.clone();
+    if !sanitized.initial_variables.is_empty() {
+        sanitized.initial_variables = redact_map(&sanitized.initial_variables);
+    }
+    for (k, v) in sanitized.initial_variables.iter_mut() {
+        *v = crate::engine::context::scrub_secret_substrings(v, secret_values);
+        let _ = k;
+    }
+    if !sanitized.plan_variables.is_empty() {
+        let mut scrubbed_plan_vars = HashMap::with_capacity(sanitized.plan_variables.len());
+        for (k, mut v) in sanitized.plan_variables.drain() {
+            if is_sensitive_var_name(&k) {
+                scrubbed_plan_vars.insert(k, serde_json::Value::String("[REDACTED]".to_string()));
+            } else {
+                crate::engine::context::redact_json_value(&mut v);
+                crate::engine::context::scrub_secret_substrings_in_json(&mut v, secret_values);
+                scrubbed_plan_vars.insert(k, v);
+            }
+        }
+        sanitized.plan_variables = scrubbed_plan_vars;
+    }
+    if !secret_values.is_empty() {
+        for ds in &mut sanitized.data_sources {
+            if let Some(conn) = &mut ds.connection {
+                *conn = crate::engine::context::scrub_secret_substrings(conn, secret_values);
+            }
+            if let Some(query) = &mut ds.query {
+                *query = crate::engine::context::scrub_secret_substrings(query, secret_values);
+            }
+            if let Some(path) = &mut ds.path {
+                *path = crate::engine::context::scrub_secret_substrings(path, secret_values);
+            }
+        }
+    }
+    sanitized
+}
+
+fn is_sensitive_var_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("password")
+        || lower.contains("secret")
+        || lower.contains("token")
+        || lower.contains("authorization")
+        || lower.contains("api_key")
+        || lower.contains("api-key")
+        || lower.contains("cookie")
+}
+
 fn ensure_auth_exists(
-    registry: &crate::profiles::ProfileRegistry,
+    registry: &ProfileRegistry,
     env: &str,
     name: &str,
     origin: &str,
+    vars: Option<&ResolvedVariables>,
+    strict: bool,
 ) -> Result<crate::profiles::StoredProfile<crate::profiles::AuthProfile>> {
     let found = registry
-        .resolve_auth(env, name)
+        .resolve_auth_with_vars(env, name, vars, strict)
         .map_err(|e| anyhow::anyhow!("{origin} ('{name}') failed to resolve: {e}"))?
         .ok_or_else(|| {
             anyhow::anyhow!(
@@ -715,7 +832,7 @@ fn ensure_auth_exists(
 }
 
 fn ensure_tls_exists(
-    registry: &crate::profiles::ProfileRegistry,
+    registry: &ProfileRegistry,
     env: &str,
     name: &str,
     origin: &str,
@@ -731,13 +848,15 @@ fn ensure_tls_exists(
 }
 
 fn ensure_connection_exists(
-    registry: &crate::profiles::ProfileRegistry,
+    registry: &ProfileRegistry,
     env: &str,
     name: &str,
     origin: &str,
+    vars: Option<&ResolvedVariables>,
+    strict: bool,
 ) -> Result<crate::profiles::StoredProfile<crate::profiles::ConnectionProfile>> {
     let conn = registry
-        .resolve_connection(env, name)
+        .resolve_connection_with_vars(env, name, vars, strict)
         .map_err(|e| anyhow::anyhow!("{origin} ('{name}') failed to resolve: {e}"))?
         .ok_or_else(|| {
             anyhow::anyhow!(
@@ -750,6 +869,8 @@ fn ensure_connection_exists(
             env,
             auth_ref,
             &format!("connection '{name}'.auth_profile"),
+            vars,
+            strict,
         )?;
     }
     if let Some(inline_auth) = &conn.spec.auth
@@ -776,8 +897,10 @@ fn ensure_connection_exists(
 fn validate_step_profile_refs(
     step: &Step,
     env: &str,
-    registry: &crate::profiles::ProfileRegistry,
+    registry: &ProfileRegistry,
     default_conn: Option<&str>,
+    vars: Option<&ResolvedVariables>,
+    strict: bool,
 ) -> Result<()> {
     if let Some(auth_name) = &step.auth_profile {
         ensure_auth_exists(
@@ -785,6 +908,8 @@ fn validate_step_profile_refs(
             env,
             auth_name,
             &format!("step '{}'.auth_profile", step.name),
+            vars,
+            strict,
         )?;
     }
     if let Some(tls_name) = &step.tls_profile {
@@ -797,7 +922,7 @@ fn validate_step_profile_refs(
     }
     if let Some(conn_raw) = &step.connection {
         if registry
-            .resolve_connection(env, conn_raw)
+            .resolve_connection_with_vars(env, conn_raw, vars, strict)
             .map_err(|e| anyhow::anyhow!("step '{}'.connection failed to resolve: {e}", step.name))?
             .is_some()
         {
@@ -806,6 +931,8 @@ fn validate_step_profile_refs(
                 env,
                 conn_raw,
                 &format!("step '{}'.connection", step.name),
+                vars,
+                strict,
             )?;
         } else if crate::engine::pool::looks_like_profile_name(conn_raw) {
             bail!(
@@ -825,18 +952,18 @@ fn validate_step_profile_refs(
     if let Some(branches) = &step.parallel {
         for branch in branches {
             for inner in branch {
-                validate_step_profile_refs(inner, env, registry, default_conn)?;
+                validate_step_profile_refs(inner, env, registry, default_conn, vars, strict)?;
             }
         }
     }
     if let Some(do_block) = &step.do_steps {
         match do_block {
             DoBlock::Single(inner) => {
-                validate_step_profile_refs(inner, env, registry, default_conn)?;
+                validate_step_profile_refs(inner, env, registry, default_conn, vars, strict)?;
             }
             DoBlock::Multiple(steps) => {
                 for inner in steps {
-                    validate_step_profile_refs(inner, env, registry, default_conn)?;
+                    validate_step_profile_refs(inner, env, registry, default_conn, vars, strict)?;
                 }
             }
             DoBlock::Inline(inline) => {
@@ -846,6 +973,8 @@ fn validate_step_profile_refs(
                         env,
                         auth_name,
                         &format!("step '{}'.do.auth_profile", step.name),
+                        vars,
+                        strict,
                     )?;
                 }
                 if let Some(tls_name) = &inline.tls_profile {
@@ -858,7 +987,7 @@ fn validate_step_profile_refs(
                 }
                 if let Some(conn_raw) = &inline.connection {
                     if registry
-                        .resolve_connection(env, conn_raw)
+                        .resolve_connection_with_vars(env, conn_raw, vars, strict)
                         .map_err(|e| {
                             anyhow::anyhow!(
                                 "step '{}'.do.connection failed to resolve: {e}",
@@ -872,6 +1001,8 @@ fn validate_step_profile_refs(
                             env,
                             conn_raw,
                             &format!("step '{}'.do.connection", step.name),
+                            vars,
+                            strict,
                         )?;
                     } else if crate::engine::pool::looks_like_profile_name(conn_raw) {
                         bail!(

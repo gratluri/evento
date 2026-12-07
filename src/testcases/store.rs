@@ -1,7 +1,9 @@
 use crate::dsl::dsl_parser::TestPlan;
-use crate::engine::compiler::{Compiler, validate_profile_references};
+use crate::dsl::globals::inspect_yaml_header;
+use crate::dsl::schema_check::{find_unknown_test_plan_keys_in_value, parse_merged_yaml_value};
+use crate::engine::compiler::{Compiler, validate_profile_references_with_vars};
 use crate::engine::storage::sled_store::SledStore;
-use crate::profiles::ProfileRegistry;
+use crate::profiles::{CompositeSecretResolver, ProfileRegistry, ResolvedVariables, normalize_env};
 use crate::testcases::models::{
     CreateScheduleRequest, CreateSuiteRequest, CreateTestCaseRequest, ScheduleExecutionRecord,
     ScheduleKind, ScheduleRecord, ScheduleTarget, StoryTestStatusItem, SuiteRecord, SuiteRunRecord,
@@ -143,26 +145,67 @@ impl SledTestCaseStore {
         Ok(out)
     }
 
-    /// Validates YAML syntax, compilation, and (when `status == Active`) referenced profiles.
+    /// Validates YAML syntax, compilation, and (when `status == Active`) referenced profiles & globals.
     fn validate_yaml_for_status(
         yaml_content: &str,
         status: TestCaseStatus,
         env_override: Option<&str>,
         profiles: Option<&ProfileRegistry>,
     ) -> Result<(String, Option<String>), TestCaseError> {
-        let test_plan = TestPlan::from_yaml_str(yaml_content)
+        let raw = parse_merged_yaml_value(yaml_content)
             .map_err(|e| TestCaseError::Validation(format!("Invalid YAML: {e}")))?;
+        let unknown = find_unknown_test_plan_keys_in_value(&raw);
+        if !unknown.is_empty() {
+            let messages: Vec<String> = unknown.iter().map(ToString::to_string).collect();
+            return Err(TestCaseError::Validation(format!(
+                "Invalid YAML: {}",
+                messages.join("; ")
+            )));
+        }
+
+        let header = inspect_yaml_header(yaml_content)
+            .map_err(|e| TestCaseError::Validation(format!("Invalid YAML: {e}")))?;
+        let effective_env = normalize_env(
+            env_override
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or(header.env.as_deref()),
+        );
+
+        let resolver = CompositeSecretResolver::with_defaults();
+        let resolved_vars = if let Some(reg) = profiles {
+            reg.resolve_variables_sync(&effective_env, header.test_namespace.as_deref(), &resolver)
+                .map_err(|e| TestCaseError::Validation(format!("Global variable error: {e}")))?
+        } else {
+            ResolvedVariables::default()
+        };
+
+        let parse_res = TestPlan::from_yaml_str_with_globals(yaml_content, &resolved_vars, None);
+        let test_plan = match parse_res {
+            Ok(plan) => plan,
+            Err(e) => {
+                if status == TestCaseStatus::Draft
+                    && let Some(ns) = header.test_namespace.as_deref()
+                {
+                    let desc = raw
+                        .get(serde_yaml::Value::String("description".to_string()))
+                        .and_then(serde_yaml::Value::as_str)
+                        .map(str::to_string);
+                    return Ok((normalize_test_namespace(ns), desc));
+                }
+                return Err(TestCaseError::Validation(format!("Invalid YAML: {e}")));
+            }
+        };
+
         let mut exec_plan = Compiler::compile(&test_plan)
             .map_err(|e| TestCaseError::Validation(format!("Compilation failed: {e}")))?;
-        if let Some(env_name) = env_override.map(str::trim).filter(|s| !s.is_empty()) {
-            exec_plan.config.env = env_name.to_string();
-        }
+        exec_plan.config.env = effective_env;
         if status == TestCaseStatus::Active
             && let Some(reg) = profiles
         {
-            validate_profile_references(&exec_plan, reg).map_err(|e| {
-                TestCaseError::Validation(format!("Invalid profile reference: {e}"))
-            })?;
+            validate_profile_references_with_vars(&exec_plan, reg, Some(&resolved_vars)).map_err(
+                |e| TestCaseError::Validation(format!("Invalid profile reference: {e}")),
+            )?;
         }
         Ok((
             normalize_test_namespace(&test_plan.test),

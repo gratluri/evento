@@ -1,0 +1,27 @@
+test: payments.checkout.smoke
+description: Demonstrates 2D scope resolution (env + dotted test namespace) and default fallback
+config:
+  env: dev
+  connection: gateway_api
+  mock_strategy: disabled
+  virtual_users: 1
+  strict_variables: true
+  trace_mode: full
+scenario:
+  - name: inspect_scoped_variables
+    protocol: http
+    path: /echo
+    method: GET
+    headers:
+      X-Resolved-Region: "{{region}}"
+      X-Resolved-Tenant: "{{tenant_id}}"
+      X-Resolved-Version: "{{api_version}}"
+    extract:
+      echo_region: json.headers.x-resolved-region
+      echo_tenant: json.headers.x-resolved-tenant
+      echo_version: json.headers.x-resolved-version
+    validate:
+      - response.status == 200
+      - json.headers.x-resolved-region == "us-dev-1"
+      - json.headers.x-resolved-tenant == "dev-checkout-tenant"
+      - json.headers.x-resolved-version == "v2"

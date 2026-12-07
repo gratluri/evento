@@ -1,6 +1,6 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 fn default_env() -> String {
     "default".to_string()
@@ -50,6 +50,8 @@ pub struct ExecutionPlan {
     pub data_sources: Vec<crate::dsl::dsl_parser::DataSource>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub initial_variables: HashMap<String, String>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub plan_variables: HashMap<String, serde_json::Value>,
     pub tasks: Vec<ExecutionTask>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub validation: Option<crate::dsl::dsl_parser::ValidationBlock>,
@@ -302,4 +304,8 @@ pub struct RunOperationalStats {
     pub business_rules: Vec<BusinessRuleResult>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replayed_from_run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub resolved_global_variables: BTreeMap<String, serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secret_variable_names: Vec<String>,
 }

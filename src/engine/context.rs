@@ -1,7 +1,8 @@
 use crate::engine::state::ContextChange;
 use crate::engine::validate_expr::{ResolvedLhs, evaluate_expr, parse_validate_rule};
+use crate::profiles::variables::standalone_mustache_var;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 
 /// Thread-safe, clearable HTTP cookie jar shared with a `reqwest::Client`.
@@ -69,7 +70,46 @@ pub struct VuContext {
     #[serde(skip)]
     pub data_sources: Option<Arc<crate::engine::data_source::DataSourceRegistry>>,
     #[serde(skip)]
+    pub secret_variable_names: HashSet<String>,
+    #[serde(skip)]
+    pub secret_values: Vec<String>,
+    #[serde(skip)]
     pub clients: ProtocolClients,
+}
+
+/// Replaces all non-empty secret substrings in `input` with `"[REDACTED]"`.
+#[must_use]
+pub fn scrub_secret_substrings(input: &str, secret_values: &[String]) -> String {
+    let mut out = input.to_string();
+    for secret in secret_values {
+        if !secret.is_empty() && out.contains(secret.as_str()) {
+            out = out.replace(secret.as_str(), "[REDACTED]");
+        }
+    }
+    out
+}
+
+/// Recursively replaces any secret substrings inside string leaves of a JSON value with `"[REDACTED]"`.
+pub fn scrub_secret_substrings_in_json(val: &mut serde_json::Value, secret_values: &[String]) {
+    if secret_values.is_empty() {
+        return;
+    }
+    match val {
+        serde_json::Value::String(s) => {
+            *s = scrub_secret_substrings(s, secret_values);
+        }
+        serde_json::Value::Array(items) => {
+            for item in items.iter_mut() {
+                scrub_secret_substrings_in_json(item, secret_values);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for child in map.values_mut() {
+                scrub_secret_substrings_in_json(child, secret_values);
+            }
+        }
+        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {}
+    }
 }
 
 fn is_sensitive_key(key: &str) -> bool {
@@ -245,6 +285,8 @@ impl VuContext {
             profile_defaults: crate::engine::pool::PlanProfileDefaults::default(),
             pool_manager: None,
             data_sources: None,
+            secret_variable_names: HashSet::new(),
+            secret_values: Vec::new(),
             clients: ProtocolClients::default(),
         }
     }
@@ -411,10 +453,34 @@ impl VuContext {
         Ok(channel)
     }
 
-    /// Returns a copy of `variables` with sensitive values masked for safe persistence.
+    /// Returns a copy of `variables` with sensitive values and registered secret globals masked for safe persistence.
     #[must_use]
     pub fn redacted_variables(&self) -> HashMap<String, String> {
-        redact_map(&self.variables)
+        let mut redacted = redact_map(&self.variables);
+        if !self.secret_variable_names.is_empty() || !self.secret_values.is_empty() {
+            for (k, v) in redacted.iter_mut() {
+                let bare = k.strip_prefix("global.").unwrap_or(k.as_str());
+                if self.secret_variable_names.contains(k)
+                    || self.secret_variable_names.contains(bare)
+                {
+                    *v = "[REDACTED]".to_string();
+                } else if !self.secret_values.is_empty() {
+                    *v = scrub_secret_substrings(v, &self.secret_values);
+                }
+            }
+        }
+        redacted
+    }
+
+    /// Scrubs registered secret values from arbitrary log/trace/error strings.
+    #[must_use]
+    pub fn scrub_secrets_in_str(&self, input: &str) -> String {
+        scrub_secret_substrings(input, &self.secret_values)
+    }
+
+    /// Scrubs registered secret values from JSON trace bodies.
+    pub fn scrub_secrets_in_json(&self, val: &mut serde_json::Value) {
+        scrub_secret_substrings_in_json(val, &self.secret_values);
     }
 
     /// Evaluates a compound boolean `validate` rule, returning a parse/regex error loudly on invalid input.
@@ -711,7 +777,7 @@ impl VuContext {
         self.interpolate_checked(input, extras).0
     }
 
-    /// Replaces `${...}` expressions (supporting `$${...}` escape -> `${...}`) and returns `(rendered, unresolved_tokens)`.
+    /// Replaces `${...}` and `{{...}}` expressions (supporting `$${...}` escape -> `${...}`) and returns `(rendered, unresolved_tokens)`.
     #[must_use]
     pub fn interpolate_checked(
         &self,
@@ -722,38 +788,85 @@ impl VuContext {
         let mut unresolved = Vec::new();
         let mut rest = input;
 
-        while let Some(dollar_idx) = rest.find('$') {
-            out.push_str(&rest[..dollar_idx]);
-            rest = &rest[dollar_idx..];
+        while !rest.is_empty() {
+            let next_dollar = rest.find('$');
+            let next_mustache = rest.find("{{");
 
-            if let Some(after_escape) = rest.strip_prefix("$${") {
-                out.push_str("${");
-                rest = after_escape;
-            } else if let Some(after_start) = rest.strip_prefix("${") {
-                if let Some(end_idx) = after_start.find('}') {
-                    let raw_expr = &after_start[..end_idx];
-                    let expr = raw_expr.trim();
-                    if !expr.is_empty()
-                        && let Some(val) = self.resolve_expression(expr, extras)
-                    {
-                        out.push_str(&val);
+            let (pos, is_dollar) = match (next_dollar, next_mustache) {
+                (Some(d), Some(m)) => {
+                    if d <= m {
+                        (d, true)
+                    } else {
+                        (m, false)
+                    }
+                }
+                (Some(d), None) => (d, true),
+                (None, Some(m)) => (m, false),
+                (None, None) => {
+                    out.push_str(rest);
+                    break;
+                }
+            };
+
+            out.push_str(&rest[..pos]);
+            rest = &rest[pos..];
+
+            if is_dollar {
+                if let Some(after_escape) = rest.strip_prefix("$${") {
+                    out.push_str("${");
+                    rest = after_escape;
+                } else if let Some(after_start) = rest.strip_prefix("${") {
+                    if let Some(end_idx) = after_start.find('}') {
+                        let raw_expr = &after_start[..end_idx];
+                        let expr = raw_expr.trim();
+                        if !expr.is_empty()
+                            && let Some(val) = self.resolve_expression(expr, extras)
+                        {
+                            out.push_str(&val);
+                        } else {
+                            out.push_str("${");
+                            out.push_str(raw_expr);
+                            out.push('}');
+                            unresolved.push(format!("${{{raw_expr}}}"));
+                        }
+                        rest = &after_start[end_idx + 1..];
                     } else {
                         out.push_str("${");
-                        out.push_str(raw_expr);
-                        out.push('}');
-                        unresolved.push(format!("${{{raw_expr}}}"));
+                        rest = after_start;
                     }
-                    rest = &after_start[end_idx + 1..];
                 } else {
-                    out.push_str("${");
-                    rest = after_start;
+                    out.push('$');
+                    rest = &rest[1..];
                 }
             } else {
-                out.push('$');
-                rest = &rest[1..];
+                let after = &rest[2..];
+                if let Some(end_idx) = after.find("}}") {
+                    let raw_expr = &after[..end_idx];
+                    let expr = raw_expr.trim();
+                    if expr.is_empty() {
+                        out.push_str(&rest[..end_idx + 4]);
+                        unresolved.push("{{}}".to_string());
+                        rest = &after[end_idx + 2..];
+                    } else if is_mustache_ident(expr) {
+                        if let Some(val) = self.resolve_expression(expr, extras) {
+                            out.push_str(&val);
+                        } else {
+                            out.push_str("{{");
+                            out.push_str(raw_expr);
+                            out.push_str("}}");
+                            unresolved.push(format!("{{{{{expr}}}}}"));
+                        }
+                        rest = &after[end_idx + 2..];
+                    } else {
+                        out.push_str("{{");
+                        rest = after;
+                    }
+                } else {
+                    out.push_str("{{");
+                    rest = after;
+                }
             }
         }
-        out.push_str(rest);
         (out, unresolved)
     }
 
@@ -867,10 +980,29 @@ pub fn json_value_to_string(val: &serde_json::Value) -> String {
     }
 }
 
+fn is_mustache_ident(expr: &str) -> bool {
+    !expr.is_empty()
+        && expr
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+}
+
 fn standalone_placeholder_expr(s: &str) -> Option<&str> {
-    let rest = s.strip_prefix("${")?;
-    let end_idx = rest.find('}')?;
-    (end_idx + 1 == rest.len()).then(|| rest[..end_idx].trim())
+    if let Some(rest) = s.strip_prefix("${") {
+        let end_idx = rest.find('}')?;
+        return (end_idx + 1 == rest.len()).then(|| rest[..end_idx].trim());
+    }
+    if standalone_mustache_var(s).is_some()
+        && let Some(inner) = s.strip_prefix("{{").and_then(|r| r.strip_suffix("}}"))
+    {
+        return Some(inner.trim());
+    }
+    if let Some(inner) = s.strip_prefix("{{").and_then(|r| r.strip_suffix("}}"))
+        && inner.trim().is_empty()
+    {
+        return Some("");
+    }
+    None
 }
 
 pub(crate) fn traverse_json_value<'a>(

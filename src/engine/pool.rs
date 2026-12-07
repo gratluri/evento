@@ -3,7 +3,7 @@ use crate::engine::config::parse_duration;
 use crate::engine::context::ResettableCookieJar;
 use crate::profiles::{
     AuthProfile, CompositeSecretResolver, ConnectionProfile, OAuthTokenCache, PoolConfig,
-    ProfileError, ProfileRegistry, StoredProfile, TlsProfile, TokenCacheKey,
+    ProfileError, ProfileRegistry, ResolvedVariables, StoredProfile, TlsProfile, TokenCacheKey,
     build_reqwest_client_with_tls,
 };
 use anyhow::{Result, anyhow};
@@ -149,6 +149,8 @@ pub struct PoolManager {
     pub scope: PoolScope,
     pub env: String,
     pub registry: Arc<ProfileRegistry>,
+    pub resolved_variables: Arc<ResolvedVariables>,
+    pub strict_variables: bool,
     pub resolver: Arc<CompositeSecretResolver>,
     pub oauth_cache: Arc<OAuthTokenCache>,
     http_semaphores: RwLock<HashMap<String, Arc<Semaphore>>>,
@@ -204,6 +206,8 @@ impl PoolManager {
             scope,
             env,
             registry,
+            resolved_variables: Arc::new(ResolvedVariables::default()),
+            strict_variables: false,
             resolver: Arc::new(CompositeSecretResolver::with_defaults()),
             oauth_cache: Arc::new(OAuthTokenCache::new()),
             http_semaphores: RwLock::new(HashMap::new()),
@@ -214,6 +218,18 @@ impl PoolManager {
             kafka_clients: RwLock::new(HashMap::new()),
             cassandra_sessions: RwLock::new(HashMap::new()),
         }
+    }
+
+    /// Attaches resolved global variables used for cross-profile `{{var}}` interpolation.
+    #[must_use]
+    pub fn with_resolved_variables(
+        mut self,
+        resolved_variables: Arc<ResolvedVariables>,
+        strict_variables: bool,
+    ) -> Self {
+        self.resolved_variables = resolved_variables;
+        self.strict_variables = strict_variables;
+        self
     }
 
     /// Resolves effective connection, auth, and TLS profiles for a step.
@@ -227,9 +243,15 @@ impl PoolManager {
         } else {
             defaults.env.as_str()
         };
+        let vars_ref = Some(self.resolved_variables.as_ref());
 
         let connection = if let Some(conn_raw) = step.connection.as_deref() {
-            if let Some(found) = self.registry.resolve_connection(env, conn_raw)? {
+            if let Some(found) = self.registry.resolve_connection_with_vars(
+                env,
+                conn_raw,
+                vars_ref,
+                self.strict_variables,
+            )? {
                 Some(found)
             } else if looks_like_profile_name(conn_raw) {
                 return Err(ProfileError::NotFound {
@@ -243,7 +265,7 @@ impl PoolManager {
         } else if let Some(default_conn) = defaults.connection.as_deref() {
             let found = self
                 .registry
-                .resolve_connection(env, default_conn)?
+                .resolve_connection_with_vars(env, default_conn, vars_ref, self.strict_variables)?
                 .ok_or_else(|| ProfileError::NotFound {
                     env: env.to_string(),
                     kind: "connections".to_string(),
@@ -255,13 +277,14 @@ impl PoolManager {
         };
 
         let auth = if let Some(auth_name) = step.auth_profile.as_deref() {
-            let found = self.registry.resolve_auth(env, auth_name)?.ok_or_else(|| {
-                ProfileError::NotFound {
+            let found = self
+                .registry
+                .resolve_auth_with_vars(env, auth_name, vars_ref, self.strict_variables)?
+                .ok_or_else(|| ProfileError::NotFound {
                     env: env.to_string(),
                     kind: "auth".to_string(),
                     name: auth_name.to_string(),
-                }
-            })?;
+                })?;
             Some(ResolvedAuthSource::Profile(found))
         } else if let Some(conn) = &connection
             && let Some(inline_auth) = &conn.spec.auth
@@ -277,7 +300,7 @@ impl PoolManager {
         {
             let found = self
                 .registry
-                .resolve_auth(env, conn_auth_name)?
+                .resolve_auth_with_vars(env, conn_auth_name, vars_ref, self.strict_variables)?
                 .ok_or_else(|| ProfileError::NotFound {
                     env: env.to_string(),
                     kind: "auth".to_string(),
@@ -287,7 +310,7 @@ impl PoolManager {
         } else if let Some(default_auth) = defaults.auth_profile.as_deref() {
             let found = self
                 .registry
-                .resolve_auth(env, default_auth)?
+                .resolve_auth_with_vars(env, default_auth, vars_ref, self.strict_variables)?
                 .ok_or_else(|| ProfileError::NotFound {
                     env: env.to_string(),
                     kind: "auth".to_string(),
@@ -700,10 +723,14 @@ impl PoolManager {
         crate::telemetry::ensure_rustls_crypto_provider();
         let cache_key = match conn_profile {
             Some(cp) => format!(
-                "conn:{}:{}:{}|tls={}",
+                "conn:{}:{}:{}|url={}|host={}:{}|db={}|tls={}",
                 cp.env,
                 cp.name,
                 cp.version,
+                cp.spec.url.as_deref().unwrap_or(""),
+                cp.spec.host.as_deref().unwrap_or(""),
+                cp.spec.port.unwrap_or(0),
+                cp.spec.database.as_deref().unwrap_or(""),
                 tls.map(|t| format!("{}:{}:{}", t.env, t.name, t.version))
                     .unwrap_or_default()
             ),

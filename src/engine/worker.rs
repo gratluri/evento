@@ -18,6 +18,7 @@ use crate::engine::state::{
 };
 use crate::engine::storage::sled_store::SledStore;
 use crate::engine::validate_expr::{is_boolean_metric_expr, rule_mentions_response_status};
+use crate::profiles::ResolvedVariables;
 use anyhow::{Result, anyhow};
 use chrono::Utc;
 use std::collections::HashMap;
@@ -33,6 +34,7 @@ pub struct VuWorker {
     pub store: Arc<SledStore>,
     pub data_sources: Option<Arc<DataSourceRegistry>>,
     pub pool_manager: Option<Arc<PoolManager>>,
+    pub resolved_variables: Option<Arc<ResolvedVariables>>,
     pub prometheus: Option<Arc<crate::admin::metrics::PrometheusMetrics>>,
     pub async_tasks: HashMap<String, tokio::task::JoinHandle<()>>,
     pub mock_call_counts: HashMap<String, usize>,
@@ -57,6 +59,7 @@ impl VuWorker {
             store,
             data_sources: None,
             pool_manager: None,
+            resolved_variables: None,
             prometheus: None,
             async_tasks: HashMap::new(),
             mock_call_counts: HashMap::new(),
@@ -74,6 +77,16 @@ impl VuWorker {
     #[must_use]
     pub fn with_pool_manager(mut self, pool_manager: Option<Arc<PoolManager>>) -> Self {
         self.pool_manager = pool_manager;
+        self
+    }
+
+    /// Attaches resolved environment-scoped global variables for per-iteration VU seeding.
+    #[must_use]
+    pub fn with_resolved_variables(
+        mut self,
+        resolved_variables: Option<Arc<ResolvedVariables>>,
+    ) -> Self {
+        self.resolved_variables = resolved_variables;
         self
     }
 
@@ -127,7 +140,10 @@ impl VuWorker {
         ctx: &VuContext,
         reason: String,
     ) -> Result<StepStatus> {
-        let status = StepStatus::Failed(reason);
+        let mut status = StepStatus::Failed(ctx.scrub_secrets_in_str(&reason));
+        let mut req_none = None;
+        let mut resp_none = None;
+        sanitize_trace_and_status(ctx, &mut status, &mut req_none, &mut resp_none);
         let vars = ctx.redacted_variables();
         let result = StepResult {
             run_id: self.plan.run_id.clone(),
@@ -232,6 +248,10 @@ impl VuWorker {
         };
         context.pool_manager = self.pool_manager.clone();
         context.data_sources = self.data_sources.clone();
+        if let Some(globals) = &self.resolved_variables {
+            context.secret_variable_names = globals.secret_names.iter().cloned().collect();
+            context.secret_values = globals.secret_values.clone();
+        }
 
         let num_tasks = self.plan.tasks.len();
         let mut unrecovered_failures: u64 = 0;
@@ -247,11 +267,22 @@ impl VuWorker {
                 self.mock_call_counts.clear();
             }
 
-            if let Some(ds) = &self.data_sources {
-                ds.seed_context(&mut context)?;
+            // Precedence (low -> high): Profile globals -> config.variables -> Replay/initial overrides -> data_sources
+            if let Some(globals) = &self.resolved_variables {
+                for (name, var) in &globals.vars {
+                    let json_val = var.value.to_json_value();
+                    context.set_typed(name.clone(), json_val.clone());
+                    context.set_typed(format!("global.{name}"), json_val);
+                }
+            }
+            for (key, value) in &self.plan.plan_variables {
+                context.set_typed(key.clone(), value.clone());
             }
             for (key, value) in &self.plan.initial_variables {
                 context.set(key.clone(), value.clone());
+            }
+            if let Some(ds) = &self.data_sources {
+                ds.seed_context(&mut context)?;
             }
 
             let mut current_idx = 0;
@@ -301,6 +332,7 @@ impl VuWorker {
                         VuWorker::new(self.vu_id, self.plan.clone(), self.store.clone())
                             .with_data_sources(self.data_sources.clone())
                             .with_pool_manager(self.pool_manager.clone())
+                            .with_resolved_variables(self.resolved_variables.clone())
                             .with_prometheus(self.prometheus.clone());
                     worker_clone.iteration = self.iteration;
 
@@ -573,9 +605,20 @@ impl VuWorker {
                 _ => false,
             };
 
-            let status = outcome.status;
+            let mut status = outcome.status;
             let request_protocol = outcome.request.as_ref().map(|r| r.protocol.clone());
             self.observe_step_metric(task, request_protocol.as_deref(), &status, latency_ms);
+            let mut req_trace = if include_payloads {
+                outcome.request
+            } else {
+                None
+            };
+            let mut resp_trace = if include_payloads {
+                outcome.response
+            } else {
+                None
+            };
+            sanitize_trace_and_status(ctx, &mut status, &mut req_trace, &mut resp_trace);
             let result = StepResult {
                 run_id: self.plan.run_id.clone(),
                 vu_id: self.vu_id,
@@ -586,16 +629,8 @@ impl VuWorker {
                 status: status.clone(),
                 latency_ms,
                 executed_at: Utc::now(),
-                request: if include_payloads {
-                    outcome.request
-                } else {
-                    None
-                },
-                response: if include_payloads {
-                    outcome.response
-                } else {
-                    None
-                },
+                request: req_trace,
+                response: resp_trace,
                 context_diff,
                 validations: outcome.validations,
                 tracked_metric: outcome.tracked_metric,
@@ -799,6 +834,7 @@ impl VuWorker {
         };
         let status = StepStatus::Success;
         self.persist_step_result(
+            ctx,
             task,
             1,
             status.clone(),
@@ -877,6 +913,7 @@ impl VuWorker {
                     let latency_ms = poll_start.elapsed().as_millis() as u64;
                     let context_after = ctx.redacted_variables();
                     self.persist_step_result(
+                        ctx,
                         task,
                         attempt,
                         early.status.clone(),
@@ -906,6 +943,7 @@ impl VuWorker {
                         let status = StepStatus::Failed(msg);
                         let context_after = ctx.redacted_variables();
                         self.persist_step_result(
+                            ctx,
                             task,
                             attempt,
                             status.clone(),
@@ -958,6 +996,7 @@ impl VuWorker {
                         let status = StepStatus::Failed(fatal);
                         let context_after = ctx.redacted_variables();
                         self.persist_step_result(
+                            ctx,
                             task,
                             attempt,
                             status.clone(),
@@ -1035,6 +1074,7 @@ impl VuWorker {
                         let latency_ms = poll_start.elapsed().as_millis() as u64;
                         let context_after = ctx.redacted_variables();
                         self.persist_step_result(
+                            ctx,
                             task,
                             attempt,
                             status.clone(),
@@ -1082,9 +1122,10 @@ impl VuWorker {
             "Poll exhausted after {} attempt(s) in {}ms (within {}, max_attempts={}): {}",
             attempts_run, latency_ms, poll_cfg.within, max_attempts, detail
         );
-        let status = StepStatus::Failed(final_reason);
+        let status = StepStatus::Failed(ctx.scrub_secrets_in_str(&final_reason));
         let context_after = ctx.redacted_variables();
         self.persist_step_result(
+            ctx,
             task,
             attempts_run.max(1),
             status.clone(),
@@ -1102,9 +1143,10 @@ impl VuWorker {
     #[allow(clippy::too_many_arguments)]
     fn persist_step_result(
         &self,
+        ctx: &VuContext,
         task: &ExecutionTask,
         retry_attempt: u32,
-        status: StepStatus,
+        mut status: StepStatus,
         latency_ms: u64,
         request: Option<StepRequestTrace>,
         response: Option<StepResponseTrace>,
@@ -1121,6 +1163,9 @@ impl VuWorker {
             "failures_only" => matches!(status, StepStatus::Failed(_)),
             _ => false,
         };
+        let mut req_trace = if include_payloads { request } else { None };
+        let mut resp_trace = if include_payloads { response } else { None };
+        sanitize_trace_and_status(ctx, &mut status, &mut req_trace, &mut resp_trace);
         let result = StepResult {
             run_id: self.plan.run_id.clone(),
             vu_id: self.vu_id,
@@ -1131,8 +1176,8 @@ impl VuWorker {
             status,
             latency_ms,
             executed_at: Utc::now(),
-            request: if include_payloads { request } else { None },
-            response: if include_payloads { response } else { None },
+            request: req_trace,
+            response: resp_trace,
             context_diff,
             validations,
             tracked_metric,
@@ -1460,6 +1505,7 @@ impl VuWorker {
                 VuWorker::new(self.vu_id, self.plan.clone(), self.store.clone())
                     .with_data_sources(self.data_sources.clone())
                     .with_pool_manager(self.pool_manager.clone())
+                    .with_resolved_variables(self.resolved_variables.clone())
                     .with_prometheus(self.prometheus.clone());
             branch_worker.iteration = self.iteration;
             let mut branch_ctx = ctx.clone();
@@ -1522,6 +1568,9 @@ impl VuWorker {
 
         let latency_ms = (Utc::now() - start).num_milliseconds().max(0) as u64;
         self.observe_step_metric(task, Some("parallel"), &overall_status, latency_ms);
+        let mut req_none = None;
+        let mut resp_none = None;
+        sanitize_trace_and_status(ctx, &mut overall_status, &mut req_none, &mut resp_none);
         let context_after = ctx.redacted_variables();
         let context_diff = compute_context_diff(&context_before, &context_after);
         let result = StepResult {
@@ -2783,6 +2832,39 @@ pub(crate) fn compute_poll_sleep(
         with_jitter.min(max_interval)
     } else {
         capped
+    }
+}
+
+fn sanitize_trace_and_status(
+    ctx: &VuContext,
+    status: &mut StepStatus,
+    request: &mut Option<StepRequestTrace>,
+    response: &mut Option<StepResponseTrace>,
+) {
+    if ctx.secret_values.is_empty() {
+        return;
+    }
+    if let StepStatus::Failed(reason) = status {
+        *reason = ctx.scrub_secrets_in_str(reason);
+    }
+    if let Some(req) = request {
+        if let Some(target) = &mut req.target {
+            *target = ctx.scrub_secrets_in_str(target);
+        }
+        for v in req.headers.values_mut() {
+            *v = ctx.scrub_secrets_in_str(v);
+        }
+        if let Some(body) = &mut req.body {
+            ctx.scrub_secrets_in_json(body);
+        }
+    }
+    if let Some(resp) = response {
+        for v in resp.headers.values_mut() {
+            *v = ctx.scrub_secrets_in_str(v);
+        }
+        if let Some(body) = &mut resp.body {
+            ctx.scrub_secrets_in_json(body);
+        }
     }
 }
 

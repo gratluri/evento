@@ -1,0 +1,65 @@
+environments:
+  default:
+    variables:
+      api_host: "127.0.0.1:8080"
+      region: "us-east-1"
+      api_version:
+        value: "v2"
+        scope: "*"
+        description: "Default API version across all tests"
+      load_vus:
+        value: 1
+        scope: "*"
+      strict_mode:
+        value: true
+        scope: "*"
+      users_csv_file: "users.csv"
+      tenant_id:
+        - value: "global-tenant"
+          scope: "*"
+        - value: "payments-org-tenant"
+          scope: "payments"
+        - value: "checkout-squad-tenant"
+          scope: "payments.checkout"
+      bad_vus_str:
+        value: "fast"
+        scope: "*"
+      webhook_signing_key:
+        value: "whsec_default_signing_secret_987"
+        scope: "payments"
+        secret: true
+        description: "HMAC signing key for payments webhooks"
+      header_prefix: "X-{{region}}"
+
+    auth_profiles:
+      tenant_api_key:
+        type: api_key
+        key: "global-demo-api-key"
+        header: "{{header_prefix}}-Api-Key"
+
+    connections:
+      gateway_api:
+        protocol: http
+        base_url: "http://{{api_host}}/{{api_version}}"
+        auth_profile: tenant_api_key
+        headers:
+          X-Region: "{{region}}"
+          X-Tenant: "{{tenant_id}}"
+
+  dev:
+    variables:
+      region: "us-dev-1"
+      load_vus:
+        value: 2
+        scope: "payments"
+      tenant_id:
+        value: "dev-checkout-tenant"
+        scope: "payments.checkout"
+
+  prod:
+    variables:
+      region: "us-west-2"
+      load_vus:
+        value: 3
+        scope: "payments"
+      api_version: "v3"

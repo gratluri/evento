@@ -10,6 +10,12 @@ use thiserror::Error;
 /// Default environment namespace when none is specified.
 pub const DEFAULT_ENV: &str = "default";
 
+/// Default global variable scope matching all test namespaces in an environment.
+pub const GLOBAL_VARIABLE_SCOPE: &str = "*";
+
+/// Reserved Sled storage key segment representing the `*` global scope.
+pub const GLOBAL_SCOPE_STORAGE_KEY: &str = "_global";
+
 /// Sentinel string returned for masked secret fields in API/UI/MCP responses.
 pub const REDACTED_SENTINEL: &str = "[REDACTED]";
 
@@ -20,6 +26,7 @@ pub enum ProfileKind {
     Auth,
     Tls,
     Connections,
+    Variables,
 }
 
 impl ProfileKind {
@@ -30,6 +37,7 @@ impl ProfileKind {
             Self::Auth => "auth",
             Self::Tls => "tls",
             Self::Connections => "connections",
+            Self::Variables => "variables",
         }
     }
 }
@@ -48,8 +56,9 @@ impl FromStr for ProfileKind {
             "auth" | "auth_profile" | "auth_profiles" => Ok(Self::Auth),
             "tls" | "tls_profile" | "tls_profiles" => Ok(Self::Tls),
             "connections" | "connection" => Ok(Self::Connections),
+            "variables" | "variable" | "var" | "vars" => Ok(Self::Variables),
             other => Err(ProfileError::Validation(format!(
-                "invalid profile kind '{other}': expected 'auth', 'tls', or 'connections'"
+                "invalid profile kind '{other}': expected 'auth', 'tls', 'connections', or 'variables'"
             ))),
         }
     }
@@ -113,6 +122,238 @@ pub fn validate_profile_identifier(label: &str, value: &str) -> Result<String, P
         )));
     }
     Ok(trimmed.to_string())
+}
+
+/// Validates and normalizes a variable scope (`"*"` or dotted test namespace prefix `[A-Za-z0-9._-]+`).
+pub fn validate_variable_scope(scope: &str) -> Result<String, ProfileError> {
+    let trimmed = scope.trim();
+    if trimmed.is_empty() || trimmed == GLOBAL_VARIABLE_SCOPE {
+        return Ok(GLOBAL_VARIABLE_SCOPE.to_string());
+    }
+    if trimmed == GLOBAL_SCOPE_STORAGE_KEY {
+        return Err(ProfileError::Validation(format!(
+            "scope '{trimmed}' is reserved; use '*' for environment-global variables"
+        )));
+    }
+    if trimmed.len() > 128 {
+        return Err(ProfileError::Validation(format!(
+            "variable scope '{trimmed}' exceeds maximum length of 128 characters"
+        )));
+    }
+    if trimmed.starts_with('.') || trimmed.ends_with('.') || trimmed.contains("..") {
+        return Err(ProfileError::Validation(format!(
+            "variable scope '{trimmed}' must not start/end with '.' or contain '..'"
+        )));
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        return Err(ProfileError::Validation(format!(
+            "variable scope '{trimmed}' may only contain ASCII letters, digits, '-', '_', and '.'"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Encodes a validated scope into its Sled storage key segment (`*` -> `_global`).
+#[must_use]
+pub fn encode_scope_key(scope: &str) -> &str {
+    if scope == GLOBAL_VARIABLE_SCOPE {
+        GLOBAL_SCOPE_STORAGE_KEY
+    } else {
+        scope
+    }
+}
+
+/// Decodes a Sled storage key segment back into the user-facing scope (`_global` -> `*`).
+#[must_use]
+pub fn decode_scope_key(key: &str) -> &str {
+    if key == GLOBAL_SCOPE_STORAGE_KEY {
+        GLOBAL_VARIABLE_SCOPE
+    } else {
+        key
+    }
+}
+
+fn default_variable_scope() -> String {
+    GLOBAL_VARIABLE_SCOPE.to_string()
+}
+
+/// Strongly-typed value stored in a namespaced [`VariableProfile`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "value", rename_all = "snake_case")]
+pub enum VariableValue {
+    String(String),
+    Integer(i64),
+    Float(f64),
+    Bool(bool),
+}
+
+impl VariableValue {
+    /// Returns the canonical lowercase type name.
+    #[must_use]
+    pub const fn type_name(&self) -> &'static str {
+        match self {
+            Self::String(_) => "string",
+            Self::Integer(_) => "integer",
+            Self::Float(_) => "float",
+            Self::Bool(_) => "bool",
+        }
+    }
+
+    /// Converts the value to a native JSON value.
+    #[must_use]
+    pub fn to_json_value(&self) -> serde_json::Value {
+        match self {
+            Self::String(s) => serde_json::Value::String(s.clone()),
+            Self::Integer(n) => serde_json::Value::Number((*n).into()),
+            Self::Float(f) => serde_json::Number::from_f64(*f).map_or_else(
+                || serde_json::Value::String(f.to_string()),
+                serde_json::Value::Number,
+            ),
+            Self::Bool(b) => serde_json::Value::Bool(*b),
+        }
+    }
+
+    /// Converts the value to a native YAML value for lossless AST parameterization.
+    #[must_use]
+    pub fn to_yaml_value(&self) -> serde_yaml::Value {
+        match self {
+            Self::String(s) => serde_yaml::Value::String(s.clone()),
+            Self::Integer(n) => serde_yaml::Value::Number((*n).into()),
+            Self::Float(f) => serde_yaml::Value::Number((*f).into()),
+            Self::Bool(b) => serde_yaml::Value::Bool(*b),
+        }
+    }
+
+    /// Converts the value to its string representation when embedded inside strings or URLs.
+    #[must_use]
+    pub fn to_display_string(&self) -> String {
+        match self {
+            Self::String(s) => s.clone(),
+            Self::Integer(n) => n.to_string(),
+            Self::Float(f) => f.to_string(),
+            Self::Bool(b) => b.to_string(),
+        }
+    }
+
+    /// Parses a string input into a [`VariableValue`] using an explicit type tag (`string|integer|float|bool`).
+    pub fn from_typed_str(var_type: &str, raw: &str) -> Result<Self, ProfileError> {
+        match var_type.trim().to_ascii_lowercase().as_str() {
+            "string" | "str" => Ok(Self::String(raw.to_string())),
+            "integer" | "int" | "i64" => {
+                let parsed = raw.trim().parse::<i64>().map_err(|e| {
+                    ProfileError::Validation(format!("invalid integer variable value '{raw}': {e}"))
+                })?;
+                Ok(Self::Integer(parsed))
+            }
+            "float" | "number" | "f64" => {
+                let parsed = raw.trim().parse::<f64>().map_err(|e| {
+                    ProfileError::Validation(format!("invalid float variable value '{raw}': {e}"))
+                })?;
+                if !parsed.is_finite() {
+                    return Err(ProfileError::Validation(format!(
+                        "float variable value '{raw}' must be finite"
+                    )));
+                }
+                Ok(Self::Float(parsed))
+            }
+            "bool" | "boolean" => match raw.trim().to_ascii_lowercase().as_str() {
+                "true" => Ok(Self::Bool(true)),
+                "false" => Ok(Self::Bool(false)),
+                _ => Err(ProfileError::Validation(format!(
+                    "invalid bool variable value '{raw}': expected 'true' or 'false'"
+                ))),
+            },
+            other => Err(ProfileError::Validation(format!(
+                "invalid variable type '{other}': expected 'string', 'integer', 'float', or 'bool'"
+            ))),
+        }
+    }
+}
+
+/// Scoped, optionally secret global variable stored under `(env, scope, name)`.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct VariableProfile {
+    pub value: VariableValue,
+    #[serde(default = "default_variable_scope")]
+    pub scope: String,
+    #[serde(default)]
+    pub secret: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+impl fmt::Debug for VariableProfile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let displayed_value: String = if self.secret {
+            REDACTED_SENTINEL.to_string()
+        } else {
+            format!("{:?}", self.value)
+        };
+        f.debug_struct("VariableProfile")
+            .field("value", &displayed_value)
+            .field("scope", &self.scope)
+            .field("secret", &self.secret)
+            .field("description", &self.description)
+            .finish()
+    }
+}
+
+impl VariableProfile {
+    /// Validates scope syntax, finite float values, and secret string requirements.
+    pub fn validate(&self) -> Result<(), ProfileError> {
+        validate_variable_scope(&self.scope)?;
+        if let VariableValue::Float(f) = self.value
+            && !f.is_finite()
+        {
+            return Err(ProfileError::Validation(
+                "float variable value must be finite".to_string(),
+            ));
+        }
+        if self.secret {
+            match &self.value {
+                VariableValue::String(s) => {
+                    let trimmed = s.trim();
+                    if trimmed.is_empty() || trimmed == REDACTED_SENTINEL {
+                        return Err(ProfileError::Validation(
+                            "secret variable requires a non-empty string value".to_string(),
+                        ));
+                    }
+                }
+                _ => {
+                    return Err(ProfileError::Validation(
+                        "secret variables must have type 'string'".to_string(),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns a secret-masked copy of this variable profile and whether it is secret.
+    #[must_use]
+    pub fn masked(&self) -> (Self, bool) {
+        let mut copy = self.clone();
+        if self.secret {
+            copy.value = VariableValue::String(REDACTED_SENTINEL.to_string());
+            (copy, true)
+        } else {
+            (copy, false)
+        }
+    }
+
+    /// Restores an omitted or `"[REDACTED]"` secret value from `existing` during updates.
+    pub fn preserve_secrets_from(&mut self, existing: &Self) {
+        if self.secret
+            && existing.secret
+            && let VariableValue::String(incoming) = &self.value
+            && is_preserve_sentinel(incoming)
+        {
+            self.value = existing.value.clone();
+        }
+    }
 }
 
 /// Normalizes an optional environment name, falling back to [`DEFAULT_ENV`].
@@ -290,7 +531,7 @@ fn validate_http_url(label: &str, raw: &str) -> Result<(), ProfileError> {
             "{label} must not be empty"
         )));
     }
-    if trimmed.contains("${") {
+    if trimmed.contains("${") || trimmed.contains("{{") {
         return Ok(());
     }
     let parsed = url::Url::parse(trimmed)
@@ -1091,4 +1332,6 @@ pub struct EnvironmentSummary {
     pub auth_count: usize,
     pub tls_count: usize,
     pub connection_count: usize,
+    #[serde(default)]
+    pub variable_count: usize,
 }

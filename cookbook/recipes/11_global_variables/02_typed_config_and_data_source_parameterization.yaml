@@ -1,0 +1,30 @@
+test: payments.typed_config_test
+description: Demonstrates lossless typed AST parameterization of config and data_sources
+config:
+  env: prod
+  connection: gateway_api
+  mock_strategy: disabled
+  virtual_users: "{{load_vus}}"
+  strict_variables: "{{strict_mode}}"
+  trace_mode: full
+data_sources:
+  - name: users
+    source: csv
+    path: "cookbook/data/{{users_csv_file}}"
+    sampling: sequential
+scenario:
+  - name: submit_parameterized_user
+    protocol: http
+    path: /post
+    method: POST
+    body:
+      user_id: "${$users.user_id}"
+      region: "{{region}}"
+      api_version: "{{api_version}}"
+    extract:
+      echo_user: json.json.user_id
+      echo_region: json.json.region
+    validate:
+      - response.status == 200
+      - json.json.region == "us-west-2"
+      - json.json.api_version == "v3"

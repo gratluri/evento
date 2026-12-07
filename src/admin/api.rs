@@ -1,12 +1,16 @@
 use crate::admin::server::AppState;
 use crate::dsl::dsl_parser::TestPlan;
-use crate::engine::compiler::{Compiler, validate_profile_references};
-use crate::engine::context::redact_map;
+use crate::dsl::globals::inspect_yaml_header;
+use crate::dsl::schema_check::{find_unknown_test_plan_keys_in_value, parse_merged_yaml_value};
+use crate::engine::compiler::{
+    Compiler, prepare_execution_plan, scrub_plan_for_storage, validate_profile_references_with_vars,
+};
 use crate::engine::manager::RunManager;
 use crate::engine::state::{RunOperationalStats, RunState, StepResult};
 use crate::metrics::summarize_results_with_meta;
 use crate::profiles::{
-    AuthProfile, ConnectionProfile, ProfileError, ProfileKind, ProfileRegistry, TlsProfile,
+    AuthProfile, CompositeSecretResolver, ConnectionProfile, ProfileError, ProfileKind,
+    ProfileRegistry, TlsProfile, VariableProfile, VariableYamlObject, normalize_env,
 };
 use actix_web::{HttpResponse, Responder, delete, get, http::StatusCode, post, put, web};
 use serde::{Deserialize, Serialize};
@@ -173,8 +177,36 @@ fn validate_config_overrides(cfg: &ReplayConfigOverrides) -> Result<(), String> 
 
 #[post("/api/v1/tests/run")]
 async fn submit_run(data: web::Data<AppState>, req: web::Json<RunRequest>) -> impl Responder {
-    // 1. Parse YAML
-    let test_plan = match TestPlan::from_yaml_str(&req.yaml_content) {
+    let profile_registry = Arc::new(ProfileRegistry::new(Some(Arc::clone(&data.profiles)), None));
+    let header = match inspect_yaml_header(&req.yaml_content) {
+        Ok(h) => h,
+        Err(e) => return HttpResponse::BadRequest().body(format!("Invalid YAML: {}", e)),
+    };
+    let effective_env = normalize_env(
+        req.env
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(header.env.as_deref()),
+    );
+    let resolver = CompositeSecretResolver::with_defaults();
+    let resolved_vars = match profile_registry
+        .resolve_variables(&effective_env, header.test_namespace.as_deref(), &resolver)
+        .await
+    {
+        Ok(v) => v,
+        Err(e) => {
+            return HttpResponse::BadRequest()
+                .body(format!("Global variable resolution failed: {}", e));
+        }
+    };
+
+    // 1. Parse YAML with resolved global variables
+    let test_plan = match TestPlan::from_yaml_str_with_globals(
+        &req.yaml_content,
+        &resolved_vars,
+        req.strict_variables,
+    ) {
         Ok(plan) => plan,
         Err(e) => return HttpResponse::BadRequest().body(format!("Invalid YAML: {}", e)),
     };
@@ -187,12 +219,11 @@ async fn submit_run(data: web::Data<AppState>, req: web::Json<RunRequest>) -> im
     if let Some(strict) = req.strict_variables {
         exec_plan.config.strict_variables = strict;
     }
-    if let Some(env_name) = req.env.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        exec_plan.config.env = env_name.to_string();
-    }
+    exec_plan.config.env = effective_env;
 
-    let profile_registry = Arc::new(ProfileRegistry::new(Some(Arc::clone(&data.profiles)), None));
-    if let Err(e) = validate_profile_references(&exec_plan, &profile_registry) {
+    if let Err(e) =
+        validate_profile_references_with_vars(&exec_plan, &profile_registry, Some(&resolved_vars))
+    {
         return HttpResponse::UnprocessableEntity().json(serde_json::json!({
             "error": format!("Invalid profile reference: {}", e),
             "code": "invalid_profile_reference"
@@ -217,7 +248,8 @@ async fn submit_run(data: web::Data<AppState>, req: web::Json<RunRequest>) -> im
     let run_id = exec_plan.run_id.clone();
     let namespace = exec_plan.namespace.clone();
 
-    let plan_json = match serde_json::to_string(&exec_plan) {
+    let storage_plan = scrub_plan_for_storage(&exec_plan, &resolved_vars.secret_values);
+    let plan_json = match serde_json::to_string(&storage_plan) {
         Ok(json) => json,
         Err(e) => {
             return HttpResponse::InternalServerError()
@@ -225,7 +257,7 @@ async fn submit_run(data: web::Data<AppState>, req: web::Json<RunRequest>) -> im
         }
     };
 
-    // 4. Store the plan and source YAML in Sled
+    // 4. Store the scrubbed plan and raw source YAML in Sled (raw YAML preserves {{var}} for replay)
     if let Err(e) = data.sled.store_run(&run_id, &plan_json) {
         return HttpResponse::InternalServerError().body(format!("Storage error: {}", e));
     }
@@ -250,10 +282,12 @@ async fn submit_run(data: web::Data<AppState>, req: web::Json<RunRequest>) -> im
     let pg_opt = data.postgres.read().await.clone();
     let prom_clone = data.prometheus.clone();
     let run_id_clone = run_id.clone();
+    let resolved_arc = Arc::new(resolved_vars);
     task::spawn(async move {
         let _permit = permit;
         let manager = RunManager::with_postgres(exec_plan, sled_clone, pg_opt)
             .with_profiles(profile_registry)
+            .with_resolved_variables(resolved_arc)
             .with_prometheus(prom_clone);
         if let Err(e) = manager.execute().await {
             error!(run_id = %run_id_clone, error = %format!("{e:#}"), "run manager failed");
@@ -265,6 +299,74 @@ async fn submit_run(data: web::Data<AppState>, req: web::Json<RunRequest>) -> im
         namespace,
         status: "Submitted".to_string(),
     })
+}
+
+#[derive(Deserialize)]
+struct ValidateRequest {
+    yaml_content: String,
+    #[serde(default)]
+    env: Option<String>,
+    #[serde(default)]
+    strict_variables: Option<bool>,
+}
+
+#[post("/api/v1/tests/validate")]
+async fn validate_test_plan(
+    data: web::Data<AppState>,
+    req: web::Json<ValidateRequest>,
+) -> impl Responder {
+    let raw = match parse_merged_yaml_value(&req.yaml_content) {
+        Ok(val) => val,
+        Err(e) => {
+            return HttpResponse::Ok().json(serde_json::json!({
+                "valid": false,
+                "errors": [format!("YAML parse error: {e}")],
+                "unknown_keys": []
+            }));
+        }
+    };
+
+    let unknown_keys = find_unknown_test_plan_keys_in_value(&raw);
+    let mut errors: Vec<String> = unknown_keys.iter().map(ToString::to_string).collect();
+    if !errors.is_empty() {
+        return HttpResponse::Ok().json(serde_json::json!({
+            "valid": false,
+            "errors": errors,
+            "unknown_keys": unknown_keys
+        }));
+    }
+
+    let profile_registry = Arc::new(ProfileRegistry::new(Some(Arc::clone(&data.profiles)), None));
+    match prepare_execution_plan(
+        &req.yaml_content,
+        req.env.as_deref(),
+        req.strict_variables,
+        &profile_registry,
+    )
+    .await
+    {
+        Ok((plan, exec, resolved)) => HttpResponse::Ok().json(serde_json::json!({
+            "valid": true,
+            "test": plan.test,
+            "namespace": exec.namespace,
+            "env": exec.config.env,
+            "virtual_users": exec.config.virtual_users,
+            "mock_strategy": exec.config.mock_strategy,
+            "step_count": exec.tasks.len(),
+            "resolved_global_variables": resolved.non_secret_snapshot,
+            "secret_variable_names": resolved.secret_names,
+            "errors": [],
+            "unknown_keys": []
+        })),
+        Err(e) => {
+            errors.push(e.to_string());
+            HttpResponse::Ok().json(serde_json::json!({
+                "valid": false,
+                "errors": errors,
+                "unknown_keys": []
+            }))
+        }
+    }
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -449,6 +551,18 @@ async fn get_run(data: web::Data<AppState>, path: web::Path<String>) -> impl Res
                 serde_json::json!(meta.business_rules),
             );
         }
+        if !meta.resolved_global_variables.is_empty() {
+            obj.insert(
+                "resolved_global_variables".to_string(),
+                serde_json::json!(meta.resolved_global_variables),
+            );
+        }
+        if !meta.secret_variable_names.is_empty() {
+            obj.insert(
+                "secret_variable_names".to_string(),
+                serde_json::json!(meta.secret_variable_names),
+            );
+        }
     }
 
     HttpResponse::Ok().json(response)
@@ -577,13 +691,49 @@ async fn execute_replay_one(
         }
     };
 
-    let test_plan = TestPlan::from_yaml_str(&yaml_content).map_err(|e| {
+    let override_env = req
+        .config
+        .as_ref()
+        .and_then(|c| c.env.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let effective_env = override_env.or(source_env);
+    let strict_override = req.config.as_ref().and_then(|c| c.strict_variables);
+
+    let profile_registry = Arc::new(ProfileRegistry::new(Some(Arc::clone(&data.profiles)), None));
+    let header = inspect_yaml_header(&yaml_content).map_err(|e| {
         ReplayError::new(
             StatusCode::BAD_REQUEST,
             "invalid_yaml",
             format!("Invalid YAML: {}", e),
         )
     })?;
+    let resolved_env = normalize_env(effective_env.as_deref().or(header.env.as_deref()));
+    let resolved_vars = profile_registry
+        .resolve_variables(
+            &resolved_env,
+            header.test_namespace.as_deref(),
+            &CompositeSecretResolver::with_defaults(),
+        )
+        .await
+        .map_err(|e| {
+            ReplayError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_yaml",
+                format!("Global variable resolution failed: {}", e),
+            )
+        })?;
+
+    let test_plan =
+        TestPlan::from_yaml_str_with_globals(&yaml_content, &resolved_vars, strict_override)
+            .map_err(|e| {
+                ReplayError::new(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_yaml",
+                    format!("Invalid YAML: {}", e),
+                )
+            })?;
     let mut exec_plan = Compiler::compile(&test_plan).map_err(|e| {
         ReplayError::new(
             StatusCode::BAD_REQUEST,
@@ -591,11 +741,7 @@ async fn execute_replay_one(
             format!("Compilation failed: {}", e),
         )
     })?;
-    // Preserve the source run's effective environment (e.g. from --env or API run override)
-    // when "Keep original" omits config.env from the replay request.
-    if let Some(env_name) = source_env {
-        exec_plan.config.env = env_name;
-    }
+    exec_plan.config.env = resolved_env;
 
     if let Some(cfg) = &req.config {
         if let Some(vus) = cfg.virtual_users {
@@ -619,13 +765,11 @@ async fn execute_replay_one(
         if let Some(step_timeout_ms) = cfg.step_timeout_ms {
             exec_plan.config.step_timeout_ms = step_timeout_ms;
         }
-        if let Some(env_name) = cfg.env.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            exec_plan.config.env = env_name.to_string();
-        }
     }
 
-    let profile_registry = Arc::new(ProfileRegistry::new(Some(Arc::clone(&data.profiles)), None));
-    if let Err(e) = validate_profile_references(&exec_plan, &profile_registry) {
+    if let Err(e) =
+        validate_profile_references_with_vars(&exec_plan, &profile_registry, Some(&resolved_vars))
+    {
         return Err(ReplayError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
             "invalid_profile_reference",
@@ -657,10 +801,7 @@ async fn execute_replay_one(
     let new_run_id = exec_plan.run_id.clone();
     let namespace = exec_plan.namespace.clone();
 
-    let mut storage_plan = exec_plan.clone();
-    if !storage_plan.initial_variables.is_empty() {
-        storage_plan.initial_variables = redact_map(&storage_plan.initial_variables);
-    }
+    let storage_plan = scrub_plan_for_storage(&exec_plan, &resolved_vars.secret_values);
 
     let plan_json = serde_json::to_string(&storage_plan).map_err(|e| {
         ReplayError::new(
@@ -703,10 +844,12 @@ async fn execute_replay_one(
     let pg_opt = data.postgres.read().await.clone();
     let prom_clone = data.prometheus.clone();
     let run_id_clone = new_run_id.clone();
+    let resolved_arc = Arc::new(resolved_vars);
     task::spawn(async move {
         let _permit = permit;
         let manager = RunManager::with_postgres(exec_plan, sled_clone, pg_opt)
             .with_profiles(profile_registry)
+            .with_resolved_variables(resolved_arc)
             .with_prometheus(prom_clone);
         if let Err(e) = manager.execute().await {
             error!(run_id = %run_id_clone, error = %format!("{e:#}"), "replayed run manager failed");
@@ -883,6 +1026,47 @@ async fn get_metrics_history(data: web::Data<AppState>) -> impl Responder {
 struct DeleteProfileQuery {
     #[serde(default)]
     force: Option<bool>,
+    #[serde(default)]
+    scope: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ScopeQuery {
+    #[serde(default)]
+    scope: Option<String>,
+}
+
+fn parse_variable_profile_payload(val: serde_json::Value) -> Result<VariableProfile, String> {
+    if let Ok(profile) = serde_json::from_value::<VariableProfile>(val.clone()) {
+        return Ok(profile);
+    }
+    let obj = serde_json::from_value::<VariableYamlObject>(val).map_err(|e| e.to_string())?;
+    let scope = if obj.scope.trim().is_empty() {
+        "*".to_string()
+    } else {
+        obj.scope
+    };
+    let value = match obj.value {
+        crate::profiles::VariableYamlValueField::Tagged(v) => v,
+        crate::profiles::VariableYamlValueField::Scalar(s) => match s {
+            crate::profiles::VariableYamlScalar::Bool(b) => crate::profiles::VariableValue::Bool(b),
+            crate::profiles::VariableYamlScalar::Integer(n) => {
+                crate::profiles::VariableValue::Integer(n)
+            }
+            crate::profiles::VariableYamlScalar::Float(f) => {
+                crate::profiles::VariableValue::Float(f)
+            }
+            crate::profiles::VariableYamlScalar::String(st) => {
+                crate::profiles::VariableValue::String(st)
+            }
+        },
+    };
+    Ok(VariableProfile {
+        value,
+        scope,
+        secret: obj.secret,
+        description: obj.description,
+    })
 }
 
 fn profile_error_response(err: ProfileError) -> HttpResponse {
@@ -951,6 +1135,7 @@ async fn list_environments(data: web::Data<AppState>) -> impl Responder {
 async fn list_profiles_in_env(
     data: web::Data<AppState>,
     path: web::Path<(String, String)>,
+    query: web::Query<ScopeQuery>,
 ) -> impl Responder {
     let (env, kind_raw) = path.into_inner();
     let kind: ProfileKind = match kind_raw.parse() {
@@ -970,6 +1155,15 @@ async fn list_profiles_in_env(
             Ok(list) => HttpResponse::Ok().json(list),
             Err(e) => profile_error_response(e),
         },
+        ProfileKind::Variables => {
+            match data
+                .profiles
+                .list_variables(Some(&env), query.scope.as_deref())
+            {
+                Ok(list) => HttpResponse::Ok().json(list),
+                Err(e) => profile_error_response(e),
+            }
+        }
     }
 }
 
@@ -1031,6 +1225,16 @@ async fn create_profile_in_env(
                 })),
             }
         }
+        ProfileKind::Variables => match parse_variable_profile_payload(body.into_inner()) {
+            Ok(spec) => match data.profiles.create_variable(Some(&env), &name, spec) {
+                Ok(view) => HttpResponse::Created().json(view),
+                Err(e) => profile_error_response(e),
+            },
+            Err(e) => HttpResponse::UnprocessableEntity().json(serde_json::json!({
+                "error": format!("Invalid variable profile payload: {}", e),
+                "code": "invalid_payload"
+            })),
+        },
     }
 }
 
@@ -1038,6 +1242,7 @@ async fn create_profile_in_env(
 async fn get_profile_in_env(
     data: web::Data<AppState>,
     path: web::Path<(String, String, String)>,
+    query: web::Query<ScopeQuery>,
 ) -> impl Responder {
     let (env, kind_raw, name) = path.into_inner();
     let kind: ProfileKind = match kind_raw.parse() {
@@ -1057,6 +1262,15 @@ async fn get_profile_in_env(
             Ok(view) => HttpResponse::Ok().json(view),
             Err(e) => profile_error_response(e),
         },
+        ProfileKind::Variables => {
+            match data
+                .profiles
+                .get_variable_masked(Some(&env), query.scope.as_deref(), &name)
+            {
+                Ok(view) => HttpResponse::Ok().json(view),
+                Err(e) => profile_error_response(e),
+            }
+        }
     }
 }
 
@@ -1064,6 +1278,7 @@ async fn get_profile_in_env(
 async fn update_profile_in_env(
     data: web::Data<AppState>,
     path: web::Path<(String, String, String)>,
+    query: web::Query<ScopeQuery>,
     mut body: web::Json<serde_json::Value>,
 ) -> impl Responder {
     let (env, kind_raw, name) = path.into_inner();
@@ -1106,6 +1321,21 @@ async fn update_profile_in_env(
                 })),
             }
         }
+        ProfileKind::Variables => match parse_variable_profile_payload(body.into_inner()) {
+            Ok(spec) => {
+                match data
+                    .profiles
+                    .update_variable(Some(&env), query.scope.as_deref(), &name, spec)
+                {
+                    Ok(view) => HttpResponse::Ok().json(view),
+                    Err(e) => profile_error_response(e),
+                }
+            }
+            Err(e) => HttpResponse::UnprocessableEntity().json(serde_json::json!({
+                "error": format!("Invalid variable profile payload: {}", e),
+                "code": "invalid_payload"
+            })),
+        },
     }
 }
 
@@ -1121,7 +1351,13 @@ async fn delete_profile_in_env(
         Err(e) => return profile_error_response(e),
     };
     let force = query.force.unwrap_or(false);
-    match data.profiles.delete(Some(&env), kind, &name, force) {
+    let outcome = if kind == ProfileKind::Variables {
+        data.profiles
+            .delete_variable(Some(&env), query.scope.as_deref(), &name)
+    } else {
+        data.profiles.delete(Some(&env), kind, &name, force)
+    };
+    match outcome {
         Ok(()) => HttpResponse::Ok().json(serde_json::json!({
             "deleted": true,
             "env": env,
@@ -1149,6 +1385,7 @@ async fn validate_tls_profile_endpoint(body: web::Json<TlsProfile>) -> impl Resp
 
 pub fn configure_api_routes(cfg: &mut web::ServiceConfig) {
     cfg.service(submit_run)
+        .service(validate_test_plan)
         .service(list_runs)
         .service(batch_replay_v1)
         .service(batch_replay_compat)

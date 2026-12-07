@@ -1,0 +1,23 @@
+test: payments.cross_profile_test
+description: Demonstrates cross-profile interpolation of connections.base_url, headers, and auth_profiles
+config:
+  env: prod
+  connection: gateway_api
+  mock_strategy: disabled
+  virtual_users: 1
+  strict_variables: true
+  trace_mode: full
+scenario:
+  - name: call_interpolated_connection
+    protocol: http
+    path: /orders/summary
+    method: GET
+    extract:
+      header_region: json.headers.x-region
+      header_tenant: json.headers.x-tenant
+      url_path: json.path
+    validate:
+      - response.status == 200
+      - json.headers.x-region == "us-west-2"
+      - json.headers.x-tenant == "payments-org-tenant"
+      - json.path == "/v3/orders/summary"

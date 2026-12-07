@@ -1,7 +1,7 @@
 # <img src="./evento-asset-library/assets/icons/adaptive/yaml-dsl.svg" width="26" height="26" alt="eDSL Cookbook" /> evento eDSL Cookbook
 
 > **Audience:** Autonomous AI Agents (via MCP / CLI / REST) and Software / QA / SRE Engineers.  
-> **Status:** Complete Verified Library — **All 10 Chapters Verified (Iterations 1–11)** (`86` Verified Runnable Recipes + `1` Module Schema Fixture + `5` Negative Compile/Schema Fixtures + `1` Profiles Reference across Chapters 1–10).  
+> **Status:** Complete Verified Library — **All 11 Chapters Verified (Iterations 1–12)** (`91` Verified Runnable Recipes + `1` Module Schema Fixture + `9` Negative Compile/Schema/Guardrail Fixtures + `2` Profiles References across Chapters 1–11).  
 > **Companion Reference:** [DSL_SPECIFICATION.md](./DSL_SPECIFICATION.md)  
 > **Automated Harness:** [`tests/cookbook_test.rs`](./tests/cookbook_test.rs)
 
@@ -198,6 +198,21 @@ Before authoring or modifying any eDSL plan, verify these high-impact rules:
 | `10.5` | HTTP Semaphore Pool Cap & Per-VU Cookie Isolation | `pool.max_connections: 2`, `cookie_mode: per_vu`, 6-VU session isolation | [`05_http_pool_cap_and_cookie_isolation.yaml`](./cookbook/recipes/10_profiles/05_http_pool_cap_and_cookie_isolation.yaml) | `Verified` |
 | `10.6` | PostgreSQL Connection Profile (`credentials` + Capped `PgPool`) | `protocol: postgres`, `connection: analytics_pg`, deterministic offline mock fallback | [`06_profile_driven_postgres_and_data_source.yaml`](./cookbook/recipes/10_profiles/06_profile_driven_postgres_and_data_source.yaml) | `Verified` |
 | `10.P` | Enterprise Multi-Environment `profiles.yaml` Reference | `environments.{default,dev,stage}`, all 6 auth types, `tls_profiles`, all 6 protocols | [`profiles.sample.yml`](./cookbook/data/profiles.sample.yml) | `Reference` |
+
+### [Chapter 11 — Namespaced Scoped Global Variables (`ProfileKind::Variables`)](./docs/cookbook/11_global_variables.md) *(5/5 Recipes + 4/4 Negative Guardrails + 1 Reference)*
+
+| ID | Recipe / Fixture | Features Combined | YAML Fixture | Status |
+|----|------------------|-------------------|--------------|--------|
+| `11.1` | 2D Scope Hierarchy (`payments.checkout`) & `default` Fallback | Dotted `scope` specificity (`payments.checkout` → `payments` → `*`), `env` fallback | [`01_2d_scope_and_env_fallback.yaml`](./cookbook/recipes/11_global_variables/01_2d_scope_and_env_fallback.yaml) | `Verified` |
+| `11.2` | Typed `config` & `data_sources` AST Parameterization | Native `Integer` `virtual_users`, `Bool` `strict_variables`, CSV `path` interpolation | [`02_typed_config_and_data_source_parameterization.yaml`](./cookbook/recipes/11_global_variables/02_typed_config_and_data_source_parameterization.yaml) | `Verified` |
+| `11.3` | Cross-Profile `connection` & `auth_profile` Interpolation | `connections.base_url`, `headers`, `auth_profiles.header` using `{{region}}` & `{{api_host}}` | [`03_cross_profile_connection_and_auth_interpolation.yaml`](./cookbook/recipes/11_global_variables/03_cross_profile_connection_and_auth_interpolation.yaml) | `Verified` |
+| `11.4` | Precedence, `config.variables` Shadowing & `{{global.var}}` | Local override vs unshadowed `{{global.var}}`, runtime `extract` shadowing | [`04_precedence_shadowing_and_explicit_global.yaml`](./cookbook/recipes/11_global_variables/04_precedence_shadowing_and_explicit_global.yaml) | `Verified` |
+| `11.5` | Secret Variables, Scrubbing & Audit Snapshot | `secret: true` redaction in traces/context, non-secret `resolved_global_variables` | [`05_secret_variables_redaction_and_audit_snapshot.yaml`](./cookbook/recipes/11_global_variables/05_secret_variables_redaction_and_audit_snapshot.yaml) | `Verified` |
+| `11.P` | Multi-Environment & Scoped Globals `profiles.yaml` Reference | `environments.{default,dev,prod}`, scalar/typed/multi-scope `variables:`, cross-profile links | [`global_variables.profiles.yml`](./cookbook/data/global_variables.profiles.yml) | `Reference` |
+| `11.A1` | `config.env` Self-Reference Guardrail | Rejects `config.env: "{{target_env}}"` immediately | [`06_global_var_env_self_reference.yaml`](./cookbook/negative_fixtures/06_global_var_env_self_reference.yaml) | `Verified-Reject` |
+| `11.A2` | Circular Variable Reference Guardrail | Rejects `a -> b -> a` cycle with exact cycle path | [`07_global_var_cycle_profiles.yaml`](./cookbook/negative_fixtures/07_global_var_cycle_profiles.yaml) | `Verified-Reject` |
+| `11.A3` | Typed `config` Field Type-Mismatch Guardrail | Rejects string variable supplied to `config.virtual_users` | [`08_global_var_type_mismatch.yaml`](./cookbook/negative_fixtures/08_global_var_type_mismatch.yaml) | `Verified-Reject` |
+| `11.A4` | Strict Unresolved Global Variable Guardrail | `strict_variables: true` rejects missing `{{nonexistent_global}}` pre-dispatch | [`09_global_var_strict_missing.yaml`](./cookbook/negative_fixtures/09_global_var_strict_missing.yaml) | `Verified-Reject` |
 
 ---
 

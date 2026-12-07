@@ -706,6 +706,9 @@ describe('Evento Admin UI App', () => {
       if (url === '/api/v1/environments/default/tls' && method === 'GET') {
         return jsonResponse(tlsItems);
       }
+      if (url === '/api/v1/environments/default/variables' && method === 'GET') {
+        return jsonResponse([]);
+      }
       if (url === '/api/v1/environments/default/auth/orders_bearer?force=false' && method === 'DELETE') {
         return jsonResponse(
           {
@@ -787,5 +790,184 @@ describe('Evento Admin UI App', () => {
     expect(screen.getByText('CN=Demo Root CA')).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: 'Create' }));
     expect(await screen.findByText('new_ca')).toBeInTheDocument();
+  });
+
+  it('manages scoped global variables and renders resolved globals in RunInspector', async () => {
+    const user = userEvent.setup();
+
+    let variableItems = [
+      {
+        name: 'region',
+        env: 'default',
+        version: 1,
+        updated_at: '2026-12-07T10:00:00Z',
+        has_secret: false,
+        value: { type: 'string', value: 'us-east-1' },
+        scope: '*',
+        secret: false,
+        description: 'Default region',
+      },
+      {
+        name: 'webhook_key',
+        env: 'default',
+        version: 1,
+        updated_at: '2026-12-07T10:00:00Z',
+        has_secret: true,
+        value: { type: 'string', value: '[REDACTED]' },
+        scope: 'payments',
+        secret: true,
+        description: 'Signing secret',
+      },
+    ];
+    let lastUpdatePayload: Record<string, unknown> | null = null;
+    let deletedUrl: string | null = null;
+
+    const runWithGlobals = {
+      ...(mockRuns['run-completed-1111'] as object),
+      run_id: 'run-globals-3333',
+      resolved_global_variables: {
+        region: 'us-west-2',
+        load_vus: 25,
+      },
+      secret_variable_names: ['webhook_key'],
+    };
+
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const method = init?.method ?? 'GET';
+      if (url === '/api/status') return jsonResponse(mockStatus);
+      if (url === '/api/v1/system/metrics/history') return jsonResponse(mockMetrics);
+      if (url === '/api/v1/tests/runs') return jsonResponse(['run-globals-3333']);
+      if (url === '/api/v1/tests/runs/run-globals-3333') return jsonResponse(runWithGlobals);
+      if (url === '/api/v1/tests/runs/run-globals-3333/summary') {
+        return jsonResponse({
+          total_steps: 1,
+          passed_steps: 1,
+          failed_steps: 0,
+          unrecovered_failures: 0,
+          error_rate: 0,
+          min_latency_ms: 10,
+          avg_latency_ms: 10,
+          p50_latency_ms: 10,
+          p95_latency_ms: 10,
+          p99_latency_ms: 10,
+          max_latency_ms: 10,
+          failures: [],
+          resolved_global_variables: {
+            region: 'us-west-2',
+            load_vus: 25,
+          },
+          secret_variable_names: ['webhook_key'],
+        });
+      }
+      if (url === '/api/v1/tests/runs/run-globals-3333/results') return jsonResponse([]);
+      if (url === '/api/v1/environments') {
+        return jsonResponse([
+          {
+            name: 'default',
+            auth_count: 0,
+            tls_count: 0,
+            connection_count: 0,
+            variable_count: variableItems.length,
+          },
+        ]);
+      }
+      if (url === '/api/v1/environments/default/connections') return jsonResponse([]);
+      if (url === '/api/v1/environments/default/auth') return jsonResponse([]);
+      if (url === '/api/v1/environments/default/tls') return jsonResponse([]);
+      if (url === '/api/v1/environments/default/variables' && method === 'GET') {
+        return jsonResponse(variableItems);
+      }
+      if (url === '/api/v1/environments/default/variables' && method === 'POST') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        const created = {
+          name: String(body.name),
+          env: 'default',
+          version: 1,
+          updated_at: '2026-12-07T10:05:00Z',
+          has_secret: Boolean(body.secret),
+          value: body.value,
+          scope: String(body.scope ?? '*'),
+          secret: Boolean(body.secret),
+          description: body.description ? String(body.description) : undefined,
+        };
+        variableItems = [...variableItems, created as (typeof variableItems)[number]];
+        return jsonResponse(created, 201);
+      }
+      if (
+        url === '/api/v1/environments/default/variables/webhook_key?scope=payments' &&
+        method === 'PUT'
+      ) {
+        lastUpdatePayload = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        variableItems = variableItems.map((item) =>
+          item.name === 'webhook_key'
+            ? {
+                ...item,
+                version: 2,
+                description: String(lastUpdatePayload?.description ?? item.description),
+              }
+            : item,
+        );
+        return jsonResponse(variableItems[1]);
+      }
+      if (
+        url === '/api/v1/environments/default/variables/region?force=false&scope=*' &&
+        method === 'DELETE'
+      ) {
+        deletedUrl = url;
+        variableItems = variableItems.filter((item) => item.name !== 'region');
+        return jsonResponse({ deleted: true });
+      }
+      return jsonResponse({});
+    });
+
+    renderApp();
+
+    // Navigate to Test Runs and inspect the run with Resolved Global Variables
+    await screen.findAllByText('payments/checkout');
+    await user.click(screen.getByRole('button', { name: 'Test Runs' }));
+    const runsBody = document.querySelector('#runs-table-body') as HTMLElement;
+    await user.click(within(runsBody).getAllByText('payments/checkout')[0]);
+
+    // Verify RunInspector displays Resolved Global Variables card
+    expect(await screen.findByText('Resolved Global Variables')).toBeInTheDocument();
+    expect(screen.getByText('region=us-west-2')).toBeInTheDocument();
+    expect(screen.getByText('load_vus=25')).toBeInTheDocument();
+    expect(screen.getByText('webhook_key=[REDACTED]')).toBeInTheDocument();
+
+    // Navigate to Profiles -> Variables tab
+    await user.click(screen.getByRole('button', { name: 'Profiles' }));
+    await user.click(screen.getByRole('tab', { name: /Variables/i }));
+    expect(await screen.findByText('us-east-1')).toBeInTheDocument();
+    expect(screen.getByText('payments')).toBeInTheDocument();
+
+    // Filter by 'payments' scope hides '*' item
+    await user.click(screen.getByLabelText('Filter variable scope'));
+    await user.click(screen.getByRole('option', { name: 'payments' }));
+    expect(screen.queryByText('us-east-1')).not.toBeInTheDocument();
+    expect(screen.getByText('webhook_key')).toBeInTheDocument();
+
+    // Edit secret variable leaving password blank -> sends [REDACTED] to preserve secret
+    await user.click(screen.getByRole('button', { name: 'Edit variable webhook_key (payments)' }));
+    const descInput = screen.getByLabelText('Variable description');
+    await user.clear(descInput);
+    await user.type(descInput, 'Updated secret description');
+    await user.click(screen.getByRole('button', { name: 'Update' }));
+
+    await waitFor(() => {
+      expect(lastUpdatePayload).not.toBeNull();
+    });
+    const updated = lastUpdatePayload as Record<string, unknown> | null;
+    expect(updated?.value).toEqual({ type: 'string', value: '[REDACTED]' });
+
+    // Switch filter back to All scopes and delete '*' variable with scope=*
+    await user.click(screen.getByLabelText('Filter variable scope'));
+    await user.click(screen.getByRole('option', { name: 'All scopes' }));
+    expect(await screen.findByText('region')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Delete variable region (*)' }));
+    await user.click(screen.getByRole('button', { name: 'Delete' }));
+    await waitFor(() => {
+      expect(deletedUrl).toBe('/api/v1/environments/default/variables/region?force=false&scope=*');
+    });
   });
 });

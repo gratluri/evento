@@ -100,6 +100,7 @@ const CONFIG_KEYS: &[&str] = &[
     "trace_mode",
     "fail_on_http_error",
     "strict_variables",
+    "variables",
     "grpc",
     "ldap",
 ];
@@ -403,6 +404,7 @@ fn validate_config(value: &Value, path: &str, out: &mut Vec<UnknownKeyDiagnostic
             "ramp_up" if v.is_mapping() => validate_flat_mapping(v, child_path, RAMP_UP_KEYS, o),
             "grpc" => validate_grpc_defaults(v, child_path, o),
             "ldap" => validate_flat_mapping(v, child_path, LDAP_DEFAULTS_KEYS, o),
+            "variables" => {}
             _ => {}
         },
     );

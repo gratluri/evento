@@ -730,8 +730,12 @@ async fn load_postgres_rows(
     use sqlx::{Column as _, Row as _};
 
     let (pool, close_after) = if let Some(pm) = pool_manager
-        && let Some(conn_prof) = pm.registry.resolve_connection(env, connection)?
-    {
+        && let Some(conn_prof) = pm.registry.resolve_connection_with_vars(
+            env,
+            connection,
+            Some(&pm.resolved_variables),
+            pm.strict_variables,
+        )? {
         if conn_prof.spec.protocol != crate::profiles::ConnectionProtocol::Postgres {
             bail!(
                 "Database data_source connection profile '{}' uses protocol '{}', expected 'postgres'",
@@ -748,7 +752,12 @@ async fn load_postgres_rows(
             })
         } else if let Some(auth_name) = conn_prof.spec.auth_profile.as_deref() {
             pm.registry
-                .resolve_auth(env, auth_name)?
+                .resolve_auth_with_vars(
+                    env,
+                    auth_name,
+                    Some(&pm.resolved_variables),
+                    pm.strict_variables,
+                )?
                 .map(crate::engine::pool::ResolvedAuthSource::Profile)
         } else {
             None

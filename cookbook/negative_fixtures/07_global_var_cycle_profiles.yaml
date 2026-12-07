@@ -1,0 +1,6 @@
+# Negative Guardrail 11.A2: circular {{other_var}} references fail cycle detection
+environments:
+  default:
+    variables:
+      alpha_var: "{{beta_var}}"
+      beta_var: "{{alpha_var}}"

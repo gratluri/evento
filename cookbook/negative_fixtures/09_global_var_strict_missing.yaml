@@ -1,0 +1,11 @@
+# Negative Guardrail 11.A4: strict_variables: true rejects unresolved {{nonexistent_global}} pre-dispatch
+test: cookbook.negative.global_var_strict_missing
+config:
+  env: default
+  strict_variables: true
+  virtual_users: 1
+scenario:
+  - name: strict_missing_step
+    protocol: http
+    endpoint: "http://127.0.0.1:8080/get?missing={{nonexistent_global}}"
+    method: GET

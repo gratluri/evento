@@ -3849,6 +3849,24 @@ scenario:
     assert_eq!(results[0].status, StepStatus::Success);
 
     // Every shipped cookbook recipe YAML must pass strict schema validation cleanly
+    let (ch11_store, _ch11_tmp) = make_temp_store();
+    let ch11_profiles =
+        Arc::new(evento::profiles::SledProfileStore::new(ch11_store.clone()).unwrap());
+    let ch11_overlay = evento::profiles::FileProfileLoader::load_file(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("cookbook/data/global_variables.profiles.yml"),
+    )
+    .unwrap();
+    ch11_overlay.seed_into_store(&ch11_profiles).unwrap();
+    let ch11_backend = McpBackend::Embedded {
+        sled: ch11_store.clone(),
+        profiles: ch11_profiles,
+        testcases: Arc::new(evento::testcases::store::SledTestCaseStore::new(ch11_store)),
+        postgres: Arc::new(RwLock::new(None)),
+        limiter: Arc::new(RunLimiter::new(10, 100)),
+        prometheus: None,
+    };
+
     let recipes_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("cookbook/recipes");
     let mut stack = vec![recipes_dir];
     let mut checked = 0usize;
@@ -3863,7 +3881,16 @@ scenario:
                 continue;
             }
             let content = std::fs::read_to_string(&path).unwrap();
-            let res = validate_dsl_payload(&content);
+            let res = if path.to_string_lossy().contains("11_global_variables") {
+                let args: std::collections::HashMap<String, Value> =
+                    [("yaml_content".to_string(), Value::String(content))]
+                        .into_iter()
+                        .collect();
+                serde_json::from_str(&ch11_backend.handle_tool("validate_dsl", &args).await)
+                    .unwrap()
+            } else {
+                validate_dsl_payload(&content)
+            };
             assert_eq!(
                 res["valid"],
                 serde_json::json!(true),

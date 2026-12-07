@@ -31,6 +31,7 @@ The evento Domain-Specific Language (eDSL) provides a declarative, extensible, a
   - [3.6 gRPC Defaults (`config.grpc`)](#36-grpc-defaults-configgrpc) *(Implemented)*
   - [3.7 LDAP Defaults (`config.ldap`)](#37-ldap-defaults-configldap) *(Implemented)*
   - [3.8 Environment-Namespaced Auth, TLS & Connection Profiles](#38-environment-namespaced-auth-tls--connection-profiles) *(Implemented)*
+  - [3.9 Namespaced Scoped Global Variables](#39-namespaced-scoped-global-variables) *(Implemented)*
 - [4. Data Sources and Generation](#4-data-sources-and-generation) *(Implemented)*
   - [4.1 The Faker Integration (`$faker.*`)](#41-the-faker-integration-faker)
   - [4.2 Database and External File Feeds](#42-database-and-external-file-feeds)
@@ -326,6 +327,23 @@ scenario:
     validate:
       - response.status == 200
 ```
+
+### 3.9 Namespaced Scoped Global Variables
+
+Global variables MAY be stored per environment and dotted test namespace scope (`*` for environment-global, or prefix such as `payments` / `payments.checkout`) under `ProfileKind::Variables` in Sled, `profiles.yaml` (`variables:`), REST (`/api/v1/environments/{env}/variables`), CLI (`evento profiles ... --kind variables`), MCP (`list_profiles`/`create_profile`/`update_profile`/`delete_profile`), or the Admin UI **Variables** tab. Each variable carries a typed `VariableValue` (`string`, `integer`, `float`, `bool`), optional `secret: true` (AES-256-GCM encrypted at rest and masked as `"[REDACTED]"`), and optional `description`.
+
+*   **Two-Dimensional Resolution Order (`env` × `test_namespace`):** For a run with environment `env` and dotted test identifier `test: payments.checkout.smoke`, resolution walks most-specific to least-specific scope in `env`, then falls back to the same scope chain in `"default"`:
+    `(env, payments.checkout.smoke) -> (env, payments.checkout) -> (env, payments) -> (env, *) -> (default, payments.checkout.smoke) -> (default, payments.checkout) -> (default, payments) -> (default, *)`.
+*   **Three-Stage Substitution Pipeline:**
+    1.  *Variable Graph & Secret Resolution:* Expands `${ENV}`/`env://` URIs via `SecretResolver` and resolves `{{other_var}}` references with DFS cycle detection and a max nesting depth of `8`.
+    2.  *Cross-Profile Interpolation:* Expands `{{var}}` / `{{global.var}}` in memory across non-secret fields of `connections` (`base_url`, `endpoint`, `brokers`, `nodes`, `keyspace`, `topic`, `bind_dn`, `base_dn`, `url`, `host`, `database`, `headers`, `metadata`) and `auth_profiles` (`token_url`, `scope`, `audience`, `header`, `query_param`, `prefix`).
+    3.  *Config-Time AST Parameterization & VU Seeding:* Parses YAML to `serde_yaml::Value` (never raw text replacement, preventing YAML injection) and substitutes exact `"{{var}}"` scalars losslessly as native `integer`/`float`/`bool`/`string` values across `config` and `data_sources` (plus embedded string interpolation), while leaving `scenario`, `functions`, and `validation` for per-VU runtime resolution (`{{var}}`, `{{global.var}}`, `${var}`).
+*   **Precedence Chain:** `VU runtime (extract / set / loop / data_source) > Replay override > Plan config.variables > Profile global variables`. Using `{{global.var}}` or `${global.var}` reads the unshadowed profile global value directly even when `<var>` is shadowed locally.
+*   **Guardrails & Auditing:**
+    *   `config.env` MUST NOT contain `{{...}}` placeholders (because `config.env` selects which environment's variables to load).
+    *   With `config.strict_variables: true`, unresolved `{{missing}}` placeholders in `config`, `data_sources`, `connections`, or `scenario` fail loudly before wire dispatch.
+    *   Type mismatches (for example supplying a string variable to `config.virtual_users`) fail compilation with field diagnostics.
+    *   `RunOperationalStats` and `RunSummary` record non-secret `resolved_global_variables` alongside `secret_variable_names` (never secret values), while `run:<id>:yaml` keeps raw `{{var}}` placeholders intact for cross-environment Replay.
 
 ## 4. Data Sources and Generation
 

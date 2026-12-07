@@ -240,13 +240,17 @@ export function fetchEnvironments(signal?: AbortSignal): Promise<EnvironmentSumm
   return fetchProfileJson<EnvironmentSummary[]>('/api/v1/environments', { signal });
 }
 
-export function fetchProfiles<T = AuthProfileView | TlsProfileView | ConnectionProfileView>(
+export function fetchProfiles<
+  T = AuthProfileView | TlsProfileView | ConnectionProfileView | import('./types').VariableProfileView,
+>(
   env: string,
   kind: ProfileKind,
   signal?: AbortSignal,
+  scope?: string,
 ): Promise<T[]> {
+  const qs = scope ? `?scope=${encodeURIComponent(scope)}` : '';
   return fetchProfileJson<T[]>(
-    `/api/v1/environments/${encodeURIComponent(env)}/${encodeURIComponent(kind)}`,
+    `/api/v1/environments/${encodeURIComponent(env)}/${encodeURIComponent(kind)}${qs}`,
     { signal },
   );
 }
@@ -271,9 +275,11 @@ export function updateProfile<T>(
   kind: ProfileKind,
   name: string,
   payload: Record<string, unknown>,
+  scope?: string,
 ): Promise<T> {
+  const qs = scope ? `?scope=${encodeURIComponent(scope)}` : '';
   return fetchProfileJson<T>(
-    `/api/v1/environments/${encodeURIComponent(env)}/${encodeURIComponent(kind)}/${encodeURIComponent(name)}`,
+    `/api/v1/environments/${encodeURIComponent(env)}/${encodeURIComponent(kind)}/${encodeURIComponent(name)}${qs}`,
     {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
@@ -287,9 +293,11 @@ export function deleteProfile(
   kind: ProfileKind,
   name: string,
   force = false,
+  scope?: string,
 ): Promise<{ deleted: boolean }> {
+  const scopeParam = scope ? `&scope=${encodeURIComponent(scope)}` : '';
   return fetchProfileJson<{ deleted: boolean }>(
-    `/api/v1/environments/${encodeURIComponent(env)}/${encodeURIComponent(kind)}/${encodeURIComponent(name)}?force=${force}`,
+    `/api/v1/environments/${encodeURIComponent(env)}/${encodeURIComponent(kind)}/${encodeURIComponent(name)}?force=${force}${scopeParam}`,
     { method: 'DELETE' },
   );
 }

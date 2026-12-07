@@ -1,4 +1,6 @@
-use crate::profiles::models::{AuthProfile, ConnectionProfile, ProfileError, TlsProfile};
+use crate::profiles::models::{
+    AuthProfile, ConnectionProfile, ProfileError, TlsProfile, VariableProfile, VariableValue,
+};
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
 use async_trait::async_trait;
@@ -369,6 +371,34 @@ pub fn decrypt_connection_profile(
     Ok(out)
 }
 
+/// Encrypts string value of a [`VariableProfile`] when `secret` is true.
+pub fn encrypt_variable_profile(
+    cipher: &dyn SecretCipher,
+    var: &VariableProfile,
+) -> Result<VariableProfile, ProfileError> {
+    let mut out = var.clone();
+    if out.secret
+        && let VariableValue::String(s) = &mut out.value
+    {
+        *s = cipher.encrypt(s)?;
+    }
+    Ok(out)
+}
+
+/// Decrypts string value of a [`VariableProfile`] when `secret` is true.
+pub fn decrypt_variable_profile(
+    cipher: &dyn SecretCipher,
+    var: &VariableProfile,
+) -> Result<VariableProfile, ProfileError> {
+    let mut out = var.clone();
+    if out.secret
+        && let VariableValue::String(s) = &mut out.value
+    {
+        *s = cipher.decrypt(s)?;
+    }
+    Ok(out)
+}
+
 fn url_has_password(raw: &str) -> bool {
     url::Url::parse(raw)
         .ok()
@@ -474,6 +504,92 @@ impl CompositeSecretResolver {
     pub fn register(&mut self, resolver: Arc<dyn SecretResolver>) {
         self.resolvers
             .insert(resolver.scheme().to_ascii_lowercase(), resolver);
+    }
+
+    /// Synchronous secret resolution for `env://VAR`, `${VAR}`, and embedded `${VAR}` in sync validators.
+    pub fn resolve_str_sync(&self, raw: &str) -> Result<String, ProfileError> {
+        let trimmed = raw.trim();
+        if let Some(inner) = trimmed.strip_prefix("${").and_then(|s| s.strip_suffix('}'))
+            && !inner.contains("${")
+        {
+            let var_name = inner.trim();
+            if var_name.is_empty() {
+                return Err(ProfileError::SecretResolution(
+                    "empty environment variable reference in secret URI".to_string(),
+                ));
+            }
+            return std::env::var(var_name).map_err(|_| {
+                ProfileError::SecretResolution(format!(
+                    "environment variable '{var_name}' is not set"
+                ))
+            });
+        }
+
+        if let Some((scheme, rest)) = trimmed.split_once("://")
+            && !scheme.is_empty()
+            && scheme
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '+' | '.'))
+        {
+            let lower = scheme.to_ascii_lowercase();
+            if !matches!(
+                lower.as_str(),
+                "http" | "https" | "postgres" | "postgresql" | "ldap" | "ldaps"
+            ) {
+                if lower == "env" {
+                    let var_name = rest.trim();
+                    if var_name.is_empty() {
+                        return Err(ProfileError::SecretResolution(
+                            "empty environment variable reference in secret URI".to_string(),
+                        ));
+                    }
+                    return std::env::var(var_name).map_err(|_| {
+                        ProfileError::SecretResolution(format!(
+                            "environment variable '{var_name}' is not set"
+                        ))
+                    });
+                }
+                if matches!(lower.as_str(), "aws-sm" | "gcp-sm" | "azure-kv" | "vault") {
+                    return Err(ProfileError::SecretResolution(format!(
+                        "secret vault scheme '{lower}://' is not configured in this build/runtime"
+                    )));
+                }
+                return Err(ProfileError::SecretResolution(format!(
+                    "unsupported secret URI scheme '{lower}://'"
+                )));
+            }
+        }
+
+        if raw.contains("${") {
+            let mut out = String::with_capacity(raw.len());
+            let mut rest = raw;
+            while let Some(idx) = rest.find("${") {
+                out.push_str(&rest[..idx]);
+                let after = &rest[idx + 2..];
+                if let Some(end_idx) = after.find('}') {
+                    let var_name = after[..end_idx].trim();
+                    if var_name.is_empty() {
+                        return Err(ProfileError::SecretResolution(
+                            "empty environment variable reference in secret URI".to_string(),
+                        ));
+                    }
+                    let val = std::env::var(var_name).map_err(|_| {
+                        ProfileError::SecretResolution(format!(
+                            "environment variable '{var_name}' is not set"
+                        ))
+                    })?;
+                    out.push_str(&val);
+                    rest = &after[end_idx + 1..];
+                } else {
+                    out.push_str("${");
+                    rest = after;
+                }
+            }
+            out.push_str(rest);
+            return Ok(out);
+        }
+
+        Ok(raw.to_string())
     }
 
     /// Resolves a secret string (`env://VAR`, `${VAR}`, embedded `${VAR}`, registered `<scheme>://...`, or literal).

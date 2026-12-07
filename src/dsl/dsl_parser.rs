@@ -3,10 +3,12 @@
 // Covers all features specified in DSL_SPECIFICATION.md
 // =============================================================================
 
+use crate::dsl::globals::resolve_yaml_globals;
 use crate::dsl::schema_check::{
     find_unknown_module_keys_in_value, find_unknown_test_plan_keys_in_value,
     parse_merged_yaml_value,
 };
+use crate::profiles::ResolvedVariables;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -89,6 +91,19 @@ impl TestPlan {
         }
         let plan: TestPlan =
             serde_yaml::from_value(raw).with_context(|| "Failed to parse YAML test plan")?;
+        Ok(plan)
+    }
+
+    /// Parses a YAML test plan after performing type-preserving AST global variable parameterization.
+    pub fn from_yaml_str_with_globals(
+        yaml: &str,
+        vars: &ResolvedVariables,
+        strict_override: Option<bool>,
+    ) -> Result<Self> {
+        let resolved = resolve_yaml_globals(yaml, vars, strict_override)?;
+        let plan: TestPlan = serde_yaml::from_value(resolved).with_context(|| {
+            "Failed to deserialize test plan after resolving global variables (check variable types)"
+        })?;
         Ok(plan)
     }
 }
@@ -187,6 +202,10 @@ pub struct Config {
     /// Default settings applied to all `grpc` steps unless overridden on the step (§3.6).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub grpc: Option<GrpcDefaults>,
+
+    /// Plan-scoped initial variables seeded into every VU (overridden by replay/data_source/runtime vars).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variables: Option<HashMap<String, serde_yaml::Value>>,
 
     /// Default settings applied to all `ldap`/`ldaps` steps unless overridden on the step (§3.7).
     #[serde(skip_serializing_if = "Option::is_none")]

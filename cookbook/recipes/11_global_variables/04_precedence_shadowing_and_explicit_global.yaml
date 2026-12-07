@@ -1,0 +1,44 @@
+test: payments.precedence_test
+description: Demonstrates config.variables local shadowing vs unshadowed {{global.var}} and runtime extract
+config:
+  env: dev
+  connection: gateway_api
+  mock_strategy: disabled
+  virtual_users: 1
+  strict_variables: true
+  trace_mode: full
+  variables:
+    region: "local-override-region"
+scenario:
+  - name: check_local_vs_global_alias
+    protocol: http
+    path: /post
+    method: POST
+    body:
+      local_region: "{{region}}"
+      profile_global_region: "{{global.region}}"
+    extract:
+      echo_local: json.json.local_region
+      echo_global: json.json.profile_global_region
+    validate:
+      - response.status == 200
+      - json.json.local_region == "local-override-region"
+      - json.json.profile_global_region == "us-dev-1"
+
+  - name: override_in_script_and_recheck
+    protocol: script
+    script: |
+      context.region = "runtime-step-region";
+      context.seen_global = context["global.region"];
+
+  - name: send_runtime_shadowed_and_global
+    protocol: http
+    path: /post
+    method: POST
+    body:
+      shadowed: "{{region}}"
+      explicit_global: "{{global.region}}"
+    validate:
+      - response.status == 200
+      - json.json.shadowed == "runtime-step-region"
+      - json.json.explicit_global == "us-dev-1"

@@ -1,6 +1,7 @@
 import * as React from 'react';
 import {
   AlertTriangle,
+  Braces,
   CheckCircle2,
   KeyRound,
   Lock,
@@ -29,6 +30,8 @@ import type {
   ProfileKind,
   TlsProfileView,
   TlsValidationResult,
+  VariableProfileView,
+  VariableValueType,
 } from '@/api/types';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
@@ -83,6 +86,8 @@ export function ProfilesPage() {
   const [connections, setConnections] = React.useState<ConnectionProfileView[]>([]);
   const [authProfiles, setAuthProfiles] = React.useState<AuthProfileView[]>([]);
   const [tlsProfiles, setTlsProfiles] = React.useState<TlsProfileView[]>([]);
+  const [variables, setVariables] = React.useState<VariableProfileView[]>([]);
+  const [scopeFilter, setScopeFilter] = React.useState<string>('__all__');
   const [defaultAuthNames, setDefaultAuthNames] = React.useState<string[]>([]);
   const [defaultTlsNames, setDefaultTlsNames] = React.useState<string[]>([]);
 
@@ -158,6 +163,17 @@ export function ProfilesPage() {
   const [tlsValidation, setTlsValidation] = React.useState<TlsValidationResult | null>(null);
   const [tlsValidating, setTlsValidating] = React.useState(false);
 
+  // Variable modal state
+  const [varDialogOpen, setVarDialogOpen] = React.useState(false);
+  const [editingVar, setEditingVar] = React.useState<VariableProfileView | null>(null);
+  const [varName, setVarName] = React.useState('');
+  const [varScope, setVarScope] = React.useState('*');
+  const [varType, setVarType] = React.useState<VariableValueType>('string');
+  const [varSecret, setVarSecret] = React.useState(false);
+  const [varValueInput, setVarValueInput] = React.useState('');
+  const [varBoolValue, setVarBoolValue] = React.useState(false);
+  const [varDescription, setVarDescription] = React.useState('');
+
   // Shared save/delete state
   const [saving, setSaving] = React.useState(false);
   const [formError, setFormError] = React.useState<string | null>(null);
@@ -165,6 +181,7 @@ export function ProfilesPage() {
   const [deleteTarget, setDeleteTarget] = React.useState<{
     kind: ProfileKind;
     name: string;
+    scope?: string;
   } | null>(null);
   const [deleteConflictRefs, setDeleteConflictRefs] = React.useState<string[] | null>(null);
   const [deleteError, setDeleteError] = React.useState<string | null>(null);
@@ -174,11 +191,12 @@ export function ProfilesPage() {
     setLoading(true);
     setLoadError(null);
     try {
-      const [envs, conns, auths, tls, defAuths, defTls] = await Promise.all([
+      const [envs, conns, auths, tls, vars, defAuths, defTls] = await Promise.all([
         fetchEnvironments(),
         fetchProfiles<ConnectionProfileView>(selectedEnv, 'connections'),
         fetchProfiles<AuthProfileView>(selectedEnv, 'auth'),
         fetchProfiles<TlsProfileView>(selectedEnv, 'tls'),
+        fetchProfiles<VariableProfileView>(selectedEnv, 'variables'),
         selectedEnv === 'default'
           ? Promise.resolve([])
           : fetchProfiles<AuthProfileView>('default', 'auth'),
@@ -195,6 +213,7 @@ export function ProfilesPage() {
             auth_count: auths.length,
             tls_count: tls.length,
             connection_count: conns.length,
+            variable_count: vars.length,
           });
         }
         return merged.length > 0 ? merged : prev;
@@ -202,6 +221,7 @@ export function ProfilesPage() {
       setConnections(conns);
       setAuthProfiles(auths);
       setTlsProfiles(tls);
+      setVariables(Array.isArray(vars) ? vars : []);
       setDefaultAuthNames(
         Array.from(
           new Set([
@@ -591,12 +611,130 @@ export function ProfilesPage() {
     }
   };
 
+  const availableScopes = React.useMemo(() => {
+    const set = new Set<string>(['*']);
+    for (const v of variables) {
+      set.add(v.scope || '*');
+    }
+    return Array.from(set).sort((a, b) => {
+      if (a === '*') return -1;
+      if (b === '*') return 1;
+      return a.localeCompare(b);
+    });
+  }, [variables]);
+
+  const filteredVariables = React.useMemo(() => {
+    if (scopeFilter === '__all__') return variables;
+    return variables.filter((v) => (v.scope || '*') === scopeFilter);
+  }, [variables, scopeFilter]);
+
+  // --- Variable Modal Handlers ---
+  const openCreateVariable = () => {
+    setEditingVar(null);
+    setVarName('');
+    setVarScope(scopeFilter === '__all__' ? '*' : scopeFilter);
+    setVarType('string');
+    setVarSecret(false);
+    setVarValueInput('');
+    setVarBoolValue(false);
+    setVarDescription('');
+    setFormError(null);
+    setVarDialogOpen(true);
+  };
+
+  const openEditVariable = (item: VariableProfileView) => {
+    setEditingVar(item);
+    setVarName(item.name);
+    setVarScope(item.scope || '*');
+    setVarType(item.secret ? 'string' : item.value.type);
+    setVarSecret(item.secret);
+    if (item.secret) {
+      setVarValueInput('');
+      setVarBoolValue(false);
+    } else if (item.value.type === 'bool') {
+      setVarBoolValue(item.value.value);
+      setVarValueInput(String(item.value.value));
+    } else {
+      setVarValueInput(String(item.value.value));
+      setVarBoolValue(false);
+    }
+    setVarDescription(item.description ?? '');
+    setFormError(null);
+    setVarDialogOpen(true);
+  };
+
+  const handleSaveVariable = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSaving(true);
+    setFormError(null);
+    try {
+      const effectiveType: VariableValueType = varSecret ? 'string' : varType;
+      let typedValue: Record<string, unknown>;
+      if (effectiveType === 'integer') {
+        const parsed = Number.parseInt(varValueInput.trim(), 10);
+        if (!Number.isFinite(parsed) || String(parsed) !== varValueInput.trim()) {
+          throw new Error(`Invalid integer value '${varValueInput}'`);
+        }
+        typedValue = { type: 'integer', value: parsed };
+      } else if (effectiveType === 'float') {
+        const parsed = Number(varValueInput.trim());
+        if (!Number.isFinite(parsed) || !varValueInput.trim()) {
+          throw new Error(`Invalid float value '${varValueInput}'`);
+        }
+        typedValue = { type: 'float', value: parsed };
+      } else if (effectiveType === 'bool') {
+        typedValue = { type: 'bool', value: varBoolValue };
+      } else {
+        const strVal =
+          varSecret && !varValueInput.trim() && editingVar ? REDACTED : varValueInput;
+        typedValue = { type: 'string', value: strVal };
+      }
+
+      const cleanScope = varScope.trim() || '*';
+      const payload: Record<string, unknown> = {
+        value: typedValue,
+        scope: cleanScope,
+        secret: varSecret,
+      };
+      if (!editingVar) {
+        payload.name = varName.trim();
+      }
+      if (varDescription.trim()) {
+        payload.description = varDescription.trim();
+      }
+
+      if (editingVar) {
+        await updateProfile(
+          selectedEnv,
+          'variables',
+          editingVar.name,
+          payload,
+          editingVar.scope || '*',
+        );
+      } else {
+        await createProfile(selectedEnv, 'variables', payload);
+      }
+      setVarDialogOpen(false);
+      await loadAll();
+    } catch (err) {
+      setFormError(err instanceof Error ? err.message : 'Failed to save variable');
+    } finally {
+      setSaving(false);
+    }
+  };
+
   const handleConfirmDelete = async (force: boolean) => {
     if (!deleteTarget) return;
     setDeleting(true);
     setDeleteError(null);
     try {
-      await deleteProfile(selectedEnv, deleteTarget.kind, deleteTarget.name, force);
+      await deleteProfile(
+        selectedEnv,
+        deleteTarget.kind,
+        deleteTarget.name,
+        force,
+        deleteTarget.scope,
+      );
       setDeleteTarget(null);
       setDeleteConflictRefs(null);
       await loadAll();
@@ -663,6 +801,12 @@ export function ProfilesPage() {
               New TLS Profile
             </Button>
           )}
+          {activeKind === 'variables' && (
+            <Button size="sm" onClick={openCreateVariable}>
+              <Plus className="size-3.5" />
+              New Variable
+            </Button>
+          )}
         </div>
       </div>
 
@@ -690,6 +834,10 @@ export function ProfilesPage() {
           <TabsTrigger value="tls" className="gap-1.5">
             <ShieldCheck className="size-3.5" />
             TLS Profiles ({tlsProfiles.length})
+          </TabsTrigger>
+          <TabsTrigger value="variables" className="gap-1.5">
+            <Braces className="size-3.5" />
+            Variables ({variables.length})
           </TabsTrigger>
         </TabsList>
 
@@ -944,6 +1092,115 @@ export function ProfilesPage() {
                         </TableRow>
                       );
                     })}
+                  </TableBody>
+                </Table>
+              )}
+            </CardContent>
+          </Card>
+        </TabsContent>
+
+        <TabsContent value="variables">
+          <Card>
+            <CardHeader className="pb-3 flex flex-row flex-wrap items-center justify-between gap-3">
+              <CardTitle className="text-sm font-medium">
+                Global Variables in <Badge variant="secondary">{selectedEnv}</Badge>
+              </CardTitle>
+              <div className="flex items-center gap-2">
+                <span className="text-xs text-muted-foreground">Scope filter</span>
+                <Select value={scopeFilter} onValueChange={setScopeFilter}>
+                  <SelectTrigger aria-label="Filter variable scope" className="w-48 h-8 text-xs">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="__all__">All scopes</SelectItem>
+                    {availableScopes.map((sc) => (
+                      <SelectItem key={sc} value={sc}>
+                        {sc === '*' ? '* (Global)' : sc}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
+            </CardHeader>
+            <CardContent>
+              {filteredVariables.length === 0 ? (
+                <p className="text-sm text-muted-foreground py-8 text-center">
+                  No global variables defined in environment "{selectedEnv}".
+                </p>
+              ) : (
+                <Table>
+                  <TableHeader>
+                    <TableRow>
+                      <TableHead>Name</TableHead>
+                      <TableHead>Scope</TableHead>
+                      <TableHead>Type</TableHead>
+                      <TableHead>Value</TableHead>
+                      <TableHead>Description</TableHead>
+                      <TableHead>Version</TableHead>
+                      <TableHead className="text-right">Actions</TableHead>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {filteredVariables.map((item) => (
+                      <TableRow key={`${item.scope}:${item.name}`}>
+                        <TableCell className="font-mono font-medium">
+                          {item.name}
+                        </TableCell>
+                        <TableCell>
+                          <Badge
+                            variant={item.scope === '*' ? 'secondary' : 'outline'}
+                            className="font-mono text-[11px]"
+                          >
+                            {item.scope}
+                          </Badge>
+                        </TableCell>
+                        <TableCell>
+                          <Badge variant="outline">{item.value.type}</Badge>
+                        </TableCell>
+                        <TableCell className="font-mono text-xs max-w-[260px] truncate">
+                          {item.secret ? (
+                            <Badge variant="secondary" className="gap-1 font-mono text-[11px]">
+                              <Lock className="size-3" />
+                              [REDACTED]
+                            </Badge>
+                          ) : (
+                            String(item.value.value)
+                          )}
+                        </TableCell>
+                        <TableCell className="text-xs text-muted-foreground max-w-[220px] truncate">
+                          {item.description ?? '-'}
+                        </TableCell>
+                        <TableCell className="text-xs tabular-nums">
+                          v{item.version}
+                        </TableCell>
+                        <TableCell className="text-right space-x-1">
+                          <Button
+                            variant="ghost"
+                            size="icon"
+                            aria-label={`Edit variable ${item.name} (${item.scope})`}
+                            onClick={() => openEditVariable(item)}
+                          >
+                            <Pencil className="size-3.5" />
+                          </Button>
+                          <Button
+                            variant="ghost"
+                            size="icon"
+                            aria-label={`Delete variable ${item.name} (${item.scope})`}
+                            onClick={() => {
+                              setDeleteTarget({
+                                kind: 'variables',
+                                name: item.name,
+                                scope: item.scope,
+                              });
+                              setDeleteConflictRefs(null);
+                              setDeleteError(null);
+                            }}
+                          >
+                            <Trash2 className="size-3.5 text-destructive" />
+                          </Button>
+                        </TableCell>
+                      </TableRow>
+                    ))}
                   </TableBody>
                 </Table>
               )}
@@ -1659,6 +1916,137 @@ export function ProfilesPage() {
               </Button>
               <Button type="submit" disabled={saving}>
                 {saving ? 'Saving...' : editingTls ? 'Update' : 'Create'}
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
+
+      {/* Variable Create/Edit Dialog */}
+      <Dialog open={varDialogOpen} onOpenChange={setVarDialogOpen}>
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle>
+              {editingVar
+                ? `Edit Variable: ${editingVar.name} (${editingVar.scope})`
+                : 'New Global Variable'}
+            </DialogTitle>
+            <DialogDescription>
+              Environment: <span className="font-mono">{selectedEnv}</span>
+            </DialogDescription>
+          </DialogHeader>
+          <form onSubmit={handleSaveVariable} className="space-y-3">
+            <div className="grid grid-cols-2 gap-3">
+              <div className="space-y-1">
+                <label className="text-xs font-medium">Name</label>
+                <Input
+                  aria-label="Variable name"
+                  value={varName}
+                  onChange={(e) => setVarName(e.target.value)}
+                  disabled={Boolean(editingVar)}
+                  placeholder="load_vus"
+                  required
+                />
+              </div>
+              <div className="space-y-1">
+                <label className="text-xs font-medium">Scope</label>
+                <Input
+                  aria-label="Variable scope"
+                  value={varScope}
+                  onChange={(e) => setVarScope(e.target.value)}
+                  disabled={Boolean(editingVar)}
+                  placeholder="* or payments.checkout"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 gap-3 items-end">
+              <div className="space-y-1">
+                <label className="text-xs font-medium">Type</label>
+                <Select
+                  value={varSecret ? 'string' : varType}
+                  onValueChange={(v) => setVarType(v as VariableValueType)}
+                  disabled={varSecret}
+                >
+                  <SelectTrigger aria-label="Variable type">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="string">string</SelectItem>
+                    <SelectItem value="integer">integer</SelectItem>
+                    <SelectItem value="float">float</SelectItem>
+                    <SelectItem value="bool">bool</SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
+              <div className="flex items-center justify-between rounded-md border border-border px-3 py-2">
+                <span className="text-xs font-medium">Secret</span>
+                <Switch
+                  aria-label="Secret variable"
+                  checked={varSecret}
+                  onCheckedChange={(checked) => {
+                    setVarSecret(checked);
+                    if (checked) {
+                      setVarType('string');
+                    }
+                  }}
+                />
+              </div>
+            </div>
+
+            <div className="space-y-1">
+              <label className="text-xs font-medium">Value</label>
+              {!varSecret && varType === 'bool' ? (
+                <div className="flex items-center justify-between rounded-md border border-border px-3 py-2">
+                  <span className="font-mono text-xs">{varBoolValue ? 'true' : 'false'}</span>
+                  <Switch
+                    aria-label="Boolean variable value"
+                    checked={varBoolValue}
+                    onCheckedChange={setVarBoolValue}
+                  />
+                </div>
+              ) : (
+                <Input
+                  aria-label="Variable value"
+                  type={varSecret ? 'password' : 'text'}
+                  value={varValueInput}
+                  onChange={(e) => setVarValueInput(e.target.value)}
+                  placeholder={
+                    varSecret && editingVar
+                      ? 'Leave blank to keep existing secret'
+                      : varType === 'integer'
+                        ? '100'
+                        : varType === 'float'
+                          ? '0.95'
+                          : 'us-west-2'
+                  }
+                  required={!(varSecret && Boolean(editingVar))}
+                />
+              )}
+            </div>
+
+            <div className="space-y-1">
+              <label className="text-xs font-medium">Description</label>
+              <Input
+                aria-label="Variable description"
+                value={varDescription}
+                onChange={(e) => setVarDescription(e.target.value)}
+                placeholder="Optional description"
+              />
+            </div>
+
+            {formError && (
+              <Alert variant="destructive">
+                <AlertDescription>{formError}</AlertDescription>
+              </Alert>
+            )}
+
+            <DialogFooter>
+              <Button type="button" variant="outline" onClick={() => setVarDialogOpen(false)}>
+                Cancel
+              </Button>
+              <Button type="submit" disabled={saving}>
+                {saving ? 'Saving...' : editingVar ? 'Update' : 'Create'}
               </Button>
             </DialogFooter>
           </form>

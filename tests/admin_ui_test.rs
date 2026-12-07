@@ -2416,3 +2416,783 @@ scenario:
 
     server_handle.stop(true).await;
 }
+
+#[actix_web::test]
+async fn test_scoped_global_variables_rest_crud_validate_and_security() {
+    use evento::profiles::REDACTED_SENTINEL;
+
+    let (state, _temp) = create_mock_state(10, 500);
+    let app = test::init_service(
+        App::new()
+            .app_data(state.clone())
+            .configure(configure_admin_routes),
+    )
+    .await;
+
+    // 1. Create scoped typed variables via REST
+    let create_vus = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/environments/dev/variables")
+            .set_json(serde_json::json!({
+                "name": "target_vus",
+                "scope": "payments.checkout",
+                "value": { "type": "integer", "value": 3 },
+                "secret": false,
+                "description": "VU count for checkout"
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(create_vus.status(), StatusCode::CREATED);
+    let vus_view: Value = test::read_body_json(create_vus).await;
+    assert_eq!(vus_view["name"], "target_vus");
+    assert_eq!(vus_view["scope"], "payments.checkout");
+    assert_eq!(vus_view["value"]["type"], "integer");
+    assert_eq!(vus_view["value"]["value"], 3);
+
+    let create_secret = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/environments/dev/variables")
+            .set_json(serde_json::json!({
+                "name": "secret_key",
+                "scope": "payments",
+                "value": { "type": "string", "value": "top_secret_rest_val_123" },
+                "secret": true,
+                "description": "Payments API secret"
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(create_secret.status(), StatusCode::CREATED);
+    let secret_view: Value = test::read_body_json(create_secret).await;
+    assert_eq!(secret_view["value"]["value"], REDACTED_SENTINEL);
+    assert_eq!(secret_view["has_secret"], true);
+
+    // 2. Environment summary counts variable_count
+    let envs: Vec<Value> = test::read_body_json(
+        test::call_service(
+            &app,
+            test::TestRequest::get()
+                .uri("/api/v1/environments")
+                .to_request(),
+        )
+        .await,
+    )
+    .await;
+    let dev_env = envs.iter().find(|e| e["name"] == "dev").unwrap();
+    assert_eq!(dev_env["variable_count"], 2);
+
+    // 3. Scope filter query param on list
+    let filtered: Vec<Value> = test::read_body_json(
+        test::call_service(
+            &app,
+            test::TestRequest::get()
+                .uri("/api/v1/environments/dev/variables?scope=payments")
+                .to_request(),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(filtered[0]["name"], "secret_key");
+
+    // 4. Get masked & blank-preserve update on secret
+    let got_secret: Value = test::read_body_json(
+        test::call_service(
+            &app,
+            test::TestRequest::get()
+                .uri("/api/v1/environments/dev/variables/secret_key?scope=payments")
+                .to_request(),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(got_secret["value"]["value"], REDACTED_SENTINEL);
+
+    let upd_secret = test::call_service(
+        &app,
+        test::TestRequest::put()
+            .uri("/api/v1/environments/dev/variables/secret_key?scope=payments")
+            .set_json(serde_json::json!({
+                "scope": "payments",
+                "value": { "type": "string", "value": REDACTED_SENTINEL },
+                "secret": true,
+                "description": "Updated secret description"
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(upd_secret.status(), StatusCode::OK);
+    let upd_json: Value = test::read_body_json(upd_secret).await;
+    assert_eq!(upd_json["version"], 2);
+    assert_eq!(upd_json["value"]["value"], REDACTED_SENTINEL);
+    let decrypted = state
+        .profiles
+        .get_variable_decrypted("dev", "payments", "secret_key")
+        .unwrap();
+    assert_eq!(
+        decrypted.spec.value.to_display_string(),
+        "top_secret_rest_val_123"
+    );
+
+    // 5. Cycle detection returns 422
+    test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/environments/dev/variables")
+            .set_json(serde_json::json!({
+                "name": "cyc_a",
+                "scope": "*",
+                "value": { "type": "string", "value": "{{cyc_b}}" },
+                "secret": false
+            }))
+            .to_request(),
+    )
+    .await;
+    let cyc_b_resp = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/environments/dev/variables")
+            .set_json(serde_json::json!({
+                "name": "cyc_b",
+                "scope": "*",
+                "value": { "type": "string", "value": "{{cyc_a}}" },
+                "secret": false
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(cyc_b_resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    // 6. POST /api/v1/tests/validate resolves typed globals + reports audit snapshot
+    let validate_resp = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/tests/validate")
+            .set_json(serde_json::json!({
+                "yaml_content": r#"
+test: payments.checkout.api_check
+config:
+  env: dev
+  virtual_users: "{{target_vus}}"
+  strict_variables: true
+scenario:
+  - name: ping
+    protocol: http
+    endpoint: http://127.0.0.1:9999/health
+    method: GET
+    headers:
+      X-Key: "{{secret_key}}"
+"#
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(validate_resp.status(), StatusCode::OK);
+    let val_json: Value = test::read_body_json(validate_resp).await;
+    assert_eq!(val_json["valid"], true, "{val_json:?}");
+    assert_eq!(val_json["virtual_users"], 3);
+    assert_eq!(val_json["resolved_global_variables"]["target_vus"], 3);
+    assert!(
+        val_json["resolved_global_variables"]
+            .get("secret_key")
+            .is_none()
+    );
+    assert!(
+        val_json["secret_variable_names"]
+            .as_array()
+            .unwrap()
+            .contains(&Value::String("secret_key".to_string()))
+    );
+
+    // 7. Delete scoped variable
+    let del_resp = test::call_service(
+        &app,
+        test::TestRequest::delete()
+            .uri("/api/v1/environments/dev/variables/target_vus?scope=payments.checkout")
+            .to_request(),
+    )
+    .await;
+    assert_eq!(del_resp.status(), StatusCode::OK);
+    assert!(
+        state
+            .profiles
+            .get_variable_masked(Some("dev"), Some("payments.checkout"), "target_vus")
+            .is_err()
+    );
+}
+
+#[actix_web::test]
+async fn test_scoped_global_variables_live_wire_replay_mcp_and_cli() {
+    use actix_web::{HttpRequest, HttpResponse, HttpServer};
+    use evento::mcp::server::McpBackend;
+    use evento::profiles::FileProfileLoader;
+    use std::collections::HashMap;
+    use std::net::TcpListener;
+    use std::sync::Mutex;
+
+    // 1. Ephemeral wire HTTP server capturing path, headers, and parsed JSON bodies
+    type WireCapture = Arc<Mutex<Vec<(String, HashMap<String, String>, Value)>>>;
+    let captured: WireCapture = Arc::new(Mutex::new(Vec::new()));
+    let captured_srv = Arc::clone(&captured);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let wire_srv = HttpServer::new(move || {
+        let captured = Arc::clone(&captured_srv);
+        App::new().default_service(web::to(move |req: HttpRequest, body: web::Bytes| {
+            let captured = Arc::clone(&captured);
+            async move {
+                let mut hdrs = HashMap::new();
+                for (k, v) in req.headers() {
+                    if let Ok(s) = v.to_str() {
+                        hdrs.insert(k.as_str().to_ascii_lowercase(), s.to_string());
+                    }
+                }
+                let json_body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                captured.lock().unwrap().push((
+                    req.path().to_string(),
+                    hdrs.clone(),
+                    json_body.clone(),
+                ));
+                HttpResponse::Ok().json(serde_json::json!({
+                    "path": req.path(),
+                    "headers": hdrs,
+                    "json": json_body,
+                }))
+            }
+        }))
+    })
+    .listen(listener)
+    .unwrap()
+    .run();
+    let wire_handle = wire_srv.handle();
+    tokio::spawn(wire_srv);
+
+    // 2. Populate multi-env profiles in SledProfileStore
+    let (state, _temp) = create_mock_state(10, 500);
+    let seed_yaml = format!(
+        r#"
+environments:
+  default:
+    variables:
+      api_host: "127.0.0.1:{port}"
+      env_tag: "DEFAULT"
+      api_ver: "v0"
+    auth_profiles:
+      global_key_auth:
+        type: api_key
+        key: "demo-static-key"
+        header: "X-{{{{env_tag}}}}-Key"
+    connections:
+      gateway_conn:
+        protocol: http
+        base_url: "http://{{{{api_host}}}}/{{{{api_ver}}}}"
+        auth_profile: global_key_auth
+        headers:
+          X-Conn-Env: "{{{{env_tag}}}}"
+  dev:
+    variables:
+      env_tag: "DEV"
+      api_ver: "v1"
+      load_vus: 1
+      api_secret:
+        value: "dev_super_secret_xyz"
+        scope: "payments"
+        secret: true
+  prod:
+    variables:
+      env_tag: "PROD"
+      api_ver: "v2"
+      load_vus: 2
+      api_secret:
+        value: "prod_super_secret_abc"
+        scope: "payments"
+        secret: true
+"#
+    );
+    FileProfileLoader::from_yaml_str(&seed_yaml)
+        .unwrap()
+        .seed_into_store(&state.profiles)
+        .unwrap();
+
+    let app = test::init_service(
+        App::new()
+            .app_data(state.clone())
+            .configure(configure_admin_routes),
+    )
+    .await;
+
+    let plan_yaml = r#"
+test: payments.orders.smoke
+config:
+  env: dev
+  connection: gateway_conn
+  mock_strategy: disabled
+  virtual_users: "{{load_vus}}"
+  strict_variables: true
+  trace_mode: full
+scenario:
+  - name: send_order
+    protocol: http
+    path: /orders
+    method: POST
+    headers:
+      X-Secret: "{{api_secret}}"
+    body:
+      bare_tag: "{{env_tag}}"
+      global_tag: "{{global.env_tag}}"
+    validate:
+      - response.status == 200
+"#;
+
+    // 3. Submit live run against `dev`
+    let run_resp = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/tests/run")
+            .set_json(serde_json::json!({
+                "yaml_content": plan_yaml
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(run_resp.status(), StatusCode::ACCEPTED);
+    let run_json: Value = test::read_body_json(run_resp).await;
+    let dev_run_id = run_json["run_id"].as_str().unwrap().to_string();
+
+    let mut dev_run_detail = Value::Null;
+    for _ in 0..80 {
+        let resp = test::call_service(
+            &app,
+            test::TestRequest::get()
+                .uri(&format!("/api/v1/tests/runs/{dev_run_id}"))
+                .to_request(),
+        )
+        .await;
+        dev_run_detail = test::read_body_json(resp).await;
+        if dev_run_detail["state"] == "Completed" {
+            break;
+        }
+        sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(dev_run_detail["state"], "Completed", "{dev_run_detail:?}");
+    let dev_results: Vec<Value> = test::read_body_json(
+        test::call_service(
+            &app,
+            test::TestRequest::get()
+                .uri(&format!("/api/v1/tests/runs/{dev_run_id}/results"))
+                .to_request(),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(dev_results.len(), 1, "{dev_results:?}");
+    assert_eq!(
+        dev_run_detail["resolved_global_variables"]["env_tag"],
+        "DEV"
+    );
+    assert!(
+        dev_run_detail["resolved_global_variables"]
+            .get("api_secret")
+            .is_none()
+    );
+    assert!(
+        dev_run_detail["secret_variable_names"]
+            .as_array()
+            .unwrap()
+            .contains(&Value::String("api_secret".to_string()))
+    );
+
+    // Wire received decrypted secret + interpolated dev headers; Sled redacted secret
+    {
+        let cap = captured.lock().unwrap();
+        let dev_hit = cap
+            .iter()
+            .find(|(p, _, _)| p == "/v1/orders")
+            .expect("expected wire request to /v1/orders");
+        assert_eq!(
+            dev_hit.1.get("x-dev-key").map(String::as_str),
+            Some("demo-static-key")
+        );
+        assert_eq!(
+            dev_hit.1.get("x-secret").map(String::as_str),
+            Some("dev_super_secret_xyz")
+        );
+        assert_eq!(dev_hit.2["bare_tag"], "DEV");
+        assert_eq!(dev_hit.2["global_tag"], "DEV");
+    }
+    let dev_detail_str = serde_json::to_string(&(&dev_run_detail, &dev_results)).unwrap();
+    assert!(!dev_detail_str.contains("dev_super_secret_xyz"));
+
+    // Raw uninterpolated placeholders preserved in Sled YAML for replay
+    let stored_raw_yaml = state.sled.get_run_yaml(&dev_run_id).unwrap().unwrap();
+    assert!(stored_raw_yaml.contains("{{load_vus}}"));
+    assert!(stored_raw_yaml.contains("{{env_tag}}"));
+
+    // 4. Replay into `prod` with `env_tag` runtime override (leaving {{global.env_tag}} as PROD and VUs = 2)
+    let replay_resp = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri(&format!("/api/v1/tests/runs/{dev_run_id}/replay"))
+            .set_json(serde_json::json!({
+                "config": { "env": "prod" },
+                "variables": { "env_tag": "REPLAY_OVERRIDE" }
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(replay_resp.status(), StatusCode::ACCEPTED);
+    let replay_json: Value = test::read_body_json(replay_resp).await;
+    let replay_run_id = replay_json["run_id"].as_str().unwrap().to_string();
+
+    let mut prod_run_detail = Value::Null;
+    for _ in 0..80 {
+        let resp = test::call_service(
+            &app,
+            test::TestRequest::get()
+                .uri(&format!("/api/v1/tests/runs/{replay_run_id}"))
+                .to_request(),
+        )
+        .await;
+        prod_run_detail = test::read_body_json(resp).await;
+        if prod_run_detail["state"] == "Completed" {
+            break;
+        }
+        sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(prod_run_detail["state"], "Completed", "{prod_run_detail:?}");
+    let prod_results: Vec<Value> = test::read_body_json(
+        test::call_service(
+            &app,
+            test::TestRequest::get()
+                .uri(&format!("/api/v1/tests/runs/{replay_run_id}/results"))
+                .to_request(),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(prod_results.len(), 2, "{prod_results:?}");
+    assert_eq!(
+        prod_run_detail["resolved_global_variables"]["env_tag"],
+        "PROD"
+    );
+    let prod_detail_str = serde_json::to_string(&(&prod_run_detail, &prod_results)).unwrap();
+    assert!(!prod_detail_str.contains("prod_super_secret_abc"));
+    {
+        let cap = captured.lock().unwrap();
+        let prod_hits: Vec<_> = cap.iter().filter(|(p, _, _)| p == "/v2/orders").collect();
+        assert_eq!(prod_hits.len(), 2);
+        for (_, hdrs, body) in prod_hits {
+            assert_eq!(
+                hdrs.get("x-prod-key").map(String::as_str),
+                Some("demo-static-key")
+            );
+            assert_eq!(
+                hdrs.get("x-secret").map(String::as_str),
+                Some("prod_super_secret_abc")
+            );
+            assert_eq!(body["bare_tag"], "REPLAY_OVERRIDE");
+            assert_eq!(body["global_tag"], "PROD");
+        }
+    }
+
+    // 5. MCP tools end-to-end (create_profile, list_profiles, update_profile, validate_dsl, run_test, delete_profile)
+    let backend = McpBackend::Embedded {
+        sled: Arc::clone(&state.sled),
+        profiles: Arc::clone(&state.profiles),
+        testcases: Arc::clone(&state.testcases),
+        postgres: Arc::clone(&state.postgres),
+        limiter: Arc::clone(&state.limiter),
+        prometheus: Some(Arc::clone(&state.prometheus)),
+    };
+
+    let mcp_create: Value = serde_json::from_str(
+        &backend
+            .handle_tool(
+                "create_profile",
+                &[
+                    ("env".to_string(), serde_json::json!("dev")),
+                    ("kind".to_string(), serde_json::json!("variables")),
+                    ("name".to_string(), serde_json::json!("mcp_scope_var")),
+                    ("scope".to_string(), serde_json::json!("payments")),
+                    (
+                        "config".to_string(),
+                        serde_json::json!({
+                            "value": { "type": "string", "value": "mcp-initial" },
+                            "scope": "payments",
+                            "secret": false
+                        }),
+                    ),
+                ]
+                .into_iter()
+                .collect(),
+            )
+            .await,
+    )
+    .unwrap();
+    assert_eq!(mcp_create["name"], "mcp_scope_var");
+
+    let mcp_list: Value = serde_json::from_str(
+        &backend
+            .handle_tool(
+                "list_profiles",
+                &[
+                    ("env".to_string(), serde_json::json!("dev")),
+                    ("kind".to_string(), serde_json::json!("variables")),
+                    ("scope".to_string(), serde_json::json!("payments")),
+                ]
+                .into_iter()
+                .collect(),
+            )
+            .await,
+    )
+    .unwrap();
+    assert!(
+        mcp_list["profiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["name"] == "mcp_scope_var")
+    );
+
+    let mcp_update: Value = serde_json::from_str(
+        &backend
+            .handle_tool(
+                "update_profile",
+                &[
+                    ("env".to_string(), serde_json::json!("dev")),
+                    ("kind".to_string(), serde_json::json!("variables")),
+                    ("name".to_string(), serde_json::json!("mcp_scope_var")),
+                    ("scope".to_string(), serde_json::json!("payments")),
+                    (
+                        "config".to_string(),
+                        serde_json::json!({
+                            "value": { "type": "string", "value": "mcp-updated" },
+                            "scope": "payments",
+                            "secret": false
+                        }),
+                    ),
+                ]
+                .into_iter()
+                .collect(),
+            )
+            .await,
+    )
+    .unwrap();
+    assert_eq!(mcp_update["version"], 2);
+
+    let mcp_validate: Value = serde_json::from_str(
+        &backend
+            .handle_tool(
+                "validate_dsl",
+                &[(
+                    "yaml_content".to_string(),
+                    Value::String(plan_yaml.to_string()),
+                )]
+                .into_iter()
+                .collect(),
+            )
+            .await,
+    )
+    .unwrap();
+    assert_eq!(mcp_validate["valid"], true, "{mcp_validate:?}");
+    assert_eq!(mcp_validate["virtual_users"], 1);
+
+    let mcp_run: Value = serde_json::from_str(
+        &backend
+            .handle_tool(
+                "run_test",
+                &[(
+                    "yaml_content".to_string(),
+                    Value::String(plan_yaml.to_string()),
+                )]
+                .into_iter()
+                .collect(),
+            )
+            .await,
+    )
+    .unwrap();
+    assert_eq!(mcp_run["state"], "Completed", "{mcp_run:?}");
+
+    let mcp_delete: Value = serde_json::from_str(
+        &backend
+            .handle_tool(
+                "delete_profile",
+                &[
+                    ("env".to_string(), serde_json::json!("dev")),
+                    ("kind".to_string(), serde_json::json!("variables")),
+                    ("name".to_string(), serde_json::json!("mcp_scope_var")),
+                    ("scope".to_string(), serde_json::json!("payments")),
+                ]
+                .into_iter()
+                .collect(),
+            )
+            .await,
+    )
+    .unwrap();
+    assert_eq!(mcp_delete["deleted"], true);
+
+    // 6. CLI binary end-to-end smoke test (profiles CRUD + validate + run with --profiles & --env)
+    let bin = env!("CARGO_BIN_EXE_evento");
+    let cli_dir = tempdir().unwrap();
+    let cli_data = cli_dir.path().join("data");
+
+    let cli_create = std::process::Command::new(bin)
+        .args([
+            "profiles",
+            "--data-dir",
+            cli_data.to_str().unwrap(),
+            "create",
+            "--env",
+            "stage",
+            "--kind",
+            "variables",
+            "--scope",
+            "payments.smoke",
+            "--type",
+            "integer",
+            "--value",
+            "2",
+            "cli_vus",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        cli_create.status.success(),
+        "cli create failed: {}",
+        String::from_utf8_lossy(&cli_create.stderr)
+    );
+
+    let cli_list = std::process::Command::new(bin)
+        .args([
+            "profiles",
+            "--data-dir",
+            cli_data.to_str().unwrap(),
+            "list",
+            "--env",
+            "stage",
+            "--kind",
+            "variables",
+            "--scope",
+            "payments.smoke",
+        ])
+        .output()
+        .unwrap();
+    assert!(cli_list.status.success());
+    assert!(String::from_utf8_lossy(&cli_list.stdout).contains("cli_vus"));
+
+    let cli_get = std::process::Command::new(bin)
+        .args([
+            "profiles",
+            "--data-dir",
+            cli_data.to_str().unwrap(),
+            "get",
+            "--env",
+            "stage",
+            "--kind",
+            "variables",
+            "--scope",
+            "payments.smoke",
+            "cli_vus",
+        ])
+        .output()
+        .unwrap();
+    assert!(cli_get.status.success());
+
+    let cli_update = std::process::Command::new(bin)
+        .args([
+            "profiles",
+            "--data-dir",
+            cli_data.to_str().unwrap(),
+            "update",
+            "--env",
+            "stage",
+            "--kind",
+            "variables",
+            "--scope",
+            "payments.smoke",
+            "--type",
+            "integer",
+            "--value",
+            "3",
+            "cli_vus",
+        ])
+        .output()
+        .unwrap();
+    assert!(cli_update.status.success());
+
+    let cli_delete = std::process::Command::new(bin)
+        .args([
+            "profiles",
+            "--data-dir",
+            cli_data.to_str().unwrap(),
+            "delete",
+            "--env",
+            "stage",
+            "--kind",
+            "variables",
+            "--scope",
+            "payments.smoke",
+            "cli_vus",
+        ])
+        .output()
+        .unwrap();
+    assert!(cli_delete.status.success());
+
+    let cli_profiles = cli_dir.path().join("cli_profiles.yaml");
+    std::fs::write(&cli_profiles, &seed_yaml).unwrap();
+    let cli_plan = cli_dir.path().join("cli_plan.yaml");
+    std::fs::write(&cli_plan, plan_yaml).unwrap();
+
+    let cli_validate = std::process::Command::new(bin)
+        .args([
+            "validate",
+            "--plan",
+            cli_plan.to_str().unwrap(),
+            "--profiles",
+            cli_profiles.to_str().unwrap(),
+            "--env",
+            "prod",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        cli_validate.status.success(),
+        "cli validate failed: {}",
+        String::from_utf8_lossy(&cli_validate.stderr)
+    );
+
+    let cli_run = std::process::Command::new(bin)
+        .env("RUST_LOG", "off")
+        .args([
+            "run",
+            "--plan",
+            cli_plan.to_str().unwrap(),
+            "--profiles",
+            cli_profiles.to_str().unwrap(),
+            "--env",
+            "prod",
+            "--data-dir",
+            cli_data.to_str().unwrap(),
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        cli_run.status.success(),
+        "cli run failed: {} / {}",
+        String::from_utf8_lossy(&cli_run.stdout),
+        String::from_utf8_lossy(&cli_run.stderr)
+    );
+    let cli_run_json: Value = serde_json::from_slice(&cli_run.stdout).unwrap();
+    assert_eq!(cli_run_json["state"], "Completed", "{cli_run_json:?}");
+    assert_eq!(
+        cli_run_json["summary"]["resolved_global_variables"]["env_tag"],
+        "PROD"
+    );
+
+    wire_handle.stop(true).await;
+}

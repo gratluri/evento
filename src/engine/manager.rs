@@ -1,3 +1,4 @@
+use crate::engine::context::scrub_secret_substrings;
 use crate::engine::data_source::DataSourceRegistry;
 use crate::engine::pool::{PoolManager, PoolScope};
 use crate::engine::state::{
@@ -9,7 +10,9 @@ use crate::engine::storage::postgres_store::PostgresStore;
 use crate::engine::storage::sled_store::SledStore;
 use crate::engine::worker::VuWorker;
 use crate::metrics::{evaluate_business_rules, summarize_results_with_meta};
-use crate::profiles::{ProfileRegistry, SledProfileStore};
+use crate::profiles::{
+    CompositeSecretResolver, ProfileRegistry, ResolvedVariables, SledProfileStore,
+};
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use std::collections::HashMap;
@@ -26,6 +29,7 @@ pub struct RunManager {
     pub store: Arc<SledStore>,
     pub postgres: Option<Arc<PostgresStore>>,
     pub profiles: Option<Arc<ProfileRegistry>>,
+    pub resolved_variables: Option<Arc<ResolvedVariables>>,
     pub prometheus: Option<Arc<crate::admin::metrics::PrometheusMetrics>>,
 }
 
@@ -221,6 +225,7 @@ impl RunManager {
             store,
             postgres: None,
             profiles: None,
+            resolved_variables: None,
             prometheus: None,
         }
     }
@@ -235,6 +240,7 @@ impl RunManager {
             store,
             postgres,
             profiles: None,
+            resolved_variables: None,
             prometheus: None,
         }
     }
@@ -243,6 +249,13 @@ impl RunManager {
     #[must_use]
     pub fn with_profiles(mut self, profiles: Arc<ProfileRegistry>) -> Self {
         self.profiles = Some(profiles);
+        self
+    }
+
+    /// Attaches pre-resolved environment-scoped global variables for this run.
+    #[must_use]
+    pub fn with_resolved_variables(mut self, resolved_variables: Arc<ResolvedVariables>) -> Self {
+        self.resolved_variables = Some(resolved_variables);
         self
     }
 
@@ -262,13 +275,16 @@ impl RunManager {
         run_started_at: DateTime<Utc>,
         run_instant: Instant,
         reason: String,
+        resolved_vars: Option<&ResolvedVariables>,
     ) -> Result<()> {
         let resources = sampler.stop().await;
+        let secret_values = resolved_vars.map_or(&[][..], |v| v.secret_values.as_slice());
+        let sanitized_reason = scrub_secret_substrings(&reason, secret_values);
         let run_id = &self.plan.run_id;
         let vus = self.plan.config.virtual_users;
         let parsed_run_uuid = Uuid::parse_str(run_id).ok();
 
-        let failed_state = serde_json::to_string(&RunState::Failed(reason.clone()))?;
+        let failed_state = serde_json::to_string(&RunState::Failed(sanitized_reason.clone()))?;
         self.store.set_run_state(run_id, &failed_state)?;
 
         let run_completed_at = Utc::now();
@@ -293,13 +309,19 @@ impl RunManager {
             vu_stats,
             business_rules: Vec::new(),
             replayed_from_run_id: self.plan.metadata.replayed_from_run_id.clone(),
+            resolved_global_variables: resolved_vars
+                .map(|v| v.non_secret_snapshot.clone())
+                .unwrap_or_default(),
+            secret_variable_names: resolved_vars
+                .map(|v| v.secret_names.clone())
+                .unwrap_or_default(),
         };
         if let Ok(meta_json) = serde_json::to_string(&final_meta) {
             let _ = self.store.set_run_meta(run_id, &meta_json);
         }
         if let (Some(pg), Some(uid)) = (&self.postgres, parsed_run_uuid) {
             let _ = pg
-                .update_run_status(uid, &format!("Failed: {}", reason))
+                .update_run_status(uid, &format!("Failed: {}", sanitized_reason))
                 .await;
         }
         if let Some(prom) = &self.prometheus {
@@ -357,6 +379,16 @@ impl RunManager {
             vu_stats: initial_vu_stats,
             business_rules: Vec::new(),
             replayed_from_run_id: self.plan.metadata.replayed_from_run_id.clone(),
+            resolved_global_variables: self
+                .resolved_variables
+                .as_ref()
+                .map(|v| v.non_secret_snapshot.clone())
+                .unwrap_or_default(),
+            secret_variable_names: self
+                .resolved_variables
+                .as_ref()
+                .map(|v| v.secret_names.clone())
+                .unwrap_or_default(),
         };
         if let Ok(meta_json) = serde_json::to_string(&initial_meta) {
             let _ = self.store.set_run_meta(&run_id, &meta_json);
@@ -384,7 +416,7 @@ impl RunManager {
             );
         }
 
-        // 1a. Resolve profile registry and fail loudly if any profile reference is missing
+        // 1a. Resolve profile registry, global variables, and fail loudly if any reference is invalid
         let profile_registry = match &self.profiles {
             Some(reg) => Arc::clone(reg),
             None => match SledProfileStore::new(Arc::clone(&self.store)) {
@@ -398,30 +430,79 @@ impl RunManager {
                             run_started_at,
                             run_instant,
                             format!("Failed to initialize profile store: {e}"),
+                            None,
                         )
                         .await;
                 }
             },
         };
 
-        if let Err(e) =
-            crate::engine::compiler::validate_profile_references(&self.plan, &profile_registry)
+        let resolved_vars = match &self.resolved_variables {
+            Some(vars) => Arc::clone(vars),
+            None => {
+                let secret_resolver = CompositeSecretResolver::with_defaults();
+                match profile_registry
+                    .resolve_variables(
+                        &self.plan.config.env,
+                        Some(&self.plan.namespace),
+                        &secret_resolver,
+                    )
+                    .await
+                {
+                    Ok(vars) => Arc::new(vars),
+                    Err(e) => {
+                        return self
+                            .record_startup_failure(
+                                sampler,
+                                run_started_at,
+                                run_instant,
+                                format!("Failed to resolve global variables: {e}"),
+                                None,
+                            )
+                            .await;
+                    }
+                }
+            }
+        };
+
+        if (!resolved_vars.non_secret_snapshot.is_empty() || !resolved_vars.secret_names.is_empty())
+            && self.resolved_variables.is_none()
         {
+            let mut updated_initial = initial_meta;
+            updated_initial.resolved_global_variables = resolved_vars.non_secret_snapshot.clone();
+            updated_initial.secret_variable_names = resolved_vars.secret_names.clone();
+            if let Ok(meta_json) = serde_json::to_string(&updated_initial) {
+                let _ = self.store.set_run_meta(&run_id, &meta_json);
+            }
+        }
+
+        if let Err(e) = crate::engine::compiler::validate_profile_references_with_vars(
+            &self.plan,
+            &profile_registry,
+            Some(resolved_vars.as_ref()),
+        ) {
             return self
                 .record_startup_failure(
                     sampler,
                     run_started_at,
                     run_instant,
                     format!("Invalid profile reference: {e:#}"),
+                    Some(resolved_vars.as_ref()),
                 )
                 .await;
         }
 
-        let pool_manager = Arc::new(PoolManager::new(
-            PoolScope::PerRun,
-            self.plan.config.env.clone(),
-            Arc::clone(&profile_registry),
-        ));
+        let pool_manager = Arc::new(
+            PoolManager::new(
+                PoolScope::PerRun,
+                self.plan.config.env.clone(),
+                Arc::clone(&profile_registry),
+            )
+            .with_resolved_variables(
+                Arc::clone(&resolved_vars),
+                self.plan.config.strict_variables,
+            ),
+        );
 
         // 1b. Load external and synthetic data sources before launching VUs
         let data_sources = if self.plan.data_sources.is_empty() {
@@ -444,6 +525,7 @@ impl RunManager {
                             run_started_at,
                             run_instant,
                             format!("Failed to load data sources: {:#}", e),
+                            Some(resolved_vars.as_ref()),
                         )
                         .await;
                 }
@@ -473,6 +555,7 @@ impl RunManager {
             let store_clone = self.store.clone();
             let data_sources_clone = data_sources.clone();
             let pool_manager_clone = pool_manager.clone();
+            let resolved_vars_clone = Arc::clone(&resolved_vars);
             let prometheus_clone = self.prometheus.clone();
             let parent_span = tracing::Span::current();
             let start_delay =
@@ -518,6 +601,7 @@ impl RunManager {
                         VuWorker::with_deadline(vu_id, plan_clone, store_clone, run_deadline)
                             .with_data_sources(data_sources_clone)
                             .with_pool_manager(Some(pool_manager_clone))
+                            .with_resolved_variables(Some(resolved_vars_clone))
                             .with_prometheus(prometheus_clone);
 
                     let timeout_duration = hard_timeout_deadline
@@ -636,6 +720,8 @@ impl RunManager {
             vu_stats,
             business_rules: Vec::new(),
             replayed_from_run_id: self.plan.metadata.replayed_from_run_id.clone(),
+            resolved_global_variables: resolved_vars.non_secret_snapshot.clone(),
+            secret_variable_names: resolved_vars.secret_names.clone(),
         };
 
         let summary_for_rules = summarize_results_with_meta(&parsed_results, Some(&interim_meta));
@@ -683,7 +769,8 @@ impl RunManager {
         let terminal_status_str = if is_cancelled {
             "Cancelled".to_string()
         } else if !combined_errors.is_empty() {
-            let reason = combined_errors.join("; ");
+            let reason =
+                scrub_secret_substrings(&combined_errors.join("; "), &resolved_vars.secret_values);
             let failed_state = serde_json::to_string(&RunState::Failed(reason.clone()))?;
             self.store.set_run_state(&run_id, &failed_state)?;
             format!("Failed: {}", reason)

@@ -329,6 +329,10 @@ fn assert_all_steps_succeeded(recipe: &str, state: &RunState, results: &[StepRes
 
 #[test]
 fn cookbook_all_recipes_validate_strictly() {
+    use evento::dsl::globals::inspect_yaml_header;
+    use evento::engine::compiler::validate_profile_references_with_vars;
+    use evento::profiles::{CompositeSecretResolver, FileProfileLoader, ProfileRegistry};
+
     let recipes_dir = repo_root().join("cookbook/recipes");
     let yaml_files = collect_yaml_files(&recipes_dir);
     assert!(
@@ -338,14 +342,42 @@ fn cookbook_all_recipes_validate_strictly() {
         yaml_files.len()
     );
 
+    let ch11_overlay = std::sync::Arc::new(
+        FileProfileLoader::load_file(
+            &repo_root().join("cookbook/data/global_variables.profiles.yml"),
+        )
+        .expect("Failed to load global_variables.profiles.yml"),
+    );
+    let ch11_registry = ProfileRegistry::new(None, Some(ch11_overlay));
+    let resolver = CompositeSecretResolver::with_defaults();
+
     for path in yaml_files {
         let raw = std::fs::read_to_string(&path)
             .unwrap_or_else(|e| panic!("Failed reading {}: {e}", path.display()));
-        let plan = TestPlan::from_yaml_str(&raw).unwrap_or_else(|e| {
-            panic!("Schema/YAML validation failed for {}: {e}", path.display())
-        });
-        Compiler::compile(&plan)
-            .unwrap_or_else(|e| panic!("Compiler failed for {}: {e}", path.display()));
+        if path.to_string_lossy().contains("11_global_variables") {
+            let header = inspect_yaml_header(&raw)
+                .unwrap_or_else(|e| panic!("Header check failed for {}: {e}", path.display()));
+            let env = header.env.as_deref().unwrap_or("default");
+            let vars = ch11_registry
+                .resolve_variables_sync(env, header.test_namespace.as_deref(), &resolver)
+                .unwrap_or_else(|e| {
+                    panic!("Globals resolution failed for {}: {e}", path.display())
+                });
+            let plan = TestPlan::from_yaml_str_with_globals(&raw, &vars, header.strict_variables)
+                .unwrap_or_else(|e| {
+                    panic!("Schema/YAML validation failed for {}: {e}", path.display())
+                });
+            let exec = Compiler::compile(&plan)
+                .unwrap_or_else(|e| panic!("Compiler failed for {}: {e}", path.display()));
+            validate_profile_references_with_vars(&exec, &ch11_registry, Some(&vars))
+                .unwrap_or_else(|e| panic!("Profile ref check failed for {}: {e}", path.display()));
+        } else {
+            let plan = TestPlan::from_yaml_str(&raw).unwrap_or_else(|e| {
+                panic!("Schema/YAML validation failed for {}: {e}", path.display())
+            });
+            Compiler::compile(&plan)
+                .unwrap_or_else(|e| panic!("Compiler failed for {}: {e}", path.display()));
+        }
     }
 }
 
@@ -970,6 +1002,8 @@ fn cookbook_doc_index_consistency() {
         std::fs::read_to_string(root.join("docs/cookbook/09_negative_and_guardrails.md")).unwrap();
     let ch10_md =
         std::fs::read_to_string(root.join("docs/cookbook/10_profiles_auth_and_tls.md")).unwrap();
+    let ch11_md =
+        std::fs::read_to_string(root.join("docs/cookbook/11_global_variables.md")).unwrap();
 
     // Every recipe YAML under cookbook/recipes/01_http must be linked in both COOKBOOK.md and ch1_md
     let ch1_recipes = collect_yaml_files(&root.join("cookbook/recipes/01_http"));
@@ -1119,19 +1153,31 @@ fn cookbook_doc_index_consistency() {
         );
     }
 
-    // Every negative compile/schema fixture under cookbook/negative_fixtures must be linked in both COOKBOOK.md and ch9_md
+    // Every negative compile/schema fixture under cookbook/negative_fixtures must be linked in COOKBOOK.md and its chapter doc
     let neg_fixtures = collect_yaml_files(&root.join("cookbook/negative_fixtures"));
     assert_eq!(
         neg_fixtures.len(),
-        5,
-        "Expected 5 Chapter 9 negative fixtures"
+        9,
+        "Expected 9 negative fixtures (5 Chapter 9 + 4 Chapter 11)"
     );
     for neg_path in &neg_fixtures {
         let fname = neg_path.file_name().unwrap().to_str().unwrap();
-        assert!(
-            ch9_md.contains(fname),
-            "Chapter 9 doc is missing reference to negative fixture '{fname}'"
-        );
+        let in_ch9 = fname.starts_with("01_")
+            || fname.starts_with("02_")
+            || fname.starts_with("03_")
+            || fname.starts_with("04_")
+            || fname.starts_with("05_");
+        if in_ch9 {
+            assert!(
+                ch9_md.contains(fname),
+                "Chapter 9 doc is missing reference to negative fixture '{fname}'"
+            );
+        } else {
+            assert!(
+                ch11_md.contains(fname),
+                "Chapter 11 doc is missing reference to negative fixture '{fname}'"
+            );
+        }
         assert!(
             cookbook_md.contains(fname),
             "COOKBOOK.md index is missing reference to negative fixture '{fname}'"
@@ -1153,6 +1199,29 @@ fn cookbook_doc_index_consistency() {
         );
     }
 
+    // Every recipe YAML under cookbook/recipes/11_global_variables + sample profiles must be linked in COOKBOOK.md and ch11_md
+    let ch11_recipes = collect_yaml_files(&root.join("cookbook/recipes/11_global_variables"));
+    assert_eq!(ch11_recipes.len(), 5, "Expected 5 Chapter 11 recipe files");
+    for recipe_path in &ch11_recipes {
+        let fname = recipe_path.file_name().unwrap().to_str().unwrap();
+        assert!(
+            ch11_md.contains(fname),
+            "Chapter 11 doc is missing reference to recipe file '{fname}'"
+        );
+        assert!(
+            cookbook_md.contains(fname),
+            "COOKBOOK.md index is missing reference to recipe file '{fname}'"
+        );
+    }
+    assert!(
+        ch11_md.contains("global_variables.profiles.yml"),
+        "Chapter 11 doc is missing reference to global_variables.profiles.yml"
+    );
+    assert!(
+        cookbook_md.contains("global_variables.profiles.yml"),
+        "COOKBOOK.md index is missing reference to global_variables.profiles.yml"
+    );
+
     // Verify all local cookbook/ and docs/cookbook/ markdown links exist on disk
     for doc in [
         &cookbook_md,
@@ -1166,6 +1235,7 @@ fn cookbook_doc_index_consistency() {
         &ch8_md,
         &ch9_md,
         &ch10_md,
+        &ch11_md,
     ] {
         let mut rest = doc.as_str();
         while let Some(idx) = rest.find("](") {
@@ -4879,4 +4949,419 @@ scenario:
     profile_store
         .delete(Some("dev"), ProfileKind::Auth, "guarded_auth", true)
         .expect("force delete should bypass conflict guard");
+}
+
+#[tokio::test]
+async fn cookbook_chapter_11_global_variables_execute_and_assert() {
+    use actix_web::{App, HttpRequest, HttpResponse, HttpServer, web};
+    use evento::engine::compiler::{prepare_execution_plan, scrub_plan_for_storage};
+    use evento::engine::state::RunOperationalStats;
+    use evento::profiles::{
+        FileProfileLoader, ProfileRegistry, SledProfileStore, VariableProfile, VariableValue,
+    };
+    use std::collections::HashMap;
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+
+    type WireLog = Arc<Mutex<Vec<(String, HashMap<String, String>)>>>;
+    let wire_log: WireLog = Arc::new(Mutex::new(Vec::new()));
+    let wire_log_srv = Arc::clone(&wire_log);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = HttpServer::new(move || {
+        let wire_log = Arc::clone(&wire_log_srv);
+        App::new().default_service(web::to(move |req: HttpRequest, body: web::Bytes| {
+            let wire_log = Arc::clone(&wire_log);
+            async move {
+                let mut hdrs = HashMap::new();
+                for (k, v) in req.headers() {
+                    if let Ok(s) = v.to_str() {
+                        hdrs.insert(k.as_str().to_ascii_lowercase(), s.to_string());
+                    }
+                }
+                wire_log
+                    .lock()
+                    .unwrap()
+                    .push((req.path().to_string(), hdrs.clone()));
+                let json_body: serde_json::Value =
+                    serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+                let mut args = HashMap::new();
+                if let Some(q) = req.uri().query() {
+                    for pair in q.split('&').filter(|s| !s.is_empty()) {
+                        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+                        args.insert(k.to_string(), v.to_string());
+                    }
+                }
+                HttpResponse::Ok().json(serde_json::json!({
+                    "path": req.path(),
+                    "headers": hdrs,
+                    "args": args,
+                    "json": json_body,
+                }))
+            }
+        }))
+    })
+    .listen(listener)
+    .unwrap()
+    .run();
+    let server_handle = server.handle();
+    tokio::spawn(server);
+
+    let temp = tempdir().unwrap();
+    let store = Arc::new(
+        SledStore::new(&StorageConfig {
+            data_dir: temp.path().to_path_buf(),
+            ..Default::default()
+        })
+        .unwrap(),
+    );
+    let profile_store = Arc::new(SledProfileStore::new(Arc::clone(&store)).unwrap());
+    let overlay = FileProfileLoader::load_file(
+        &repo_root().join("cookbook/data/global_variables.profiles.yml"),
+    )
+    .unwrap();
+    let seeded = overlay.seed_into_store(&profile_store).unwrap();
+    assert!(
+        seeded >= 10,
+        "expected profiles seeded from chapter 11 file, got {seeded}"
+    );
+
+    // Point gateway_api host variable in Sled to our ephemeral local HTTP server.
+    profile_store
+        .update_variable(
+            Some("default"),
+            Some("*"),
+            "api_host",
+            VariableProfile {
+                value: VariableValue::String(format!("127.0.0.1:{port}")),
+                scope: "*".to_string(),
+                secret: false,
+                description: Some("Test ephemeral server address".to_string()),
+            },
+        )
+        .unwrap();
+
+    let registry = Arc::new(ProfileRegistry::new(Some(Arc::clone(&profile_store)), None));
+
+    let exec_ch11 = |rel_path: &str| {
+        let store = Arc::clone(&store);
+        let registry = Arc::clone(&registry);
+        let rel_path = rel_path.to_string();
+        async move {
+            let yaml = std::fs::read_to_string(repo_root().join(&rel_path)).unwrap();
+            let (_tp, exec_plan, resolved_vars) =
+                prepare_execution_plan(&yaml, None, None, &registry)
+                    .await
+                    .unwrap_or_else(|e| panic!("prepare failed for {rel_path}: {e}"));
+            let run_id = exec_plan.run_id.clone();
+            let scrubbed_plan = scrub_plan_for_storage(&exec_plan, &resolved_vars.secret_values);
+            store
+                .store_run(&run_id, &serde_json::to_string(&scrubbed_plan).unwrap())
+                .unwrap();
+            let resolved_arc = Arc::new(resolved_vars);
+            RunManager::new(exec_plan.clone(), Arc::clone(&store))
+                .with_profiles(Arc::clone(&registry))
+                .with_resolved_variables(Arc::clone(&resolved_arc))
+                .execute()
+                .await
+                .unwrap_or_else(|e| panic!("run failed for {rel_path}: {e}"));
+
+            let state: RunState =
+                serde_json::from_str(&store.get_run_state(&run_id).unwrap().unwrap()).unwrap();
+            let results: Vec<StepResult> = store
+                .get_run_results(&run_id)
+                .unwrap()
+                .into_iter()
+                .map(|s| serde_json::from_str(&s).unwrap())
+                .collect();
+            let meta: Option<RunOperationalStats> = store
+                .get_run_meta(&run_id)
+                .unwrap()
+                .map(|s| serde_json::from_str(&s).unwrap());
+            (run_id, exec_plan, state, results, meta)
+        }
+    };
+
+    // 11.1: 2D scope & env fallback
+    let (_, _, st1, res1, _) =
+        exec_ch11("cookbook/recipes/11_global_variables/01_2d_scope_and_env_fallback.yaml").await;
+    assert_all_steps_succeeded(
+        "11_global_variables/01_2d_scope_and_env_fallback",
+        &st1,
+        &res1,
+    );
+    assert_eq!(res1.len(), 1);
+
+    // 11.2: Typed AST parameterization (virtual_users: 3 from Integer global + CSV data_source path)
+    let (_, exec2, st2, res2, _) =
+        exec_ch11("cookbook/recipes/11_global_variables/02_typed_config_and_data_source_parameterization.yaml").await;
+    assert_eq!(exec2.config.virtual_users, 3);
+    assert!(exec2.config.strict_variables);
+    assert_all_steps_succeeded(
+        "11_global_variables/02_typed_config_and_data_source_parameterization",
+        &st2,
+        &res2,
+    );
+    assert_eq!(res2.len(), 3);
+
+    // 11.3: Cross-profile connection & auth interpolation
+    let (_, _, st3, res3, _) =
+        exec_ch11("cookbook/recipes/11_global_variables/03_cross_profile_connection_and_auth_interpolation.yaml").await;
+    assert_all_steps_succeeded(
+        "11_global_variables/03_cross_profile_connection_and_auth_interpolation",
+        &st3,
+        &res3,
+    );
+    {
+        let log = wire_log.lock().unwrap();
+        let summary_req = log
+            .iter()
+            .rev()
+            .find(|(p, _)| p == "/v3/orders/summary")
+            .expect("expected wire request to /v3/orders/summary");
+        assert_eq!(
+            summary_req.1.get("x-us-west-2-api-key").map(String::as_str),
+            Some("global-demo-api-key")
+        );
+        assert_eq!(
+            summary_req.1.get("x-tenant").map(String::as_str),
+            Some("payments-org-tenant")
+        );
+    }
+
+    // 11.4: Precedence shadowing (config.variables + Rhai context) vs unshadowed {{global.var}}
+    let (_, _, st4, res4, _) = exec_ch11(
+        "cookbook/recipes/11_global_variables/04_precedence_shadowing_and_explicit_global.yaml",
+    )
+    .await;
+    assert_all_steps_succeeded(
+        "11_global_variables/04_precedence_shadowing_and_explicit_global",
+        &st4,
+        &res4,
+    );
+    assert_eq!(res4.len(), 3);
+
+    // 11.5: Secret transmission on wire + telemetry scrubbing + non-secret audit snapshot
+    let (run_id5, _, st5, res5, meta5) =
+        exec_ch11("cookbook/recipes/11_global_variables/05_secret_variables_redaction_and_audit_snapshot.yaml").await;
+    assert_all_steps_succeeded(
+        "11_global_variables/05_secret_variables_redaction_and_audit_snapshot",
+        &st5,
+        &res5,
+    );
+
+    const SECRET_VAL: &str = "whsec_default_signing_secret_987";
+    {
+        let log = wire_log.lock().unwrap();
+        let secret_req = log
+            .iter()
+            .rev()
+            .find(|(p, h)| p == "/v2/post" && h.contains_key("x-signing-token"))
+            .expect("expected wire request with X-Signing-Token header");
+        assert_eq!(
+            secret_req.1.get("x-signing-token").map(String::as_str),
+            Some(SECRET_VAL),
+            "wire request must receive decrypted secret value"
+        );
+    }
+
+    // Persisted StepResults and Sled records must scrub all occurrences of the secret
+    let results_json = serde_json::to_string(&res5).unwrap();
+    assert!(
+        !results_json.contains(SECRET_VAL),
+        "secret plaintext leaked into persisted StepResults: {results_json}"
+    );
+    assert!(
+        results_json.contains("[REDACTED]"),
+        "expected [REDACTED] marker in scrubbed StepResults"
+    );
+    let stored_run_json = store.get_run(&run_id5).unwrap().unwrap();
+    assert!(!stored_run_json.contains(SECRET_VAL));
+    let stored_meta = meta5.expect("expected RunOperationalStats metadata for run5");
+    assert_eq!(
+        stored_meta
+            .resolved_global_variables
+            .get("region")
+            .and_then(|v| v.as_str()),
+        Some("us-dev-1")
+    );
+    assert!(
+        !stored_meta
+            .resolved_global_variables
+            .contains_key("webhook_signing_key"),
+        "secret key must not appear in resolved_global_variables audit snapshot"
+    );
+    assert!(
+        stored_meta
+            .secret_variable_names
+            .contains(&"webhook_signing_key".to_string()),
+        "expected webhook_signing_key listed in secret_variable_names"
+    );
+
+    server_handle.stop(true).await;
+}
+
+#[tokio::test]
+async fn cookbook_chapter_11_global_variables_guardrails() {
+    use evento::dsl::dsl_parser::TestPlan;
+    use evento::dsl::globals::{inspect_yaml_header, resolve_yaml_globals};
+    use evento::engine::compiler::prepare_execution_plan;
+    use evento::profiles::{
+        CompositeSecretResolver, FileProfileLoader, MAX_VARIABLE_DEPTH, ProfileRegistry,
+        ResolvedVariable, ResolvedVariables, VariableValue,
+    };
+
+    let overlay = std::sync::Arc::new(
+        FileProfileLoader::load_file(
+            &repo_root().join("cookbook/data/global_variables.profiles.yml"),
+        )
+        .unwrap(),
+    );
+    let registry = std::sync::Arc::new(ProfileRegistry::new(None, Some(overlay)));
+    let resolver = CompositeSecretResolver::with_defaults();
+
+    // Fixture 06: config.env self-reference fails header/AST check
+    let f06 = std::fs::read_to_string(
+        repo_root().join("cookbook/negative_fixtures/06_global_var_env_self_reference.yaml"),
+    )
+    .unwrap();
+    assert!(
+        inspect_yaml_header(&f06)
+            .unwrap_err()
+            .to_string()
+            .contains("config.env")
+    );
+
+    // Fixture 07: circular variable reference across profiles fails cycle detection at load/resolve
+    let f07_raw = std::fs::read_to_string(
+        repo_root().join("cookbook/negative_fixtures/07_global_var_cycle_profiles.yaml"),
+    )
+    .unwrap();
+    let f07_res = FileProfileLoader::from_yaml_str(&f07_raw).map(|ov| {
+        ProfileRegistry::new(None, Some(std::sync::Arc::new(ov)))
+            .resolve_variables_sync("default", None, &resolver)
+    });
+    let cycle_err = match f07_res {
+        Err(e) => e,
+        Ok(Err(e)) => e,
+        Ok(Ok(_)) => panic!("expected cycle detection failure for Fixture 07"),
+    };
+    assert!(
+        cycle_err
+            .to_string()
+            .contains("circular global variable reference"),
+        "unexpected cycle error: {cycle_err}"
+    );
+
+    // Fixture 08: string variable supplied to numeric config.virtual_users fails pre-run deserialization
+    let f08 = std::fs::read_to_string(
+        repo_root().join("cookbook/negative_fixtures/08_global_var_type_mismatch.yaml"),
+    )
+    .unwrap();
+    let type_err = prepare_execution_plan(&f08, None, None, &registry)
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{type_err:#}").contains("invalid type"),
+        "unexpected type mismatch error: {type_err:#}"
+    );
+
+    // Fixture 09: strict_variables: true rejects unresolved {{nonexistent_global}} in scenario pre-dispatch
+    let f09 = std::fs::read_to_string(
+        repo_root().join("cookbook/negative_fixtures/09_global_var_strict_missing.yaml"),
+    )
+    .unwrap();
+    let (_tp09, exec09, vars09) = prepare_execution_plan(&f09, None, None, &registry)
+        .await
+        .unwrap();
+    let temp09 = tempdir().unwrap();
+    let store09 = std::sync::Arc::new(
+        SledStore::new(&StorageConfig {
+            data_dir: temp09.path().to_path_buf(),
+            ..Default::default()
+        })
+        .unwrap(),
+    );
+    let run_id09 = exec09.run_id.clone();
+    store09
+        .store_run(&run_id09, &serde_json::to_string(&exec09).unwrap())
+        .unwrap();
+    RunManager::new(exec09, std::sync::Arc::clone(&store09))
+        .with_profiles(std::sync::Arc::clone(&registry))
+        .with_resolved_variables(std::sync::Arc::new(vars09))
+        .execute()
+        .await
+        .unwrap();
+    let res09: Vec<StepResult> = store09
+        .get_run_results(&run_id09)
+        .unwrap()
+        .into_iter()
+        .map(|s| serde_json::from_str(&s).unwrap())
+        .collect();
+    assert!(
+        matches!(
+            res09.first().map(|r| &r.status),
+            Some(StepStatus::Failed(_))
+        ),
+        "expected Failed on Fixture 09, got: {res09:?}"
+    );
+    let err09_msg = match &res09[0].status {
+        StepStatus::Failed(msg) => msg.clone(),
+        _ => unreachable!(),
+    };
+    assert!(
+        err09_msg.contains("nonexistent_global"),
+        "expected missing global variable name in step failure, got: {err09_msg}"
+    );
+
+    // Guardrail: nesting depth > MAX_VARIABLE_DEPTH fails at load/graph resolution
+    let mut deep_yaml =
+        String::from("environments:\n  default:\n    variables:\n      d0: \"ok\"\n");
+    for i in 1..=MAX_VARIABLE_DEPTH {
+        deep_yaml.push_str(&format!("      d{i}: \"{{{{d{}}}}}\"\n", i - 1));
+    }
+    let deep_res = FileProfileLoader::from_yaml_str(&deep_yaml).map(|ov| {
+        ProfileRegistry::new(None, Some(std::sync::Arc::new(ov)))
+            .resolve_variables_sync("default", None, &resolver)
+    });
+    let deep_err = match deep_res {
+        Err(e) => e,
+        Ok(Err(e)) => e,
+        Ok(Ok(_)) => panic!("expected depth limit error"),
+    };
+    assert!(
+        deep_err.to_string().contains("exceeds maximum depth"),
+        "expected depth guardrail error, got: {deep_err}"
+    );
+
+    // Guardrail: YAML injection safety via AST resolution
+    let inj_yaml = r#"
+test: yaml.injection.guardrail
+config:
+  env: default
+  timeout: "{{inj_val}}"
+scenario:
+  - name: noop
+    protocol: http
+    endpoint: http://127.0.0.1:8080/get
+    method: GET
+"#;
+    let mut vars = ResolvedVariables::default();
+    let injected = "10s\n  mock_strategy: disabled\n  injected_key: evil";
+    vars.vars.insert(
+        "inj_val".to_string(),
+        ResolvedVariable {
+            name: "inj_val".to_string(),
+            value: VariableValue::String(injected.to_string()),
+            env: "default".to_string(),
+            scope: "*".to_string(),
+            secret: false,
+        },
+    );
+    let ast = resolve_yaml_globals(inj_yaml, &vars, None).unwrap();
+    assert_eq!(ast["config"]["timeout"].as_str(), Some(injected));
+    assert!(ast["config"].get("injected_key").is_none());
+    let plan = TestPlan::from_yaml_str_with_globals(inj_yaml, &vars, None).unwrap();
+    assert_eq!(plan.config.unwrap().timeout.as_deref(), Some(injected));
 }

@@ -3,12 +3,14 @@ pub mod oauth;
 pub mod secrets;
 pub mod store;
 pub mod tls_validate;
+pub mod variables;
 
 pub use models::{
     AuthProfile, ConnectionProfile, ConnectionProtocol, DEFAULT_ENV, EnvironmentSummary,
-    HttpCookieMode, OAuth2AuthMethod, PoolConfig, ProfileError, ProfileKind, ProfileView,
-    REDACTED_SENTINEL, StoredProfile, TlsCertMetadata, TlsProfile, normalize_env,
-    validate_profile_identifier,
+    GLOBAL_SCOPE_STORAGE_KEY, GLOBAL_VARIABLE_SCOPE, HttpCookieMode, OAuth2AuthMethod, PoolConfig,
+    ProfileError, ProfileKind, ProfileView, REDACTED_SENTINEL, StoredProfile, TlsCertMetadata,
+    TlsProfile, VariableProfile, VariableValue, decode_scope_key, encode_scope_key, normalize_env,
+    validate_profile_identifier, validate_variable_scope,
 };
 pub use oauth::{OAuthTokenCache, TokenCacheKey};
 pub use secrets::{
@@ -16,10 +18,17 @@ pub use secrets::{
 };
 pub use store::{
     EnvironmentProfilesSection, FileProfileLoader, FileProfilesOverlay, ProfileRegistry,
-    ProfilesFile, SledProfileStore,
+    ProfilesFile, SledProfileStore, VariableYamlEntry, VariableYamlObject, VariableYamlScalar,
+    VariableYamlValueField,
 };
 pub use tls_validate::{
     ResolvedTlsMaterial, build_reqwest_client_with_tls, split_pem_certificates,
+};
+pub use variables::{
+    MAX_VARIABLE_DEPTH, ResolvedVariable, ResolvedVariables, candidate_scopes, find_mustache_refs,
+    interpolate_auth_profile, interpolate_connection_profile, normalize_test_namespace,
+    resolve_variable_graph, resolve_variable_graph_sync, scan_mustache_tokens,
+    standalone_mustache_var, strip_global_prefix, validate_variable_cycles,
 };
 
 #[cfg(test)]
@@ -715,5 +724,405 @@ mod tests {
         assert_eq!(custom_hits.load(Ordering::SeqCst), 1);
 
         handle.stop(true).await;
+    }
+
+    #[tokio::test]
+    async fn test_global_variables_2d_resolution_and_interpolation() {
+        let yaml = r#"
+environments:
+  default:
+    variables:
+      api_host: "default-global.local"
+      region:
+        scope: "*"
+        value: "us-east-1"
+      scoped_only:
+        scope: "payments"
+        value: "default-payments-val"
+      smoke_only:
+        scope: "payments.checkout.smoke"
+        value: "default-smoke-val"
+      full_url: "https://{{api_host}}/{{region}}/{{endpoint_suffix}}"
+      endpoint_suffix:
+        scope: "payments.checkout"
+        value: "v1/pay"
+  prod:
+    variables:
+      api_host:
+        scope: "*"
+        value: "prod-global.internal"
+      region:
+        scope: "payments"
+        value: "eu-west-1"
+      checkout_note:
+        scope: "payments.checkout"
+        value: "checkout-{{global.region}}"
+      smoke_host:
+        scope: "payments.checkout.smoke"
+        value: "smoke.prod.internal"
+      api_host_smoke:
+        scope: "payments.checkout.smoke"
+        value: "https://{{smoke_host}}/{{region}}"
+"#;
+        let overlay = FileProfileLoader::from_yaml_str(yaml).unwrap();
+        let registry = ProfileRegistry::new(None, Some(Arc::new(overlay)));
+        let resolver = CompositeSecretResolver::with_defaults();
+
+        let resolved = registry
+            .resolve_variables("prod", Some("payments.checkout.smoke"), &resolver)
+            .await
+            .unwrap();
+
+        // Precedence: (prod, payments.checkout.smoke) > (prod, payments.checkout) > (prod, payments) > (prod, *) > (default, ...)
+        assert_eq!(
+            resolved.get("api_host").unwrap().value.to_display_string(),
+            "prod-global.internal"
+        );
+        assert_eq!(resolved.get("api_host").unwrap().env, "prod");
+        assert_eq!(resolved.get("api_host").unwrap().scope, "*");
+
+        assert_eq!(
+            resolved.get("region").unwrap().value.to_display_string(),
+            "eu-west-1"
+        );
+        assert_eq!(resolved.get("region").unwrap().env, "prod");
+        assert_eq!(resolved.get("region").unwrap().scope, "payments");
+
+        assert_eq!(
+            resolved
+                .get("smoke_only")
+                .unwrap()
+                .value
+                .to_display_string(),
+            "default-smoke-val"
+        );
+        assert_eq!(resolved.get("smoke_only").unwrap().env, "default");
+
+        // Multi-hop interpolation across scopes/envs (`full_url` resolves prod's overridden `api_host` and `region`)
+        assert_eq!(
+            resolved.get("full_url").unwrap().value.to_display_string(),
+            "https://prod-global.internal/eu-west-1/v1/pay"
+        );
+        assert_eq!(
+            resolved
+                .get("checkout_note")
+                .unwrap()
+                .value
+                .to_display_string(),
+            "checkout-eu-west-1"
+        );
+        assert_eq!(
+            resolved
+                .get("global.api_host_smoke")
+                .unwrap()
+                .value
+                .to_display_string(),
+            "https://smoke.prod.internal/eu-west-1"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_global_variables_cycles_depth_and_uri_preservation() {
+        let (store, _dir) = make_sled_profile_store();
+
+        // Self-reference / same-scope cycle rejected on create_variable
+        store
+            .create_variable(
+                Some("dev"),
+                "a",
+                VariableProfile {
+                    value: VariableValue::String("{{b}}".to_string()),
+                    scope: "*".to_string(),
+                    secret: false,
+                    description: None,
+                },
+            )
+            .unwrap();
+        let cycle_err = store
+            .create_variable(
+                Some("dev"),
+                "b",
+                VariableProfile {
+                    value: VariableValue::String("prefix-{{a}}".to_string()),
+                    scope: "*".to_string(),
+                    secret: false,
+                    description: None,
+                },
+            )
+            .unwrap_err();
+        assert!(
+            cycle_err
+                .to_string()
+                .contains("circular global variable reference"),
+            "unexpected error: {cycle_err}"
+        );
+
+        // Cross-scope cycle detected at graph resolution
+        store
+            .create_variable(
+                Some("dev"),
+                "cross_a",
+                VariableProfile {
+                    value: VariableValue::String("{{cross_b}}".to_string()),
+                    scope: "payments".to_string(),
+                    secret: false,
+                    description: None,
+                },
+            )
+            .unwrap();
+        store
+            .create_variable(
+                Some("default"),
+                "cross_b",
+                VariableProfile {
+                    value: VariableValue::String("{{cross_a}}".to_string()),
+                    scope: "*".to_string(),
+                    secret: false,
+                    description: None,
+                },
+            )
+            .unwrap();
+        let registry = ProfileRegistry::new(Some(Arc::clone(&store)), None);
+        let resolver = CompositeSecretResolver::with_defaults();
+        let cross_err = registry
+            .resolve_variables("dev", Some("payments"), &resolver)
+            .await
+            .unwrap_err();
+        assert!(
+            cross_err
+                .to_string()
+                .contains("circular global variable reference"),
+            "unexpected cross-scope error: {cross_err}"
+        );
+
+        // Depth > MAX_VARIABLE_DEPTH rejected on create_variable & graph resolution
+        let (depth_store, _dir2) = make_sled_profile_store();
+        depth_store
+            .create_variable(
+                Some("dev"),
+                "v0",
+                VariableProfile {
+                    value: VariableValue::String("leaf".to_string()),
+                    scope: "*".to_string(),
+                    secret: false,
+                    description: None,
+                },
+            )
+            .unwrap();
+        for idx in 1..=MAX_VARIABLE_DEPTH {
+            let res = depth_store.create_variable(
+                Some("dev"),
+                &format!("v{idx}"),
+                VariableProfile {
+                    value: VariableValue::String(format!("{{{{v{}}}}}", idx - 1)),
+                    scope: "*".to_string(),
+                    secret: false,
+                    description: None,
+                },
+            );
+            if idx < MAX_VARIABLE_DEPTH {
+                res.unwrap();
+            } else {
+                // Depth MAX_VARIABLE_DEPTH chain has MAX_VARIABLE_DEPTH+1 nodes (visiting.len() == MAX_VARIABLE_DEPTH)
+                let err = res.unwrap_err();
+                assert!(
+                    err.to_string().contains("exceeds maximum depth"),
+                    "expected depth error, got: {err}"
+                );
+            }
+        }
+
+        // Non-secret s3:// and grpc:// strings are preserved verbatim without secret-provider errors
+        let (uri_store, _dir3) = make_sled_profile_store();
+        uri_store
+            .create_variable(
+                Some("dev"),
+                "artifact_uri",
+                VariableProfile {
+                    value: VariableValue::String("s3://bucket/path/data.csv".to_string()),
+                    scope: "*".to_string(),
+                    secret: false,
+                    description: None,
+                },
+            )
+            .unwrap();
+        uri_store
+            .create_variable(
+                Some("dev"),
+                "grpc_target",
+                VariableProfile {
+                    value: VariableValue::String("grpc://orders-svc:50051".to_string()),
+                    scope: "*".to_string(),
+                    secret: false,
+                    description: None,
+                },
+            )
+            .unwrap();
+        let uri_reg = ProfileRegistry::new(Some(uri_store), None);
+        let uri_resolved = uri_reg
+            .resolve_variables("dev", None, &resolver)
+            .await
+            .unwrap();
+        assert_eq!(
+            uri_resolved
+                .get("artifact_uri")
+                .unwrap()
+                .value
+                .to_display_string(),
+            "s3://bucket/path/data.csv"
+        );
+        assert_eq!(
+            uri_resolved
+                .get("grpc_target")
+                .unwrap()
+                .value
+                .to_display_string(),
+            "grpc://orders-svc:50051"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_global_variables_encryption_masking_and_cross_profile_interpolation() {
+        let dir = tempdir().unwrap();
+        let cfg = StorageConfig {
+            data_dir: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        let sled = Arc::new(SledStore::new(&cfg).unwrap());
+        let cipher = Arc::new(Aes256GcmCipher::from_key_bytes([0x55u8; 32]));
+        let store = Arc::new(SledProfileStore::with_cipher(Arc::clone(&sled), cipher));
+
+        let secret_plaintext = "sk_live_top_secret_987654";
+        store
+            .create_variable(
+                Some("prod"),
+                "stripe_key",
+                VariableProfile {
+                    value: VariableValue::String(secret_plaintext.to_string()),
+                    scope: "*".to_string(),
+                    secret: true,
+                    description: Some("Stripe key".to_string()),
+                },
+            )
+            .unwrap();
+
+        // Inspect raw bytes stored in Sled: must contain enc:v1: and zero plaintext
+        let raw_bytes = sled
+            .get_raw("profile:prod:variables:_global:stripe_key")
+            .unwrap()
+            .expect("raw key should exist");
+        let raw_str = String::from_utf8(raw_bytes).unwrap();
+        assert!(raw_str.contains("enc:v1:"), "raw sled payload: {raw_str}");
+        assert!(
+            !raw_str.contains(secret_plaintext),
+            "plaintext secret leaked in sled: {raw_str}"
+        );
+
+        // Masked view returns [REDACTED]; update with [REDACTED] preserves original secret
+        let masked = store
+            .get_variable_masked(Some("prod"), Some("*"), "stripe_key")
+            .unwrap();
+        assert_eq!(masked.spec.value.to_display_string(), REDACTED_SENTINEL);
+        assert!(masked.spec.secret);
+
+        let updated = store
+            .update_variable(
+                Some("prod"),
+                Some("*"),
+                "stripe_key",
+                VariableProfile {
+                    value: VariableValue::String(REDACTED_SENTINEL.to_string()),
+                    scope: "*".to_string(),
+                    secret: true,
+                    description: Some("Updated description".to_string()),
+                },
+            )
+            .unwrap();
+        assert_eq!(updated.version, 2);
+        assert_eq!(updated.spec.value.to_display_string(), REDACTED_SENTINEL);
+
+        let decrypted = store
+            .get_variable_decrypted("prod", "*", "stripe_key")
+            .unwrap();
+        assert_eq!(decrypted.spec.value.to_display_string(), secret_plaintext);
+
+        // Cross-profile interpolation for connections & auth_profiles
+        store
+            .create_variable(
+                Some("prod"),
+                "api_host",
+                VariableProfile {
+                    value: VariableValue::String("api.prod.internal:8443".to_string()),
+                    scope: "payments.smoke".to_string(),
+                    secret: false,
+                    description: None,
+                },
+            )
+            .unwrap();
+        store
+            .create_variable(
+                Some("prod"),
+                "header_prefix",
+                VariableProfile {
+                    value: VariableValue::String("X-Tenant".to_string()),
+                    scope: "*".to_string(),
+                    secret: false,
+                    description: None,
+                },
+            )
+            .unwrap();
+        store
+            .create_auth(
+                Some("prod"),
+                "tenant_key_auth",
+                AuthProfile::ApiKey {
+                    key: "api-key-plaintext".to_string(),
+                    header: Some("{{header_prefix}}-Key".to_string()),
+                    query_param: None,
+                    prefix: None,
+                },
+            )
+            .unwrap();
+        let conn: ConnectionProfile = serde_json::from_value(serde_json::json!({
+            "protocol": "http",
+            "base_url": "https://{{global.api_host}}/v3",
+            "auth_profile": "tenant_key_auth"
+        }))
+        .unwrap();
+        store
+            .create_connection(Some("prod"), "payments_api", conn)
+            .unwrap();
+
+        let registry = ProfileRegistry::new(Some(store), None);
+        let resolver = CompositeSecretResolver::with_defaults();
+        let vars = registry
+            .resolve_variables("prod", Some("payments.smoke"), &resolver)
+            .await
+            .unwrap();
+
+        assert!(!vars.non_secret_snapshot.contains_key("stripe_key"));
+        assert!(vars.secret_names.contains(&"stripe_key".to_string()));
+        assert!(vars.secret_values.contains(&secret_plaintext.to_string()));
+
+        let resolved_conn = registry
+            .resolve_connection_with_vars("prod", "payments_api", Some(&vars), true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            resolved_conn.spec.base_url.as_deref(),
+            Some("https://api.prod.internal:8443/v3")
+        );
+
+        let resolved_auth = registry
+            .resolve_auth_with_vars("prod", "tenant_key_auth", Some(&vars), true)
+            .unwrap()
+            .unwrap();
+        match resolved_auth.spec {
+            AuthProfile::ApiKey { key, header, .. } => {
+                assert_eq!(key, "api-key-plaintext");
+                assert_eq!(header.as_deref(), Some("X-Tenant-Key"));
+            }
+            other => panic!("unexpected auth variant: {other:?}"),
+        }
     }
 }

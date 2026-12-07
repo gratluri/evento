@@ -3196,3 +3196,405 @@ scenario:
 
     wire_handle.stop(true).await;
 }
+
+#[actix_web::test]
+async fn test_mcp_dedicated_variable_tools_embedded_and_remote_live_wire() {
+    use actix_web::HttpServer;
+    use evento::mcp::server::{McpBackend, profile_and_variable_tool_definitions};
+    use evento::profiles::REDACTED_SENTINEL;
+    use std::collections::HashMap;
+    use std::net::TcpListener;
+
+    // 1. Tool discovery & schema verification
+    let defs = profile_and_variable_tool_definitions();
+    let find_tool = |name: &str| {
+        defs.iter()
+            .find(|t| t.name == name)
+            .unwrap_or_else(|| panic!("Missing registered MCP tool '{name}'"))
+    };
+
+    let set_var_tool = find_tool("set_variable");
+    assert_eq!(
+        set_var_tool.input_schema["required"],
+        serde_json::json!(["name", "value"])
+    );
+    let bulk_var_tool = find_tool("bulk_set_variables");
+    assert_eq!(
+        bulk_var_tool.input_schema["required"],
+        serde_json::json!(["variables"])
+    );
+    assert!(
+        bulk_var_tool
+            .description
+            .as_deref()
+            .unwrap_or("")
+            .contains("Postman")
+    );
+    let list_var_tool = find_tool("list_variables");
+    assert!(
+        list_var_tool.input_schema["properties"]
+            .get("scope")
+            .is_some()
+    );
+    let del_var_tool = find_tool("delete_variable");
+    assert_eq!(
+        del_var_tool.input_schema["required"],
+        serde_json::json!(["name"])
+    );
+
+    let create_profile_tool = find_tool("create_profile");
+    assert!(
+        create_profile_tool
+            .description
+            .as_deref()
+            .unwrap_or("")
+            .contains("variables")
+    );
+    assert!(
+        create_profile_tool.input_schema["properties"]["config"]["properties"]
+            .get("value")
+            .is_some()
+    );
+
+    // 2. Embedded backend tests
+    let (state, _temp) = create_mock_state(10, 500);
+    let embedded = McpBackend::Embedded {
+        sled: Arc::clone(&state.sled),
+        profiles: Arc::clone(&state.profiles),
+        testcases: Arc::clone(&state.testcases),
+        postgres: Arc::clone(&state.postgres),
+        limiter: Arc::clone(&state.limiter),
+        prometheus: Some(Arc::clone(&state.prometheus)),
+    };
+
+    // Idempotent set_variable create + upsert + leading-zero string + secret preservation
+    let created_str: Value = serde_json::from_str(
+        &embedded
+            .handle_tool(
+                "set_variable",
+                &[
+                    ("env".to_string(), serde_json::json!("stage")),
+                    ("name".to_string(), serde_json::json!("account_code")),
+                    ("value".to_string(), serde_json::json!("00123")),
+                    ("scope".to_string(), serde_json::json!("payments")),
+                    (
+                        "description".to_string(),
+                        serde_json::json!("Leading zero code"),
+                    ),
+                ]
+                .into_iter()
+                .collect(),
+            )
+            .await,
+    )
+    .unwrap();
+    assert_eq!(created_str["version"], 1);
+    assert_eq!(created_str["kind"], "variables");
+    assert_eq!(created_str["value"]["type"], "string");
+    assert_eq!(created_str["value"]["value"], "00123");
+
+    let upserted_int: Value = serde_json::from_str(
+        &embedded
+            .handle_tool(
+                "set_variable",
+                &[
+                    ("env".to_string(), serde_json::json!("stage")),
+                    ("name".to_string(), serde_json::json!("virtual_users")),
+                    ("value".to_string(), serde_json::json!(4)),
+                ]
+                .into_iter()
+                .collect(),
+            )
+            .await,
+    )
+    .unwrap();
+    assert_eq!(upserted_int["version"], 1);
+    assert_eq!(upserted_int["value"]["type"], "integer");
+    assert_eq!(upserted_int["value"]["value"], 4);
+
+    let upserted_int_v2: Value = serde_json::from_str(
+        &embedded
+            .handle_tool(
+                "set_variable",
+                &[
+                    ("env".to_string(), serde_json::json!("stage")),
+                    ("name".to_string(), serde_json::json!("virtual_users")),
+                    ("value".to_string(), serde_json::json!(8)),
+                    (
+                        "description".to_string(),
+                        serde_json::json!("Updated concurrency"),
+                    ),
+                ]
+                .into_iter()
+                .collect(),
+            )
+            .await,
+    )
+    .unwrap();
+    assert_eq!(upserted_int_v2["version"], 2);
+    assert_eq!(upserted_int_v2["value"]["value"], 8);
+
+    // Secret create & preserve on update via [REDACTED]
+    let secret_v1: Value = serde_json::from_str(
+        &embedded
+            .handle_tool(
+                "set_variable",
+                &[
+                    ("env".to_string(), serde_json::json!("stage")),
+                    ("name".to_string(), serde_json::json!("postman_api_key")),
+                    ("value".to_string(), serde_json::json!("pm_live_secret_abc")),
+                    ("secret".to_string(), serde_json::json!(true)),
+                ]
+                .into_iter()
+                .collect(),
+            )
+            .await,
+    )
+    .unwrap();
+    assert_eq!(secret_v1["has_secret"], true);
+    assert_eq!(secret_v1["value"]["value"], REDACTED_SENTINEL);
+
+    let secret_v2: Value = serde_json::from_str(
+        &embedded
+            .handle_tool(
+                "set_variable",
+                &[
+                    ("env".to_string(), serde_json::json!("stage")),
+                    ("name".to_string(), serde_json::json!("postman_api_key")),
+                    ("value".to_string(), serde_json::json!(REDACTED_SENTINEL)),
+                    ("secret".to_string(), serde_json::json!(true)),
+                    (
+                        "description".to_string(),
+                        serde_json::json!("Preserved via upsert"),
+                    ),
+                ]
+                .into_iter()
+                .collect(),
+            )
+            .await,
+    )
+    .unwrap();
+    assert_eq!(secret_v2["version"], 2);
+    assert_eq!(secret_v2["value"]["value"], REDACTED_SENTINEL);
+    assert_eq!(
+        state
+            .profiles
+            .get_variable_decrypted("stage", "*", "postman_api_key")
+            .unwrap()
+            .spec
+            .value
+            .to_display_string(),
+        "pm_live_secret_abc"
+    );
+
+    // bulk_set_variables with mixed valid entries + partial failures
+    let bulk_res: Value = serde_json::from_str(
+        &embedded
+            .handle_tool(
+                "bulk_set_variables",
+                &[
+                    ("env".to_string(), serde_json::json!("stage")),
+                    ("scope".to_string(), serde_json::json!("checkout")),
+                    (
+                        "variables".to_string(),
+                        serde_json::json!([
+                            { "name": "rate_limit", "value": 2.5 },
+                            { "name": "strict_flag", "value": true },
+                            { "name": "tagged_zip", "value": { "type": "string", "value": "02139" } },
+                            { "name": "cyc_a", "value": "{{cyc_b}}" },
+                            { "name": "cyc_b", "value": "{{cyc_a}}" },
+                            { "name": "", "value": "bad-empty-name" }
+                        ]),
+                    ),
+                ]
+                .into_iter()
+                .collect(),
+            )
+            .await,
+    )
+    .unwrap();
+    assert_eq!(bulk_res["total"], 6, "{bulk_res:?}");
+    assert_eq!(bulk_res["succeeded"], 4, "{bulk_res:?}");
+    assert_eq!(bulk_res["failed"], 2, "{bulk_res:?}");
+    assert_eq!(bulk_res["errors"][0]["name"], "cyc_b");
+    assert_eq!(bulk_res["errors"][1]["index"], 5);
+
+    // list_variables filtering by env + scope
+    let list_checkout: Value = serde_json::from_str(
+        &embedded
+            .handle_tool(
+                "list_variables",
+                &[
+                    ("env".to_string(), serde_json::json!("stage")),
+                    ("scope".to_string(), serde_json::json!("checkout")),
+                ]
+                .into_iter()
+                .collect(),
+            )
+            .await,
+    )
+    .unwrap();
+    assert_eq!(list_checkout["count"], 4, "{list_checkout:?}");
+    assert!(
+        !serde_json::to_string(&list_checkout)
+            .unwrap()
+            .contains("pm_live_secret_abc")
+    );
+
+    // delete_variable
+    let del_res: Value = serde_json::from_str(
+        &embedded
+            .handle_tool(
+                "delete_variable",
+                &[
+                    ("env".to_string(), serde_json::json!("stage")),
+                    ("name".to_string(), serde_json::json!("rate_limit")),
+                    ("scope".to_string(), serde_json::json!("checkout")),
+                ]
+                .into_iter()
+                .collect(),
+            )
+            .await,
+    )
+    .unwrap();
+    assert_eq!(del_res["deleted"], true);
+    assert_eq!(del_res["scope"], "checkout");
+
+    // 3. Remote backend live HTTP tests against Actix admin API
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let state_srv = state.clone();
+    let srv = HttpServer::new(move || {
+        App::new()
+            .app_data(state_srv.clone())
+            .configure(configure_admin_routes)
+    })
+    .listen(listener)
+    .unwrap()
+    .run();
+    let srv_handle = srv.handle();
+    tokio::spawn(srv);
+
+    let remote = McpBackend::Remote {
+        server_url: format!("http://127.0.0.1:{port}"),
+        client: reqwest::Client::new(),
+    };
+
+    // Remote set_variable create (PUT 404 -> POST fallback) + upsert (PUT v2) + secret masking
+    let remote_create: Value = serde_json::from_str(
+        &remote
+            .handle_tool(
+                "set_variable",
+                &[
+                    ("env".to_string(), serde_json::json!("prod")),
+                    ("name".to_string(), serde_json::json!("bruno_token")),
+                    ("value".to_string(), serde_json::json!("bruno_secret_999")),
+                    ("scope".to_string(), serde_json::json!("orders")),
+                    ("secret".to_string(), serde_json::json!(true)),
+                ]
+                .into_iter()
+                .collect(),
+            )
+            .await,
+    )
+    .unwrap();
+    assert_eq!(remote_create["version"], 1, "{remote_create:?}");
+    assert_eq!(remote_create["kind"], "variables");
+    assert_eq!(remote_create["value"]["value"], REDACTED_SENTINEL);
+
+    let remote_upsert: Value = serde_json::from_str(
+        &remote
+            .handle_tool(
+                "set_variable",
+                &[
+                    ("env".to_string(), serde_json::json!("prod")),
+                    ("name".to_string(), serde_json::json!("bruno_token")),
+                    ("value".to_string(), serde_json::json!(REDACTED_SENTINEL)),
+                    ("scope".to_string(), serde_json::json!("orders")),
+                    ("secret".to_string(), serde_json::json!(true)),
+                    (
+                        "description".to_string(),
+                        serde_json::json!("Remote upsert preserved"),
+                    ),
+                ]
+                .into_iter()
+                .collect(),
+            )
+            .await,
+    )
+    .unwrap();
+    assert_eq!(remote_upsert["version"], 2, "{remote_upsert:?}");
+    assert_eq!(
+        state
+            .profiles
+            .get_variable_decrypted("prod", "orders", "bruno_token")
+            .unwrap()
+            .spec
+            .value
+            .to_display_string(),
+        "bruno_secret_999"
+    );
+
+    // Remote bulk_set_variables with batch items and invalid entry
+    let remote_bulk: Value = serde_json::from_str(
+        &remote
+            .handle_tool(
+                "bulk_set_variables",
+                &[
+                    ("env".to_string(), serde_json::json!("prod")),
+                    (
+                        "variables".to_string(),
+                        serde_json::json!([
+                            { "name": "httpie_base_url", "value": "https://api.prod.example.com" },
+                            { "name": "httpie_retries", "value": 3, "scope": "orders" },
+                            { "name": "invalid space name", "value": "x" }
+                        ]),
+                    ),
+                ]
+                .into_iter()
+                .collect(),
+            )
+            .await,
+    )
+    .unwrap();
+    assert_eq!(remote_bulk["total"], 3, "{remote_bulk:?}");
+    assert_eq!(remote_bulk["succeeded"], 2, "{remote_bulk:?}");
+    assert_eq!(remote_bulk["failed"], 1, "{remote_bulk:?}");
+
+    let remote_list: Value = serde_json::from_str(
+        &remote
+            .handle_tool(
+                "list_variables",
+                &HashMap::from([
+                    ("env".to_string(), serde_json::json!("prod")),
+                    ("scope".to_string(), serde_json::json!("orders")),
+                ]),
+            )
+            .await,
+    )
+    .unwrap();
+    assert_eq!(remote_list["count"], 2, "{remote_list:?}");
+
+    let remote_del: Value = serde_json::from_str(
+        &remote
+            .handle_tool(
+                "delete_variable",
+                &HashMap::from([
+                    ("env".to_string(), serde_json::json!("prod")),
+                    ("name".to_string(), serde_json::json!("httpie_retries")),
+                    ("scope".to_string(), serde_json::json!("orders")),
+                ]),
+            )
+            .await,
+    )
+    .unwrap();
+    assert_eq!(remote_del["deleted"], true, "{remote_del:?}");
+    assert!(
+        state
+            .profiles
+            .get_variable_masked(Some("prod"), Some("orders"), "httpie_retries")
+            .is_err()
+    );
+
+    srv_handle.stop(true).await;
+}

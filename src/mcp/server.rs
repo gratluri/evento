@@ -103,6 +103,26 @@ fn tool_delete_profile(
 ) -> Pin<Box<dyn Future<Output = CallToolResponse> + Send>> {
     dispatch_tool("delete_profile", req)
 }
+fn tool_list_variables(
+    req: CallToolRequest,
+) -> Pin<Box<dyn Future<Output = CallToolResponse> + Send>> {
+    dispatch_tool("list_variables", req)
+}
+fn tool_set_variable(
+    req: CallToolRequest,
+) -> Pin<Box<dyn Future<Output = CallToolResponse> + Send>> {
+    dispatch_tool("set_variable", req)
+}
+fn tool_bulk_set_variables(
+    req: CallToolRequest,
+) -> Pin<Box<dyn Future<Output = CallToolResponse> + Send>> {
+    dispatch_tool("bulk_set_variables", req)
+}
+fn tool_delete_variable(
+    req: CallToolRequest,
+) -> Pin<Box<dyn Future<Output = CallToolResponse> + Send>> {
+    dispatch_tool("delete_variable", req)
+}
 fn tool_validate_tls_profile(
     req: CallToolRequest,
 ) -> Pin<Box<dyn Future<Output = CallToolResponse> + Send>> {
@@ -278,6 +298,62 @@ impl McpBackend {
                 let force = args.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
                 let scope = args.get("scope").and_then(|v| v.as_str());
                 match self.delete_profile(env, kind, name, force, scope).await {
+                    Ok(val) => val.to_string(),
+                    Err(e) => json!({ "error": e.to_string() }).to_string(),
+                }
+            }
+            "list_variables" => {
+                let env = args.get("env").and_then(|v| v.as_str());
+                let scope = args.get("scope").and_then(|v| v.as_str());
+                match self.list_variables(env, scope).await {
+                    Ok(val) => val.to_string(),
+                    Err(e) => json!({ "error": e.to_string() }).to_string(),
+                }
+            }
+            "set_variable" => {
+                let env = args.get("env").and_then(|v| v.as_str());
+                let Some(name) = args.get("name").and_then(|v| v.as_str()) else {
+                    return json!({ "error": "Missing required 'name' argument." }).to_string();
+                };
+                let Some(value) = args.get("value").cloned() else {
+                    return json!({ "error": "Missing required 'value' argument." }).to_string();
+                };
+                let scope = args.get("scope").and_then(|v| v.as_str());
+                let secret = args
+                    .get("secret")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let description = args.get("description").and_then(|v| v.as_str());
+                match self
+                    .set_variable(env, name, value, scope, secret, description)
+                    .await
+                {
+                    Ok(val) => val.to_string(),
+                    Err(e) => json!({ "error": e.to_string() }).to_string(),
+                }
+            }
+            "bulk_set_variables" => {
+                let default_env = args.get("env").and_then(|v| v.as_str());
+                let default_scope = args.get("scope").and_then(|v| v.as_str());
+                let Some(items) = args.get("variables").and_then(|v| v.as_array()) else {
+                    return json!({ "error": "Missing required 'variables' array argument." })
+                        .to_string();
+                };
+                match self
+                    .bulk_set_variables(default_env, default_scope, items)
+                    .await
+                {
+                    Ok(val) => val.to_string(),
+                    Err(e) => json!({ "error": e.to_string() }).to_string(),
+                }
+            }
+            "delete_variable" => {
+                let env = args.get("env").and_then(|v| v.as_str());
+                let Some(name) = args.get("name").and_then(|v| v.as_str()) else {
+                    return json!({ "error": "Missing required 'name' argument." }).to_string();
+                };
+                let scope = args.get("scope").and_then(|v| v.as_str());
+                match self.delete_variable(env, name, scope).await {
                     Ok(val) => val.to_string(),
                     Err(e) => json!({ "error": e.to_string() }).to_string(),
                 }
@@ -1058,6 +1134,222 @@ impl McpBackend {
         }
     }
 
+    async fn list_variables(&self, env: Option<&str>, scope: Option<&str>) -> Result<Value> {
+        let mut res = self.list_profiles(env, Some("variables"), scope).await?;
+        let environments = res
+            .get("environments")
+            .cloned()
+            .unwrap_or_else(|| json!([]));
+        let variables = res
+            .as_object_mut()
+            .and_then(|obj| obj.remove("profiles"))
+            .unwrap_or_else(|| json!([]));
+        let count = variables.as_array().map_or(0, Vec::len);
+        Ok(json!({
+            "environments": environments,
+            "variables": variables,
+            "count": count
+        }))
+    }
+
+    async fn set_variable(
+        &self,
+        env: Option<&str>,
+        name: &str,
+        value: Value,
+        scope: Option<&str>,
+        secret: bool,
+        description: Option<&str>,
+    ) -> Result<Value> {
+        let clean_name = name.trim();
+        if clean_name.is_empty() {
+            anyhow::bail!("Variable 'name' cannot be empty");
+        }
+        let norm_scope = scope
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("*");
+        let mut payload = json!({
+            "value": value,
+            "scope": norm_scope,
+            "secret": secret,
+        });
+        if let Some(desc) = description.map(str::trim).filter(|s| !s.is_empty())
+            && let Some(obj) = payload.as_object_mut()
+        {
+            obj.insert("description".to_string(), json!(desc));
+        }
+
+        match self {
+            McpBackend::Embedded { profiles, .. } => {
+                let spec = parse_mcp_variable_profile(payload)?;
+                let view = profiles.upsert_variable(env, clean_name, spec)?;
+                let mut val = serde_json::to_value(view)?;
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("kind".to_string(), json!("variables"));
+                }
+                Ok(val)
+            }
+            McpBackend::Remote { server_url, client } => {
+                let env_name = env
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("default");
+                let base = server_url.trim_end_matches('/');
+                let encoded_env: String =
+                    url::form_urlencoded::byte_serialize(env_name.as_bytes()).collect();
+                let encoded_name: String =
+                    url::form_urlencoded::byte_serialize(clean_name.as_bytes()).collect();
+                let encoded_scope: String =
+                    url::form_urlencoded::byte_serialize(norm_scope.as_bytes()).collect();
+                let put_url = format!(
+                    "{base}/api/v1/environments/{encoded_env}/variables/{encoded_name}?scope={encoded_scope}"
+                );
+                let put_resp = client.put(&put_url).json(&payload).send().await?;
+                let resp = if put_resp.status() == reqwest::StatusCode::NOT_FOUND {
+                    let mut post_payload = payload.clone();
+                    if let Some(obj) = post_payload.as_object_mut() {
+                        obj.insert("name".to_string(), json!(clean_name));
+                    }
+                    let post_url = format!("{base}/api/v1/environments/{encoded_env}/variables");
+                    client.post(&post_url).json(&post_payload).send().await?
+                } else {
+                    put_resp
+                };
+                let status = resp.status();
+                let text = resp.text().await?;
+                if !status.is_success() {
+                    anyhow::bail!("HTTP {}: {}", status.as_u16(), text);
+                }
+                let mut val: Value = serde_json::from_str(&text)?;
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("kind".to_string(), json!("variables"));
+                }
+                Ok(val)
+            }
+        }
+    }
+
+    async fn bulk_set_variables(
+        &self,
+        default_env: Option<&str>,
+        default_scope: Option<&str>,
+        items: &[Value],
+    ) -> Result<Value> {
+        let fallback_env = default_env
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("default");
+        let fallback_scope = default_scope
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("*");
+
+        let mut results = Vec::new();
+        let mut errors = Vec::new();
+
+        for (index, item) in items.iter().enumerate() {
+            let Some(obj) = item.as_object() else {
+                errors.push(json!({
+                    "index": index,
+                    "name": "",
+                    "env": fallback_env,
+                    "scope": fallback_scope,
+                    "error": "Each item in 'variables' must be an object with 'name' and 'value'."
+                }));
+                continue;
+            };
+            let item_env = obj
+                .get("env")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(fallback_env);
+            let item_scope = obj
+                .get("scope")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(fallback_scope);
+            let Some(item_name) = obj
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                errors.push(json!({
+                    "index": index,
+                    "name": "",
+                    "env": item_env,
+                    "scope": item_scope,
+                    "error": "Variable item is missing a non-empty 'name' string."
+                }));
+                continue;
+            };
+            let Some(item_val) = obj.get("value").cloned() else {
+                errors.push(json!({
+                    "index": index,
+                    "name": item_name,
+                    "env": item_env,
+                    "scope": item_scope,
+                    "error": "Variable item is missing required 'value'."
+                }));
+                continue;
+            };
+            let secret = obj.get("secret").and_then(|v| v.as_bool()).unwrap_or(false);
+            let description = obj.get("description").and_then(|v| v.as_str());
+
+            match self
+                .set_variable(
+                    Some(item_env),
+                    item_name,
+                    item_val,
+                    Some(item_scope),
+                    secret,
+                    description,
+                )
+                .await
+            {
+                Ok(view) => results.push(view),
+                Err(e) => errors.push(json!({
+                    "index": index,
+                    "name": item_name,
+                    "env": item_env,
+                    "scope": item_scope,
+                    "error": e.to_string()
+                })),
+            }
+        }
+
+        Ok(json!({
+            "env": fallback_env,
+            "total": items.len(),
+            "succeeded": results.len(),
+            "failed": errors.len(),
+            "results": results,
+            "errors": errors
+        }))
+    }
+
+    async fn delete_variable(
+        &self,
+        env: Option<&str>,
+        name: &str,
+        scope: Option<&str>,
+    ) -> Result<Value> {
+        let mut res = self
+            .delete_profile(env, "variables", name, false, scope)
+            .await?;
+        let effective_scope = scope
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("*");
+        if let Some(obj) = res.as_object_mut() {
+            obj.insert("scope".to_string(), json!(effective_scope));
+        }
+        Ok(res)
+    }
+
     async fn validate_tls_profile(&self, config: Value) -> Result<Value> {
         match self {
             McpBackend::Embedded { .. } => {
@@ -1399,6 +1691,255 @@ scenario:
     payload.to_string()
 }
 
+type CoreToolHandler =
+    fn(CallToolRequest) -> Pin<Box<dyn Future<Output = CallToolResponse> + Send>>;
+
+/// Returns tool definitions and handlers for environment profiles (`auth`, `tls`, `connections`, `variables`)
+/// and dedicated environment/global variable operations (`list_variables`, `set_variable`, `bulk_set_variables`, `delete_variable`).
+pub fn profile_and_variable_tool_registrations() -> Vec<(Tool, CoreToolHandler)> {
+    let variable_value_schema = json!({
+        "description": "Typed variable value: scalar string/integer/number/boolean (e.g. 'https://api.dev.local', 4, 1.5, true) or tagged object {\"type\":\"string\"|\"integer\"|\"float\"|\"bool\",\"value\":...} (use tagged string for numeric IDs with leading zeros like '00123')."
+    });
+
+    let variable_item_schema = json!({
+        "type": "object",
+        "properties": {
+            "env": {
+                "type": "string",
+                "description": "Environment namespace (e.g. 'default', 'dev', 'stage', 'prod'). Falls back to top-level 'env' or 'default'."
+            },
+            "name": {
+                "type": "string",
+                "description": "Unique variable identifier (e.g. 'base_url', 'api_key', 'virtual_users'). Reference in DSL via '{{name}}' or '{{global.name}}'."
+            },
+            "value": variable_value_schema,
+            "scope": {
+                "type": "string",
+                "description": "Optional dotted namespace scope ('*' for environment-global, or test prefix like 'payments' or 'payments.checkout'). Defaults to top-level 'scope' or '*'."
+            },
+            "secret": {
+                "type": "boolean",
+                "description": "When true, encrypts the string value at rest (AES-256-GCM), masks API/MCP reads as '[REDACTED]', and scrubs values from persisted traces (default: false)."
+            },
+            "description": {
+                "type": "string",
+                "description": "Optional human-readable description for this variable."
+            }
+        },
+        "required": ["name", "value"]
+    });
+
+    vec![
+        (
+            Tool {
+                name: "list_profiles".to_string(),
+                description: Some(
+                    "List environment namespaces and secret-masked auth, TLS, connection, and global/environment variable profiles (use kind='variables' for variables, or use dedicated list_variables)."
+                        .to_string(),
+                ),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "env": { "type": "string", "description": "Optional environment filter (e.g. 'dev', 'stage', 'prod', 'default')." },
+                        "kind": { "type": "string", "enum": ["auth", "tls", "connections", "variables"], "description": "Optional profile kind filter ('variables' returns environment/global variables)." },
+                        "scope": { "type": "string", "description": "Optional variable scope filter when kind is 'variables' (e.g. '*', 'payments', 'payments.checkout')." }
+                    }
+                }),
+                annotations: None,
+            },
+            tool_list_profiles,
+        ),
+        (
+            Tool {
+                name: "create_profile".to_string(),
+                description: Some(
+                    "Create an auth, TLS, connection, or environment/global variable profile (`kind='variables'`) in an environment namespace. For environment variables (`set_variable` / `bulk_set_variables` are also available), set `config` to `{\"value\": <scalar or {\"type\":\"string\"|\"integer\"|\"float\"|\"bool\",\"value\":...}>, \"scope\": \"*\", \"secret\": false, \"description\": \"...\"}`."
+                        .to_string(),
+                ),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "env": { "type": "string", "description": "Environment namespace (e.g. 'dev', 'stage', 'prod'; defaults to 'default')." },
+                        "kind": { "type": "string", "enum": ["auth", "tls", "connections", "variables"], "description": "Profile category. Use 'variables' to store scoped environment/global variables referenced via {{var}} or {{global.var}}." },
+                        "name": { "type": "string", "description": "Unique profile or variable identifier." },
+                        "scope": { "type": "string", "description": "Optional dotted variable scope when kind is 'variables' ('*' for environment-global or prefix like 'payments.checkout'; defaults to '*')." },
+                        "config": {
+                            "type": "object",
+                            "description": "Configuration payload. For kind='auth': AuthProfile (`type`: 'bearer'|'basic'|'api_key'|'oauth2_client_credentials'|'token_endpoint'). For kind='tls': TlsProfile (`ca_cert`/`client_cert`/`client_key`). For kind='connections': ConnectionProfile (`protocol`, `base_url`/`endpoint`/`url`, `auth_profile`, `tls_profile`, `headers`). For kind='variables': `{\"value\": <scalar or {\"type\":...,\"value\":...}>, \"scope\": \"*\", \"secret\": false, \"description\": \"...\"}`.",
+                            "properties": {
+                                "value": { "description": "Required when kind='variables'. Scalar string/number/boolean or typed object {\"type\":\"string\"|\"integer\"|\"float\"|\"bool\",\"value\":...}." },
+                                "scope": { "type": "string", "description": "Variable scope when kind='variables' (defaults to '*')." },
+                                "secret": { "type": "boolean", "description": "When kind='variables', encrypts value at rest and redacts traces/reads." },
+                                "description": { "type": "string", "description": "Optional description for variable profiles." },
+                                "protocol": { "type": "string", "description": "Connection protocol when kind='connections' ('http'|'grpc'|'postgres'|'ldap'|'kafka'|'cassandra')." },
+                                "base_url": { "type": "string", "description": "Base HTTP URL when kind='connections'." },
+                                "type": { "type": "string", "description": "Auth scheme when kind='auth'." }
+                            }
+                        }
+                    },
+                    "required": ["kind", "name", "config"]
+                }),
+                annotations: None,
+            },
+            tool_create_profile,
+        ),
+        (
+            Tool {
+                name: "update_profile".to_string(),
+                description: Some(
+                    "Update an existing auth, TLS, connection, or environment/global variable profile (`kind='variables'`). Preserves existing secrets when omitted or set to '[REDACTED]'. For variables, `config` uses `{\"value\": ..., \"scope\": \"*\", \"secret\": false, \"description\": \"...\"}`."
+                        .to_string(),
+                ),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "env": { "type": "string", "description": "Environment namespace (defaults to 'default')." },
+                        "kind": { "type": "string", "enum": ["auth", "tls", "connections", "variables"], "description": "Profile category ('variables' for environment/global variables)." },
+                        "name": { "type": "string", "description": "Profile or variable identifier." },
+                        "scope": { "type": "string", "description": "Optional dotted variable scope when kind is 'variables' (defaults to '*')." },
+                        "config": {
+                            "type": "object",
+                            "description": "Updated profile configuration payload. For kind='variables': `{\"value\": <scalar or {\"type\":\"string\"|\"integer\"|\"float\"|\"bool\",\"value\":...}>, \"scope\": \"*\", \"secret\": false, \"description\": \"...\"}`."
+                        }
+                    },
+                    "required": ["kind", "name", "config"]
+                }),
+                annotations: None,
+            },
+            tool_update_profile,
+        ),
+        (
+            Tool {
+                name: "delete_profile".to_string(),
+                description: Some("Delete an auth, TLS, connection, or variable profile. Fails with conflict listing referencers unless force=true.".to_string()),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "env": { "type": "string", "description": "Environment namespace (defaults to 'default')." },
+                        "kind": { "type": "string", "enum": ["auth", "tls", "connections", "variables"] },
+                        "name": { "type": "string", "description": "Profile or variable name." },
+                        "scope": { "type": "string", "description": "Optional dotted variable scope when kind is 'variables' (defaults to '*')." },
+                        "force": { "type": "boolean", "description": "Force delete even if referenced by connections." }
+                    },
+                    "required": ["kind", "name"]
+                }),
+                annotations: None,
+            },
+            tool_delete_profile,
+        ),
+        (
+            Tool {
+                name: "list_variables".to_string(),
+                description: Some(
+                    "List scoped environment/global variables (`ProfileKind::Variables`) across environments with secret values masked as '[REDACTED]'."
+                        .to_string(),
+                ),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "env": { "type": "string", "description": "Optional environment filter (e.g. 'default', 'dev', 'stage', 'prod')." },
+                        "scope": { "type": "string", "description": "Optional dotted scope filter (e.g. '*', 'payments', 'payments.checkout')." }
+                    }
+                }),
+                annotations: None,
+            },
+            tool_list_variables,
+        ),
+        (
+            Tool {
+                name: "set_variable".to_string(),
+                description: Some(
+                    "Create or update (upsert) a scoped environment/global variable (`ProfileKind::Variables`) referenced via `{{name}}` or `{{global.name}}` in test plans, data_sources, connections, and auth profiles. Encrypts secret strings at rest and preserves existing secrets when updated with '[REDACTED]'."
+                        .to_string(),
+                ),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "env": { "type": "string", "description": "Environment namespace (e.g. 'default', 'dev', 'stage', 'prod'; defaults to 'default')." },
+                        "name": { "type": "string", "description": "Variable identifier (e.g. 'base_url', 'api_token', 'virtual_users')." },
+                        "value": variable_value_schema,
+                        "scope": { "type": "string", "description": "Dotted namespace scope ('*' for environment-global or prefix such as 'payments.checkout'; defaults to '*')." },
+                        "secret": { "type": "boolean", "description": "Encrypt string value at rest (AES-256-GCM), mask API reads as '[REDACTED]', and scrub from persisted traces (default: false)." },
+                        "description": { "type": "string", "description": "Optional description of this variable." }
+                    },
+                    "required": ["name", "value"]
+                }),
+                annotations: None,
+            },
+            tool_set_variable,
+        ),
+        (
+            Tool {
+                name: "bulk_set_variables".to_string(),
+                description: Some(
+                    "Create or update multiple scoped environment/global variables in one call (ideal when importing Postman, Bruno, or HTTPie environments). Continues past per-item validation errors and reports structured `results` and `errors`."
+                        .to_string(),
+                ),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "env": { "type": "string", "description": "Default environment namespace applied when an item omits `env` (defaults to 'default')." },
+                        "scope": { "type": "string", "description": "Default scope applied when an item omits `scope` (defaults to '*')." },
+                        "variables": {
+                            "type": "array",
+                            "minItems": 1,
+                            "description": "Ordered list of variable definitions to upsert.",
+                            "items": variable_item_schema
+                        }
+                    },
+                    "required": ["variables"]
+                }),
+                annotations: None,
+            },
+            tool_bulk_set_variables,
+        ),
+        (
+            Tool {
+                name: "delete_variable".to_string(),
+                description: Some(
+                    "Delete a scoped environment/global variable from `(env, scope, name)`."
+                        .to_string(),
+                ),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "env": { "type": "string", "description": "Environment namespace (defaults to 'default')." },
+                        "name": { "type": "string", "description": "Variable name to delete." },
+                        "scope": { "type": "string", "description": "Dotted scope of the variable (defaults to '*')." }
+                    },
+                    "required": ["name"]
+                }),
+                annotations: None,
+            },
+            tool_delete_variable,
+        ),
+        (
+            Tool {
+                name: "validate_tls_profile".to_string(),
+                description: Some("Validate a TLS/mTLS profile (PEM parsing, private-key-to-cert cryptographic verification, and X.509 subject/expiry inspection).".to_string()),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "config": { "type": "object", "description": "TlsProfile configuration payload." }
+                    },
+                    "required": ["config"]
+                }),
+                annotations: None,
+            },
+            tool_validate_tls_profile,
+        ),
+    ]
+}
+
+/// Returns MCP tool metadata definitions for environment profiles and dedicated variable tools.
+#[must_use]
+pub fn profile_and_variable_tool_definitions() -> Vec<Tool> {
+    profile_and_variable_tool_registrations()
+        .into_iter()
+        .map(|(tool, _)| tool)
+        .collect()
+}
+
 pub struct McpServer {
     transport: McpTransport,
     backend: Arc<McpBackend>,
@@ -1551,90 +2092,6 @@ impl McpServer {
             annotations: None,
         };
 
-        let list_profiles_tool = Tool {
-            name: "list_profiles".to_string(),
-            description: Some(
-                "List environment namespaces and secret-masked auth, TLS, connection, and variable profiles."
-                    .to_string(),
-            ),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "env": { "type": "string", "description": "Optional environment filter (e.g. 'dev', 'stage', 'default')." },
-                    "kind": { "type": "string", "enum": ["auth", "tls", "connections", "variables"], "description": "Optional profile kind filter." },
-                    "scope": { "type": "string", "description": "Optional variable scope filter when kind is 'variables' (e.g. '*', 'payments')." }
-                }
-            }),
-            annotations: None,
-        };
-
-        let create_profile_tool = Tool {
-            name: "create_profile".to_string(),
-            description: Some(
-                "Create an auth, TLS, connection, or variable profile in an environment namespace."
-                    .to_string(),
-            ),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "env": { "type": "string", "description": "Environment namespace (defaults to 'default')." },
-                    "kind": { "type": "string", "enum": ["auth", "tls", "connections", "variables"] },
-                    "name": { "type": "string", "description": "Unique profile or variable name." },
-                    "scope": { "type": "string", "description": "Optional dotted variable scope when kind is 'variables' (defaults to '*')." },
-                    "config": { "type": "object", "description": "Profile configuration payload." }
-                },
-                "required": ["kind", "name", "config"]
-            }),
-            annotations: None,
-        };
-
-        let update_profile_tool = Tool {
-            name: "update_profile".to_string(),
-            description: Some("Update an existing auth, TLS, connection, or variable profile (preserves existing secrets when omitted or '[REDACTED]').".to_string()),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "env": { "type": "string", "description": "Environment namespace (defaults to 'default')." },
-                    "kind": { "type": "string", "enum": ["auth", "tls", "connections", "variables"] },
-                    "name": { "type": "string", "description": "Profile or variable name." },
-                    "scope": { "type": "string", "description": "Optional dotted variable scope when kind is 'variables' (defaults to '*')." },
-                    "config": { "type": "object", "description": "Updated profile configuration payload." }
-                },
-                "required": ["kind", "name", "config"]
-            }),
-            annotations: None,
-        };
-
-        let delete_profile_tool = Tool {
-            name: "delete_profile".to_string(),
-            description: Some("Delete an auth, TLS, connection, or variable profile. Fails with conflict listing referencers unless force=true.".to_string()),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "env": { "type": "string", "description": "Environment namespace (defaults to 'default')." },
-                    "kind": { "type": "string", "enum": ["auth", "tls", "connections", "variables"] },
-                    "name": { "type": "string", "description": "Profile or variable name." },
-                    "scope": { "type": "string", "description": "Optional dotted variable scope when kind is 'variables' (defaults to '*')." },
-                    "force": { "type": "boolean", "description": "Force delete even if referenced by connections." }
-                },
-                "required": ["kind", "name"]
-            }),
-            annotations: None,
-        };
-
-        let validate_tls_profile_tool = Tool {
-            name: "validate_tls_profile".to_string(),
-            description: Some("Validate a TLS/mTLS profile (PEM parsing, private-key-to-cert cryptographic verification, and X.509 subject/expiry inspection).".to_string()),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "config": { "type": "object", "description": "TlsProfile configuration payload." }
-                },
-                "required": ["config"]
-            }),
-            annotations: None,
-        };
-
         *backend_slot().write().await = Some(self.backend.clone());
 
         let mut builder = Server::builder(
@@ -1654,12 +2111,10 @@ impl McpServer {
         .register_tool(run_test_tool, tool_run_test)
         .register_tool(get_run_results_tool, tool_get_run_results)
         .register_tool(list_runs_tool, tool_list_runs)
-        .register_tool(cancel_run_tool, tool_cancel_run)
-        .register_tool(list_profiles_tool, tool_list_profiles)
-        .register_tool(create_profile_tool, tool_create_profile)
-        .register_tool(update_profile_tool, tool_update_profile)
-        .register_tool(delete_profile_tool, tool_delete_profile)
-        .register_tool(validate_tls_profile_tool, tool_validate_tls_profile);
+        .register_tool(cancel_run_tool, tool_cancel_run);
+        for (tool, handler) in profile_and_variable_tool_registrations() {
+            builder = builder.register_tool(tool, handler);
+        }
         for (tool, handler) in crate::mcp::testcases::testcase_tool_registrations() {
             builder = builder.register_tool(tool, handler);
         }

@@ -107,3 +107,11 @@ See [`05_secret_variables_redaction_and_audit_snapshot.yaml`](../../cookbook/rec
 | **Pre-Run Type Safety** | Supplying a string variable (`"fast"`) to numeric/boolean `config` fields (`virtual_users`, `strict_variables`, `port`) fails pre-run deserialization loudly. | [`08_global_var_type_mismatch.yaml`](../../cookbook/negative_fixtures/08_global_var_type_mismatch.yaml) |
 | **Strict Unresolved Checks** | With `strict_variables: true`, unresolved `{{missing}}` placeholders in `config`, `data_sources`, `connections`, or `scenario` fail pre-dispatch without sending literals on the wire. | [`09_global_var_strict_missing.yaml`](../../cookbook/negative_fixtures/09_global_var_strict_missing.yaml) |
 | **Avoid Overusing `*` Scope** | Reserve `*` for truly universal settings (`api_host`, `region`). Put team/service keys under dotted scopes like `payments` or `payments.checkout` to prevent cross-team collisions. | Architectural convention |
+
+### MCP Tools for Environment & Scoped Variables
+
+AI clients and automation scripts can manage variables directly via dedicated MCP tools (or via `list_profiles`/`create_profile`/`update_profile`/`delete_profile` with `kind: "variables"`):
+- `list_variables`: list secret-masked variables with optional `env` and `scope` filters.
+- `set_variable`: idempotently create or update (`upsert`) a single variable (`name`, `value`, `env`, `scope`, `secret`, `description`).
+- `bulk_set_variables`: batch upsert an ordered array of variables (ideal for exporting Postman, Bruno, or HTTPie environments), reporting per-item `results` and `errors`.
+- `delete_variable`: delete a variable from `(env, scope, name)`.

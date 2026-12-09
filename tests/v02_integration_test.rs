@@ -4,25 +4,23 @@ use evento::engine::compiler::Compiler;
 use evento::engine::config::StorageConfig;
 use evento::engine::manager::RunManager;
 use evento::engine::state::{ContextChange, RunState, StepResult, StepStatus};
-use evento::engine::storage::postgres_store::PostgresStore;
-use evento::engine::storage::sled_store::SledStore;
+use evento::engine::storage::SqlStore;
 use evento::mcp::server::McpBackend;
 use serde_json::{Map, Value};
 use std::sync::Arc;
 use tempfile::tempdir;
-use tokio::sync::RwLock;
 
-fn make_temp_store() -> (Arc<SledStore>, tempfile::TempDir) {
+fn make_temp_store() -> (Arc<SqlStore>, tempfile::TempDir) {
     let temp = tempdir().unwrap();
     let cfg = StorageConfig {
         data_dir: temp.path().to_path_buf(),
         ..Default::default()
     };
-    let sled = Arc::new(SledStore::new(&cfg).unwrap());
-    (sled, temp)
+    let store = Arc::new(SqlStore::new(&cfg).unwrap());
+    (store, temp)
 }
 
-async fn execute_yaml(yaml: &str, store: Arc<SledStore>) -> (String, RunState, Vec<StepResult>) {
+async fn execute_yaml(yaml: &str, store: Arc<SqlStore>) -> (String, RunState, Vec<StepResult>) {
     let plan = TestPlan::from_yaml_str(yaml).unwrap();
     let exec = Compiler::compile(&plan).unwrap();
     let run_id = exec.run_id.clone();
@@ -262,8 +260,7 @@ async fn test_mcp_backend_full_agent_workflow() {
         testcases: Arc::new(evento::testcases::store::SledTestCaseStore::new(
             store.clone(),
         )),
-        sled: store,
-        postgres: Arc::new(RwLock::new(None)),
+        store,
         limiter: Arc::new(RunLimiter::new(4, 50)),
         prometheus: None,
     };
@@ -372,21 +369,27 @@ async fn test_mcp_backend_full_agent_workflow() {
 }
 
 #[tokio::test]
-async fn test_offline_postgres_degrades_gracefully_to_sled() {
+async fn test_unreachable_database_url_fails_loudly_and_sqlite_default_works() {
     let temp = tempdir().unwrap();
-    let cfg = StorageConfig {
+    let bad_cfg = StorageConfig {
         data_dir: temp.path().to_path_buf(),
-        postgres_url: Some("postgres://user:pass@127.0.0.1:59999/evento_db".to_string()),
+        database_url: Some("postgres://user:pass@127.0.0.1:59999/evento_db".to_string()),
         ..Default::default()
     };
 
-    let pg_result = PostgresStore::new(&cfg).await;
-    assert!(pg_result.is_err());
+    assert!(SqlStore::connect(&bad_cfg).await.is_err());
+    assert!(SqlStore::new(&bad_cfg).is_err());
 
-    let sled = Arc::new(SledStore::new(&cfg).unwrap());
+    let sqlite_cfg = StorageConfig {
+        data_dir: temp.path().to_path_buf(),
+        ..Default::default()
+    };
+    let store = Arc::new(SqlStore::new(&sqlite_cfg).unwrap());
+    assert!(sqlite_cfg.sqlite_path().exists());
+
     let plan = TestPlan::from_yaml_str(
         r#"
-test: resilience.sled_fallback
+test: resilience.sqlite_default
 scenario:
   - name: check_mock
     protocol: https
@@ -399,11 +402,12 @@ scenario:
     .unwrap();
     let exec = Compiler::compile(&plan).unwrap();
     let run_id = exec.run_id.clone();
-    sled.store_run(&run_id, &serde_json::to_string(&exec).unwrap())
+    store
+        .store_run(&run_id, &serde_json::to_string(&exec).unwrap())
         .unwrap();
-    let manager = RunManager::with_postgres(exec, sled.clone(), None);
+    let manager = RunManager::new(exec, store.clone());
     manager.execute().await.unwrap();
-    let state = sled.get_run_state(&run_id).unwrap().unwrap();
+    let state = store.get_run_state(&run_id).unwrap().unwrap();
     assert!(state.contains("Completed"));
 }
 
@@ -575,8 +579,10 @@ scenario:
 
 #[tokio::test]
 async fn test_trace_mode_failures_only_and_off() {
+    use evento::metrics::RunSummary;
+
     let (store, _tmp) = make_temp_store();
-    // Automatic default for virtual_users: 6 -> failures_only
+    // Automatic default for virtual_users: 6 -> failures_only (0 passing rows, capped failures)
     let yaml_auto_high_vu = r#"
 test: trace.auto_failures_only
 config:
@@ -600,15 +606,30 @@ scenario:
         body:
           err: "boom"
 "#;
-    let (_run_id, _state, results) = execute_yaml(yaml_auto_high_vu, store.clone()).await;
-    let passed = results.iter().find(|r| r.step_name == "pass_step").unwrap();
-    let failed = results.iter().find(|r| r.step_name == "fail_step").unwrap();
-    assert!(passed.request.is_none());
-    assert!(passed.response.is_none());
-    assert!(failed.request.is_some());
-    assert!(failed.response.is_some());
+    let (run_id, _state, results) = execute_yaml(yaml_auto_high_vu, store.clone()).await;
+    assert!(
+        results.iter().all(|r| r.step_name == "fail_step"),
+        "failures_only must not persist passing steps"
+    );
+    assert_eq!(
+        results.len(),
+        5,
+        "failures_only should cap identical failure samples at 5"
+    );
+    assert!(
+        results
+            .iter()
+            .all(|r| r.request.is_some() && r.response.is_some())
+    );
+    let summary: RunSummary =
+        serde_json::from_str(&store.get_run_summary(&run_id).unwrap().unwrap()).unwrap();
+    assert_eq!(summary.total_steps, 12);
+    assert_eq!(summary.passed_steps, 6);
+    assert_eq!(summary.failed_steps, 6);
+    assert_eq!(summary.vu_stats.len(), 6);
+    assert!(!summary.step_traces_truncated);
 
-    // Explicit trace_mode: off omits request and response on both passing and failing steps
+    // Explicit trace_mode: off stores zero StepResult rows while keeping full RunSummary
     let yaml_off = r#"
 test: trace.off
 config:
@@ -629,12 +650,151 @@ scenario:
       response:
         status: 500
 "#;
-    let (_run_id2, _state2, results_off) = execute_yaml(yaml_off, store).await;
+    let (run_id2, _state2, results_off) = execute_yaml(yaml_off, store.clone()).await;
     assert!(
-        results_off
-            .iter()
-            .all(|r| r.request.is_none() && r.response.is_none())
+        results_off.is_empty(),
+        "trace_mode: off must store zero StepResult rows"
     );
+    let summary_off: RunSummary =
+        serde_json::from_str(&store.get_run_summary(&run_id2).unwrap().unwrap()).unwrap();
+    assert_eq!(summary_off.total_steps, 2);
+    assert_eq!(summary_off.passed_steps, 1);
+    assert_eq!(summary_off.failed_steps, 1);
+    assert!(!summary_off.step_traces_truncated);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_streaming_collector_trace_cap_truncation_and_cancellation() {
+    use evento::engine::state::RunOperationalStats;
+    use evento::metrics::RunSummary;
+
+    let (store, _tmp) = make_temp_store();
+
+    // 1. trace_mode: full with max_stored_traces(5) running 12 steps truncates loudly
+    let full_cap_yaml = r#"
+test: collector.full_cap
+config:
+  mock_strategy: required
+  virtual_users: 1
+  trace_mode: full
+scenario:
+  - name: ping_loop
+    loop:
+      count: 12
+    do:
+      name: ping_step
+      protocol: https
+      endpoint: /ping
+      mock:
+        behavior:
+          latency: "5ms"
+        response:
+          status: 200
+          body:
+            ok: true
+"#;
+    let plan = TestPlan::from_yaml_str(full_cap_yaml).unwrap();
+    let exec_plan = Compiler::compile(&plan).unwrap();
+    let run_id = exec_plan.run_id.clone();
+    store
+        .store_run(&run_id, &serde_json::to_string(&exec_plan).unwrap())
+        .unwrap();
+    RunManager::new(exec_plan, store.clone())
+        .with_max_stored_traces(5)
+        .execute()
+        .await
+        .unwrap();
+
+    let stored_rows = store.get_run_results(&run_id).unwrap();
+    assert_eq!(stored_rows.len(), 5);
+    let meta: RunOperationalStats =
+        serde_json::from_str(&store.get_run_meta(&run_id).unwrap().unwrap()).unwrap();
+    assert!(meta.step_traces_truncated);
+    let summary: RunSummary =
+        serde_json::from_str(&store.get_run_summary(&run_id).unwrap().unwrap()).unwrap();
+    assert!(summary.step_traces_truncated);
+    assert_eq!(summary.total_steps, 12);
+    assert_eq!(summary.passed_steps, 12);
+    assert!(summary.p95_latency_ms >= summary.p50_latency_ms);
+
+    // 2. failures_only with 8 identical VU failures stores 5 rows without setting truncated
+    let fail_cap_yaml = r#"
+test: collector.fail_cap
+config:
+  mock_strategy: required
+  virtual_users: 8
+  trace_mode: failures_only
+scenario:
+  - name: bad_step
+    protocol: https
+    endpoint: /err
+    mock:
+      response:
+        status: 500
+        body:
+          err: "same_error"
+"#;
+    let (fail_run_id, _fail_state, fail_results) = execute_yaml(fail_cap_yaml, store.clone()).await;
+    assert_eq!(fail_results.len(), 5);
+    let fail_summary: RunSummary =
+        serde_json::from_str(&store.get_run_summary(&fail_run_id).unwrap().unwrap()).unwrap();
+    assert_eq!(fail_summary.total_steps, 8);
+    assert_eq!(fail_summary.failed_steps, 8);
+    assert!(!fail_summary.step_traces_truncated);
+
+    // 3. CancellationToken cancels an active duration run promptly
+    let cancel_yaml = r#"
+test: collector.cancel_token
+config:
+  mock_strategy: required
+  virtual_users: 2
+  duration: 10s
+  timeout: 15s
+scenario:
+  - name: heartbeat_step
+    protocol: https
+    endpoint: /hb
+    mock:
+      behavior:
+        latency: "25ms"
+      response:
+        status: 200
+"#;
+    let cancel_plan = TestPlan::from_yaml_str(cancel_yaml).unwrap();
+    let cancel_exec = Compiler::compile(&cancel_plan).unwrap();
+    let cancel_run_id = cancel_exec.run_id.clone();
+    store
+        .store_run(
+            &cancel_run_id,
+            &serde_json::to_string(&cancel_exec).unwrap(),
+        )
+        .unwrap();
+    let store_cancel = store.clone();
+    let cancel_id_task = cancel_run_id.clone();
+    let mgr_handle = tokio::spawn(async move {
+        RunManager::new(cancel_exec, store_cancel)
+            .execute()
+            .await
+            .unwrap();
+    });
+
+    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+    store
+        .set_run_state(
+            &cancel_run_id,
+            &serde_json::to_string(&RunState::Cancelled).unwrap(),
+        )
+        .unwrap();
+
+    let start = std::time::Instant::now();
+    mgr_handle.await.unwrap();
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(2),
+        "expected CancellationToken to stop duration run promptly"
+    );
+    let raw_state = store.get_run_state(&cancel_id_task).unwrap().unwrap();
+    let final_state: RunState = serde_json::from_str(&raw_state).unwrap();
+    assert_eq!(final_state, RunState::Cancelled);
 }
 
 #[tokio::test]
@@ -3274,6 +3434,7 @@ config:
   mock_strategy: required
   virtual_users: 2
   duration: 300ms
+  trace_mode: full
 scenario:
   - name: ping
     protocol: https
@@ -3318,6 +3479,7 @@ config:
   virtual_users: 1
   duration: 180ms
   step_timeout: 10s
+  trace_mode: full
 scenario:
   - name: fast_step
     protocol: https
@@ -3785,12 +3947,11 @@ scenario:
     // MCP run_test must reject unknown schema keys before launching a run
     let (store, _tmp) = make_temp_store();
     let backend = McpBackend::Embedded {
-        sled: store.clone(),
+        store: store.clone(),
         profiles: Arc::new(evento::profiles::SledProfileStore::new(store.clone()).unwrap()),
         testcases: Arc::new(evento::testcases::store::SledTestCaseStore::new(
             store.clone(),
         )),
-        postgres: Arc::new(RwLock::new(None)),
         limiter: Arc::new(RunLimiter::new(10, 100)),
         prometheus: None,
     };
@@ -3859,10 +4020,9 @@ scenario:
     .unwrap();
     ch11_overlay.seed_into_store(&ch11_profiles).unwrap();
     let ch11_backend = McpBackend::Embedded {
-        sled: ch11_store.clone(),
+        store: ch11_store.clone(),
         profiles: ch11_profiles,
         testcases: Arc::new(evento::testcases::store::SledTestCaseStore::new(ch11_store)),
-        postgres: Arc::new(RwLock::new(None)),
         limiter: Arc::new(RunLimiter::new(10, 100)),
         prometheus: None,
     };
@@ -4957,8 +5117,7 @@ scenario:
         testcases: Arc::new(evento::testcases::store::SledTestCaseStore::new(
             store_mcp.clone(),
         )),
-        sled: store_mcp,
-        postgres: Arc::new(RwLock::new(None)),
+        store: store_mcp,
         limiter: Arc::new(RunLimiter::new(10, 100)),
         prometheus: None,
     };

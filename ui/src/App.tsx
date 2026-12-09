@@ -10,6 +10,7 @@ import type {
   SystemStatus,
 } from '@/api/types';
 import { AppShell, type ActiveTab } from '@/components/AppShell';
+import { ClusterPage } from '@/pages/ClusterPage';
 import { DashboardPage } from '@/pages/DashboardPage';
 import { ProfilesPage } from '@/pages/ProfilesPage';
 import { RunsPage } from '@/pages/RunsPage';
@@ -22,6 +23,9 @@ interface RouteState {
 
 function parseLocationRoute(): RouteState {
   const path = window.location.pathname;
+  if (path === '/cluster') {
+    return { tab: 'cluster', runId: null };
+  }
   if (path === '/profiles') {
     return { tab: 'profiles', runId: null };
   }
@@ -40,6 +44,7 @@ function parseLocationRoute(): RouteState {
 
 function buildRoutePath(tab: ActiveTab, runId: string | null): string {
   if (tab === 'dashboard') return '/';
+  if (tab === 'cluster') return '/cluster';
   if (tab === 'testcases') return '/testcases';
   if (tab === 'profiles') return '/profiles';
   if (runId) return `/runs/${encodeURIComponent(runId)}`;
@@ -224,6 +229,12 @@ export function App() {
           recentRuns={runs}
           onInspectRun={handleInspectRunFromDashboard}
           onViewAllRuns={() => handleSelectTab('runs')}
+          onOpenCluster={() => handleSelectTab('cluster')}
+        />
+      ) : activeTab === 'cluster' ? (
+        <ClusterPage
+          autoRefresh={autoRefresh}
+          onInspectRun={handleInspectRunFromDashboard}
         />
       ) : activeTab === 'testcases' ? (
         <TestCasesPage onInspectRun={handleInspectRunFromDashboard} />

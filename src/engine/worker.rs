@@ -16,39 +16,129 @@ use crate::engine::state::{
     ExecutionPlan, ExecutionTask, StepRequestTrace, StepResponseTrace, StepResult, StepStatus,
     TrackedMetricSample, ValidationResult,
 };
-use crate::engine::storage::sled_store::SledStore;
+use crate::engine::storage::sql_store::SqlStore;
 use crate::engine::validate_expr::{is_boolean_metric_expr, rule_mentions_response_status};
+use crate::metrics::StepTelemetryCollector;
 use crate::profiles::ResolvedVariables;
 use anyhow::{Result, anyhow};
 use chrono::Utc;
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex};
 use tokio::task::JoinSet;
 use tokio::time::{Duration, sleep};
+use tokio_util::sync::CancellationToken;
+
+/// Default bounded trace ring-buffer size (`50 MiB`) held on each remote worker before dropping oldest entries.
+pub const DEFAULT_WORKER_TRACE_BUFFER_BYTES: usize = 50 * 1024 * 1024;
+
+#[derive(Default)]
+struct TraceBufferInner {
+    items: VecDeque<(String, StepResult, usize)>,
+    current_bytes: usize,
+    dropped_count: u64,
+}
+
+/// Bounded FIFO in-memory trace buffer used by stateless workers before flushing over gRPC.
+pub struct BoundedTraceBuffer {
+    inner: Mutex<TraceBufferInner>,
+    max_bytes: usize,
+}
+
+impl BoundedTraceBuffer {
+    #[must_use]
+    pub fn new(max_bytes: usize) -> Self {
+        Self {
+            inner: Mutex::new(TraceBufferInner::default()),
+            max_bytes: max_bytes.max(1024),
+        }
+    }
+
+    pub fn push(&self, trace_key: String, result: StepResult) {
+        let est_bytes = trace_key
+            .len()
+            .saturating_add(result.task_id.len())
+            .saturating_add(result.step_name.len())
+            .saturating_add(256);
+        if est_bytes > self.max_bytes {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.dropped_count = guard.dropped_count.saturating_add(1);
+            return;
+        }
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        while guard.current_bytes.saturating_add(est_bytes) > self.max_bytes {
+            if let Some((_, _, old_bytes)) = guard.items.pop_front() {
+                guard.current_bytes = guard.current_bytes.saturating_sub(old_bytes);
+                guard.dropped_count = guard.dropped_count.saturating_add(1);
+            } else {
+                break;
+            }
+        }
+        guard.current_bytes = guard.current_bytes.saturating_add(est_bytes);
+        guard.items.push_back((trace_key, result, est_bytes));
+    }
+
+    pub fn drain_batch(&self, max_items: usize) -> Vec<(String, StepResult)> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let count = max_items.min(guard.items.len());
+        let mut out = Vec::with_capacity(count);
+        for _ in 0..count {
+            if let Some((k, r, bytes)) = guard.items.pop_front() {
+                guard.current_bytes = guard.current_bytes.saturating_sub(bytes);
+                out.push((k, r));
+            }
+        }
+        out
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .items
+            .len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[must_use]
+    pub fn dropped_count(&self) -> u64 {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .dropped_count
+    }
+}
 
 pub struct VuWorker {
     pub vu_id: u32,
     pub iteration: u64,
     pub run_deadline: Option<tokio::time::Instant>,
     pub plan: Arc<ExecutionPlan>,
-    pub store: Arc<SledStore>,
+    pub store: Option<Arc<SqlStore>>,
+    pub trace_sink: Option<Arc<BoundedTraceBuffer>>,
     pub data_sources: Option<Arc<DataSourceRegistry>>,
     pub pool_manager: Option<Arc<PoolManager>>,
     pub resolved_variables: Option<Arc<ResolvedVariables>>,
     pub prometheus: Option<Arc<crate::admin::metrics::PrometheusMetrics>>,
+    pub collector: Option<Arc<StepTelemetryCollector>>,
+    pub cancellation: CancellationToken,
     pub async_tasks: HashMap<String, tokio::task::JoinHandle<()>>,
     pub mock_call_counts: HashMap<String, usize>,
 }
 
 impl VuWorker {
-    pub fn new(vu_id: u32, plan: Arc<ExecutionPlan>, store: Arc<SledStore>) -> Self {
+    pub fn new(vu_id: u32, plan: Arc<ExecutionPlan>, store: Arc<SqlStore>) -> Self {
         Self::with_deadline(vu_id, plan, store, None)
     }
 
     pub fn with_deadline(
         vu_id: u32,
         plan: Arc<ExecutionPlan>,
-        store: Arc<SledStore>,
+        store: Arc<SqlStore>,
         run_deadline: Option<tokio::time::Instant>,
     ) -> Self {
         Self {
@@ -56,11 +146,41 @@ impl VuWorker {
             iteration: 0,
             run_deadline,
             plan,
-            store,
+            store: Some(store),
+            trace_sink: None,
             data_sources: None,
             pool_manager: None,
             resolved_variables: None,
             prometheus: None,
+            collector: None,
+            cancellation: CancellationToken::new(),
+            async_tasks: HashMap::new(),
+            mock_call_counts: HashMap::new(),
+        }
+    }
+
+    /// Creates a DB-free VU worker reporting bounded traces into [`BoundedTraceBuffer`].
+    #[must_use]
+    pub fn new_stateless(
+        vu_id: u32,
+        plan: Arc<ExecutionPlan>,
+        run_deadline: Option<tokio::time::Instant>,
+        collector: Arc<StepTelemetryCollector>,
+        trace_sink: Arc<BoundedTraceBuffer>,
+    ) -> Self {
+        Self {
+            vu_id,
+            iteration: 0,
+            run_deadline,
+            plan,
+            store: None,
+            trace_sink: Some(trace_sink),
+            data_sources: None,
+            pool_manager: None,
+            resolved_variables: None,
+            prometheus: None,
+            collector: Some(collector),
+            cancellation: CancellationToken::new(),
             async_tasks: HashMap::new(),
             mock_call_counts: HashMap::new(),
         }
@@ -98,6 +218,68 @@ impl VuWorker {
     ) -> Self {
         self.prometheus = prometheus;
         self
+    }
+
+    /// Attaches the streaming [`StepTelemetryCollector`] for bounded trace capture and HDR histograms.
+    #[must_use]
+    pub fn with_collector(mut self, collector: Option<Arc<StepTelemetryCollector>>) -> Self {
+        self.collector = collector;
+        self
+    }
+
+    /// Attaches a [`CancellationToken`] for zero-I/O cancellation checks during execution.
+    #[must_use]
+    pub fn with_cancellation(mut self, cancellation: CancellationToken) -> Self {
+        self.cancellation = cancellation;
+        self
+    }
+
+    fn clone_for_subtask(&self) -> Self {
+        Self {
+            vu_id: self.vu_id,
+            iteration: self.iteration,
+            run_deadline: self.run_deadline,
+            plan: self.plan.clone(),
+            store: self.store.clone(),
+            trace_sink: self.trace_sink.clone(),
+            data_sources: self.data_sources.clone(),
+            pool_manager: self.pool_manager.clone(),
+            resolved_variables: self.resolved_variables.clone(),
+            prometheus: self.prometheus.clone(),
+            collector: self.collector.clone(),
+            cancellation: self.cancellation.clone(),
+            async_tasks: HashMap::new(),
+            mock_call_counts: HashMap::new(),
+        }
+    }
+
+    fn store_step_result(&self, protocol: &str, key: &str, result: StepResult) -> Result<()> {
+        if let Some(collector) = &self.collector {
+            if let Some(to_store) = collector.record_step(protocol, result) {
+                if let Some(sink) = &self.trace_sink {
+                    sink.push(format!("vu:{}:{}", self.vu_id, key), to_store);
+                } else if let Some(store) = &self.store {
+                    store.set_vu_context(
+                        &self.plan.run_id,
+                        self.vu_id,
+                        key,
+                        &serde_json::to_string(&to_store)?,
+                    )?;
+                }
+            }
+            return Ok(());
+        }
+        if let Some(sink) = &self.trace_sink {
+            sink.push(format!("vu:{}:{}", self.vu_id, key), result);
+        } else if let Some(store) = &self.store {
+            store.set_vu_context(
+                &self.plan.run_id,
+                self.vu_id,
+                key,
+                &serde_json::to_string(&result)?,
+            )?;
+        }
+        Ok(())
     }
 
     /// Records live step count and duration into Prometheus using static bounded labels.
@@ -165,20 +347,21 @@ impl VuWorker {
         };
         self.observe_step_metric(task, None, &status, 0);
         let key = self.result_storage_key(&task.task_id, 1);
-        self.store.set_vu_context(
-            &self.plan.run_id,
-            self.vu_id,
-            &key,
-            &serde_json::to_string(&result)?,
-        )?;
+        let protocol = infer_step_protocol(task, None);
+        self.store_step_result(protocol, &key, result)?;
         Ok(status)
     }
 
     fn is_cancelled(&self) -> bool {
+        if self.cancellation.is_cancelled() {
+            return true;
+        }
+        if self.collector.is_some() || self.trace_sink.is_some() {
+            return false;
+        }
         self.store
-            .get_run_state(&self.plan.run_id)
-            .ok()
-            .flatten()
+            .as_ref()
+            .and_then(|s| s.get_run_state(&self.plan.run_id).ok().flatten())
             .is_some_and(|s| s.contains("Cancelled"))
     }
 
@@ -328,13 +511,7 @@ impl VuWorker {
                 // Handle async execution (fire-and-forget)
                 if task.step_definition.r#async.unwrap_or(false) {
                     let mut ctx_clone = context.clone();
-                    let mut worker_clone =
-                        VuWorker::new(self.vu_id, self.plan.clone(), self.store.clone())
-                            .with_data_sources(self.data_sources.clone())
-                            .with_pool_manager(self.pool_manager.clone())
-                            .with_resolved_variables(self.resolved_variables.clone())
-                            .with_prometheus(self.prometheus.clone());
-                    worker_clone.iteration = self.iteration;
+                    let mut worker_clone = self.clone_for_subtask();
 
                     let handle = tokio::spawn(async move {
                         let _ = worker_clone.execute_task(&task, &mut ctx_clone).await;
@@ -404,11 +581,20 @@ impl VuWorker {
 
             if cancelled || deadline_hit {
                 self.abort_async_tasks();
+                if let Some(collector) = &self.collector {
+                    collector.flush_vu_iteration(self.vu_id);
+                }
                 break;
             }
 
             if self.drain_async_tasks().await {
+                if let Some(collector) = &self.collector {
+                    collector.flush_vu_iteration(self.vu_id);
+                }
                 break;
+            }
+            if let Some(collector) = &self.collector {
+                collector.flush_vu_iteration(self.vu_id);
             }
             completed_iterations += 1;
 
@@ -576,7 +762,7 @@ impl VuWorker {
         let loop_start_time = std::time::Instant::now();
         // Buffer attempt results until the retry loop completes so a run_deadline cancellation
         // mid-retry never leaves an orphaned failed attempt 1 miscounted as unrecovered.
-        let mut pending_results: Vec<(String, String)> = Vec::new();
+        let mut pending_results: Vec<(String, String, StepResult)> = Vec::new();
 
         loop {
             if attempt > max_attempts && within_duration.is_none() {
@@ -638,9 +824,9 @@ impl VuWorker {
                 context_after,
             };
 
-            let result_json = serde_json::to_string(&result)?;
             let key = self.result_storage_key(&task.task_id, attempt);
-            pending_results.push((key, result_json));
+            let protocol = infer_step_protocol(task, request_protocol.as_deref()).to_string();
+            pending_results.push((key, protocol, result));
 
             final_status = status.clone();
 
@@ -678,9 +864,8 @@ impl VuWorker {
             attempt += 1;
         }
 
-        for (key, result_json) in pending_results {
-            self.store
-                .set_vu_context(&self.plan.run_id, self.vu_id, &key, &result_json)?;
+        for (key, protocol, result) in pending_results {
+            self.store_step_result(&protocol, &key, result)?;
         }
 
         Ok(final_status)
@@ -1185,12 +1370,8 @@ impl VuWorker {
             context_after,
         };
         let key = self.result_storage_key(&task.task_id, retry_attempt);
-        self.store.set_vu_context(
-            &self.plan.run_id,
-            self.vu_id,
-            &key,
-            &serde_json::to_string(&result)?,
-        )?;
+        let protocol = infer_step_protocol(task, request_protocol.as_deref());
+        self.store_step_result(protocol, &key, result)?;
         Ok(())
     }
 
@@ -1501,13 +1682,7 @@ impl VuWorker {
         let mut join_set = JoinSet::new();
 
         for (branch_idx, branch_steps) in branches.iter().enumerate() {
-            let mut branch_worker =
-                VuWorker::new(self.vu_id, self.plan.clone(), self.store.clone())
-                    .with_data_sources(self.data_sources.clone())
-                    .with_pool_manager(self.pool_manager.clone())
-                    .with_resolved_variables(self.resolved_variables.clone())
-                    .with_prometheus(self.prometheus.clone());
-            branch_worker.iteration = self.iteration;
+            let mut branch_worker = self.clone_for_subtask();
             let mut branch_ctx = ctx.clone();
             let steps_owned = branch_steps.clone();
             let parent_id = task.task_id.clone();
@@ -1592,12 +1767,7 @@ impl VuWorker {
             context_after,
         };
         let key = self.result_storage_key(&task.task_id, 1);
-        self.store.set_vu_context(
-            &self.plan.run_id,
-            self.vu_id,
-            &key,
-            &serde_json::to_string(&result)?,
-        )?;
+        self.store_step_result("parallel", &key, result)?;
 
         Ok(overall_status)
     }

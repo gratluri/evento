@@ -1,7 +1,12 @@
 export interface SystemStatus {
   evento_core: string;
-  sled_store: string;
-  postgres_store: string;
+  storage_backend?: string;
+  storage_status?: string;
+  cluster_mode?: string;
+  managers_online?: number;
+  workers_online?: number;
+  sled_store?: string;
+  postgres_store?: string;
   mcp_server: string;
   uptime_seconds: number;
   version?: string;
@@ -22,6 +27,7 @@ export type RunState =
   | 'Submitted'
   | 'Compiling'
   | 'Pending'
+  | 'Queued'
   | 'Running'
   | 'Completed'
   | 'Cancelled'
@@ -166,6 +172,7 @@ export interface RunSummary {
   replayed_from_run_id?: string | null;
   resolved_global_variables?: Record<string, unknown>;
   secret_variable_names?: string[];
+  step_traces_truncated?: boolean;
 }
 
 export type StepStatus = 'Success' | { Failed: string };
@@ -239,6 +246,7 @@ export interface RunDetail {
   replayable?: boolean;
   resolved_global_variables?: Record<string, unknown>;
   secret_variable_names?: string[];
+  step_traces_truncated?: boolean;
 }
 
 export interface ReplayConfigOverrides {
@@ -555,4 +563,105 @@ export interface ScheduleExecutionRecord {
   run_id?: string | null;
   suite_run_id?: string | null;
   detail?: string | null;
+}
+
+export type NodeLiveness = 'online' | 'stale' | 'offline';
+
+export type WorkerAvailabilityState = 'available' | 'busy' | 'saturated' | 'offline';
+
+export interface ClusterSummary {
+  managers_online: number;
+  managers_total: number;
+  workers_online: number;
+  workers_total: number;
+  total_vu_capacity: number;
+  effective_available_vus: number;
+  active_vus: number;
+  queued_runs: number;
+  queued_vus: number;
+  active_shards: number;
+}
+
+export interface WorkerTopologyItem {
+  worker_id: string;
+  manager_id: string;
+  hostname: string;
+  kind: string;
+  version: string;
+  status: string;
+  liveness: NodeLiveness;
+  availability_state: WorkerAvailabilityState;
+  heartbeat_age_secs: number;
+  max_vus: number;
+  active_vus: number;
+  available_vus: number;
+  effective_available_vus: number;
+  active_shards: number;
+  cpu_pct: number;
+  mem_used_mb: number;
+  mem_total_mb: number;
+  mem_pct: number;
+  accepting_work: boolean;
+  started_at: string;
+  last_heartbeat_at: string;
+}
+
+export interface ManagerTopologyItem {
+  manager_id: string;
+  hostname: string;
+  http_addr: string;
+  grpc_addr: string;
+  mode: string;
+  version: string;
+  is_scheduler_leader: boolean;
+  liveness: NodeLiveness;
+  heartbeat_age_secs: number;
+  cpu_pct: number;
+  rss_mb: number;
+  started_at: string;
+  last_heartbeat_at: string;
+  workers: WorkerTopologyItem[];
+}
+
+export interface ActiveShardItem {
+  shard_id: string;
+  run_id: string;
+  shard_index: number;
+  total_shards: number;
+  vu_start: number;
+  vu_end: number;
+  status: string;
+  target_worker_id?: string | null;
+  worker_id?: string | null;
+  manager_id?: string | null;
+  lease_expires_at?: string | null;
+  error_message?: string | null;
+}
+
+export interface ClusterTopologyResponse {
+  generated_at: string;
+  storage_backend: string;
+  summary: ClusterSummary;
+  managers: ManagerTopologyItem[];
+  unassigned_workers: WorkerTopologyItem[];
+  active_shards: ActiveShardItem[];
+}
+
+export interface RunShardRecord {
+  shard_id: string;
+  run_id: string;
+  shard_index: number;
+  total_shards: number;
+  vu_start: number;
+  vu_end: number;
+  status: string;
+  target_worker_id?: string | null;
+  worker_id?: string | null;
+  manager_id?: string | null;
+  lease_expires_at?: string | null;
+  error_message?: string | null;
+  created_at: string;
+  started_at?: string | null;
+  completed_at?: string | null;
+  updated_at: string;
 }

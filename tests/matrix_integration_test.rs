@@ -4,7 +4,7 @@ use evento::engine::compiler::Compiler;
 use evento::engine::config::StorageConfig;
 use evento::engine::manager::RunManager;
 use evento::engine::state::{RunState, StepResult, StepStatus};
-use evento::engine::storage::sled_store::SledStore;
+use evento::engine::storage::SqlStore;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -14,17 +14,17 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Mutex;
 
-fn make_temp_store() -> (Arc<SledStore>, tempfile::TempDir) {
+fn make_temp_store() -> (Arc<SqlStore>, tempfile::TempDir) {
     let temp = tempdir().unwrap();
     let cfg = StorageConfig {
         data_dir: temp.path().to_path_buf(),
         ..Default::default()
     };
-    let sled = Arc::new(SledStore::new(&cfg).unwrap());
-    (sled, temp)
+    let store = Arc::new(SqlStore::new(&cfg).unwrap());
+    (store, temp)
 }
 
-async fn execute_yaml(yaml: &str, store: Arc<SledStore>) -> (String, RunState, Vec<StepResult>) {
+async fn execute_yaml(yaml: &str, store: Arc<SqlStore>) -> (String, RunState, Vec<StepResult>) {
     let plan = TestPlan::from_yaml_str(yaml).unwrap();
     let exec = Compiler::compile(&plan).unwrap();
     let run_id = exec.run_id.clone();
@@ -1089,7 +1089,7 @@ async fn test_layer4_large_loop_1000_items_count_boundaries_and_special_chars() 
 test: layer4.large_loop_and_boundaries
 config:
   mock_strategy: required
-  trace_mode: off
+  trace_mode: full
   virtual_users: 1
 scenario:
   - name: seed_data

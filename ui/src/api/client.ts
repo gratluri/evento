@@ -2,12 +2,14 @@ import type {
   AuthProfileView,
   BatchReplayRequest,
   BatchReplayResponse,
+  ClusterTopologyResponse,
   ConnectionProfileView,
   EnvironmentSummary,
   ProfileKind,
   ReplayRequest,
   ReplayRunResponse,
   RunDetail,
+  RunShardRecord,
   RunSummary,
   ScheduleExecutionRecord,
   ScheduleKind,
@@ -550,6 +552,24 @@ export function fetchScheduleHistory(
 ): Promise<ScheduleExecutionRecord[]> {
   return fetchProfileJson<ScheduleExecutionRecord[]>(
     `/api/v1/schedules/${encodeURIComponent(id)}/history`,
+    { signal },
+  );
+}
+
+export function fetchClusterTopology(
+  signal?: AbortSignal,
+): Promise<ClusterTopologyResponse> {
+  return fetchJson<ClusterTopologyResponse>('/api/v1/cluster/topology', {
+    signal,
+  });
+}
+
+export function fetchRunShards(
+  runId: string,
+  signal?: AbortSignal,
+): Promise<RunShardRecord[]> {
+  return fetchJson<RunShardRecord[]>(
+    `/api/v1/tests/runs/${encodeURIComponent(runId)}/shards`,
     { signal },
   );
 }

@@ -289,6 +289,18 @@ impl DataSourceRegistry {
         env: &str,
         pool_manager: Option<&crate::engine::pool::PoolManager>,
     ) -> Result<Self> {
+        let empty = HashMap::new();
+        Self::load_all_with_artifacts(defs, strict_variables, env, pool_manager, &empty).await
+    }
+
+    /// Loads and validates `data_sources`, preferring in-memory `artifacts` (`ds:<name>` or path) over local disk.
+    pub async fn load_all_with_artifacts(
+        defs: &[DataSource],
+        strict_variables: bool,
+        env: &str,
+        pool_manager: Option<&crate::engine::pool::PoolManager>,
+        artifacts: &HashMap<String, Vec<u8>>,
+    ) -> Result<Self> {
         validate_data_sources(defs)?;
         let env_ctx = VuContext::new("data-source-loader".to_string(), 0);
         let mut sources = Vec::with_capacity(defs.len());
@@ -301,31 +313,69 @@ impl DataSourceRegistry {
                 let rows = match src_kind.trim().to_ascii_lowercase().as_str() {
                     "csv" => {
                         let raw_path = ds.path.as_deref().unwrap_or("");
-                        let path = interpolate_data_source_config_field(
-                            &env_ctx,
-                            &name,
-                            "path",
-                            raw_path,
-                            strict_variables,
-                        )?;
-                        let content = std::fs::read_to_string(&path).with_context(|| {
-                            format!("Failed to read CSV data_source '{}' at '{}'", name, path)
-                        })?;
+                        let artifact_key = format!("ds:{name}");
+                        let content = if let Some(bytes) = artifacts
+                            .get(&artifact_key)
+                            .or_else(|| artifacts.get(raw_path))
+                        {
+                            String::from_utf8(bytes.clone()).with_context(|| {
+                                format!("Data source '{}' artifact is not valid UTF-8", name)
+                            })?
+                        } else {
+                            let path = interpolate_data_source_config_field(
+                                &env_ctx,
+                                &name,
+                                "path",
+                                raw_path,
+                                strict_variables,
+                            )?;
+                            if let Some(bytes) = artifacts.get(&path) {
+                                String::from_utf8(bytes.clone()).with_context(|| {
+                                    format!("Data source '{}' artifact is not valid UTF-8", name)
+                                })?
+                            } else {
+                                std::fs::read_to_string(&path).with_context(|| {
+                                    format!(
+                                        "Failed to read CSV data_source '{}' at '{}'",
+                                        name, path
+                                    )
+                                })?
+                            }
+                        };
                         parse_csv_rows(&content)
                             .with_context(|| format!("Invalid CSV in data_source '{}'", name))?
                     }
                     "json" => {
                         let raw_path = ds.path.as_deref().unwrap_or("");
-                        let path = interpolate_data_source_config_field(
-                            &env_ctx,
-                            &name,
-                            "path",
-                            raw_path,
-                            strict_variables,
-                        )?;
-                        let content = std::fs::read_to_string(&path).with_context(|| {
-                            format!("Failed to read JSON data_source '{}' at '{}'", name, path)
-                        })?;
+                        let artifact_key = format!("ds:{name}");
+                        let content = if let Some(bytes) = artifacts
+                            .get(&artifact_key)
+                            .or_else(|| artifacts.get(raw_path))
+                        {
+                            String::from_utf8(bytes.clone()).with_context(|| {
+                                format!("Data source '{}' artifact is not valid UTF-8", name)
+                            })?
+                        } else {
+                            let path = interpolate_data_source_config_field(
+                                &env_ctx,
+                                &name,
+                                "path",
+                                raw_path,
+                                strict_variables,
+                            )?;
+                            if let Some(bytes) = artifacts.get(&path) {
+                                String::from_utf8(bytes.clone()).with_context(|| {
+                                    format!("Data source '{}' artifact is not valid UTF-8", name)
+                                })?
+                            } else {
+                                std::fs::read_to_string(&path).with_context(|| {
+                                    format!(
+                                        "Failed to read JSON data_source '{}' at '{}'",
+                                        name, path
+                                    )
+                                })?
+                            }
+                        };
                         parse_json_rows(&content)
                             .with_context(|| format!("Invalid JSON in data_source '{}'", name))?
                     }

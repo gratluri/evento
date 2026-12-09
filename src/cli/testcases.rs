@@ -2,7 +2,7 @@ use crate::admin::auth::build_http_client_with_bearer;
 use crate::admin::server::RunLimiter;
 use crate::cli::parser::{ScheduleCommands, SuiteCommands, TestcaseCommands};
 use crate::engine::config::StorageConfig;
-use crate::engine::storage::sled_store::{RunListFilter, SledStore};
+use crate::engine::storage::{RunListFilter, SqlStore};
 use crate::profiles::{ProfileRegistry, SledProfileStore};
 use crate::testcases::models::{
     CreateScheduleRequest, CreateSuiteRequest, CreateTestCaseRequest, ScheduleKind, ScheduleTarget,
@@ -18,7 +18,6 @@ use serde_json::{Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tokio::sync::RwLock;
 use tokio::time::{Duration, sleep};
 
 fn resolve_token(auth_token: Option<&str>) -> Option<String> {
@@ -29,19 +28,15 @@ fn resolve_token(auth_token: Option<&str>) -> Option<String> {
 
 fn open_local_stores(
     data_dir: Option<PathBuf>,
-) -> Result<(
-    Arc<SledStore>,
-    Arc<SledProfileStore>,
-    Arc<SledTestCaseStore>,
-)> {
+) -> Result<(Arc<SqlStore>, Arc<SledProfileStore>, Arc<SledTestCaseStore>)> {
     let mut cfg = StorageConfig::default();
     if let Some(dir) = data_dir {
         cfg.data_dir = dir;
     }
-    let sled = Arc::new(SledStore::new(&cfg)?);
-    let profiles = Arc::new(SledProfileStore::new(Arc::clone(&sled))?);
-    let testcases = Arc::new(SledTestCaseStore::new(Arc::clone(&sled)));
-    Ok((sled, profiles, testcases))
+    let store = Arc::new(SqlStore::new(&cfg)?);
+    let profiles = Arc::new(SledProfileStore::new(Arc::clone(&store))?);
+    let testcases = Arc::new(SledTestCaseStore::new(Arc::clone(&store)));
+    Ok((store, profiles, testcases))
 }
 
 fn collect_yaml_files_recursive(dir: &Path) -> Result<Vec<PathBuf>> {
@@ -490,7 +485,7 @@ pub async fn handle_testcases_cli(
         }
     }
 
-    let (sled, profiles, tc_store) = open_local_stores(data_dir)?;
+    let (store, profiles, tc_store) = open_local_stores(data_dir)?;
     let reg = ProfileRegistry::new(Some(Arc::clone(&profiles)), None);
     match action {
         TestcaseCommands::List {
@@ -605,10 +600,9 @@ pub async fn handle_testcases_cli(
             wait: _,
         } => {
             let ctx = TestExecutionContext {
-                sled,
+                store: Arc::clone(&store),
                 profiles,
                 testcases: tc_store,
-                postgres: Arc::new(RwLock::new(None)),
                 limiter: Arc::new(RunLimiter::new(10, 500)),
                 prometheus: None,
             };
@@ -636,7 +630,7 @@ pub async fn handle_testcases_cli(
             );
         }
         TestcaseCommands::History { id } => {
-            let page = sled.list_runs_paginated(&RunListFilter {
+            let page = store.list_runs_paginated(&RunListFilter {
                 test_case_id: Some(id),
                 limit: Some(100),
                 ..Default::default()
@@ -753,7 +747,7 @@ pub async fn handle_suites_cli(
         };
     }
 
-    let (sled, profiles, tc_store) = open_local_stores(data_dir)?;
+    let (store, profiles, tc_store) = open_local_stores(data_dir)?;
     match action {
         SuiteCommands::List => println!(
             "{}",
@@ -796,10 +790,9 @@ pub async fn handle_suites_cli(
         SuiteCommands::Run { id, env, wait: _ } => {
             let suite = tc_store.get_suite(&id)?;
             let ctx = TestExecutionContext {
-                sled,
+                store,
                 profiles,
                 testcases: tc_store,
-                postgres: Arc::new(RwLock::new(None)),
                 limiter: Arc::new(RunLimiter::new(10, 500)),
                 prometheus: None,
             };

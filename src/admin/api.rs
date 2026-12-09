@@ -1,4 +1,5 @@
 use crate::admin::server::AppState;
+use crate::cluster::manager_grpc::enqueue_distributed_run;
 use crate::dsl::dsl_parser::TestPlan;
 use crate::dsl::globals::inspect_yaml_header;
 use crate::dsl::schema_check::{find_unknown_test_plan_keys_in_value, parse_merged_yaml_value};
@@ -257,11 +258,33 @@ async fn submit_run(data: web::Data<AppState>, req: web::Json<RunRequest>) -> im
         }
     };
 
-    // 4. Store the scrubbed plan and raw source YAML in Sled (raw YAML preserves {{var}} for replay)
-    if let Err(e) = data.sled.store_run(&run_id, &plan_json) {
+    // 4. Route either to cluster FIFO queue (server mode) or in-process RunManager (unit test mock mode)
+    if data.distributed_dispatch {
+        drop(permit);
+        if let Err(e) = enqueue_distributed_run(
+            &data.store,
+            &exec_plan,
+            &resolved_vars,
+            &req.yaml_content,
+            chrono::Utc::now(),
+        )
+        .await
+        {
+            return HttpResponse::InternalServerError()
+                .body(format!("Failed to queue distributed run: {e:#}"));
+        }
+        return HttpResponse::Accepted().json(RunResponse {
+            run_id,
+            namespace,
+            status: "Queued".to_string(),
+        });
+    }
+
+    // Store scrubbed plan & raw source YAML (raw YAML preserves {{var}} for replay)
+    if let Err(e) = data.store.store_run(&run_id, &plan_json) {
         return HttpResponse::InternalServerError().body(format!("Storage error: {}", e));
     }
-    if let Err(e) = data.sled.store_run_yaml(&run_id, &req.yaml_content) {
+    if let Err(e) = data.store.store_run_yaml(&run_id, &req.yaml_content) {
         return HttpResponse::InternalServerError().body(format!("Storage error: {}", e));
     }
 
@@ -273,19 +296,18 @@ async fn submit_run(data: web::Data<AppState>, req: web::Json<RunRequest>) -> im
                 .body(format!("State serialization error: {}", e));
         }
     };
-    if let Err(e) = data.sled.set_run_state(&run_id, &submitted_state) {
+    if let Err(e) = data.store.set_run_state(&run_id, &submitted_state) {
         return HttpResponse::InternalServerError().body(format!("Storage error: {}", e));
     }
 
     // 5. Spawn background manager holding the RAII RunPermit
-    let sled_clone = data.sled.clone();
-    let pg_opt = data.postgres.read().await.clone();
+    let store_clone = data.store.clone();
     let prom_clone = data.prometheus.clone();
     let run_id_clone = run_id.clone();
     let resolved_arc = Arc::new(resolved_vars);
     task::spawn(async move {
         let _permit = permit;
-        let manager = RunManager::with_postgres(exec_plan, sled_clone, pg_opt)
+        let manager = RunManager::new(exec_plan, store_clone)
             .with_profiles(profile_registry)
             .with_resolved_variables(resolved_arc)
             .with_prometheus(prom_clone);
@@ -402,7 +424,7 @@ async fn list_runs(data: web::Data<AppState>, query: web::Query<ListRunsQuery>) 
         || q.schedule_id.is_some();
 
     if !has_pagination_or_filter {
-        return match data.sled.list_runs() {
+        return match data.store.list_runs() {
             Ok(runs) => HttpResponse::Ok().json(runs),
             Err(e) => {
                 HttpResponse::InternalServerError().body(format!("Error listing runs: {}", e))
@@ -410,7 +432,7 @@ async fn list_runs(data: web::Data<AppState>, query: web::Query<ListRunsQuery>) 
         };
     }
 
-    let filter = crate::engine::storage::sled_store::RunListFilter {
+    let filter = crate::engine::storage::RunListFilter {
         limit: q.limit,
         offset: q.offset,
         namespace: q.namespace,
@@ -420,7 +442,7 @@ async fn list_runs(data: web::Data<AppState>, query: web::Query<ListRunsQuery>) 
         suite_run_id: q.suite_run_id,
         schedule_id: q.schedule_id,
     };
-    match data.sled.list_runs_paginated(&filter) {
+    match data.store.list_runs_paginated(&filter) {
         Ok(page) => HttpResponse::Ok().json(page),
         Err(e) => HttpResponse::InternalServerError().body(format!("Error listing runs: {}", e)),
     }
@@ -457,10 +479,10 @@ async fn prune_retention(data: web::Data<AppState>, body: web::Bytes) -> impl Re
     };
     let max_runs = req.max_runs.or(data.retention_max_runs);
 
-    match data.sled.prune_runs(ttl, max_runs, chrono::Utc::now()) {
+    match data.store.prune_runs(ttl, max_runs, chrono::Utc::now()) {
         Ok(report) => {
             data.prometheus.add_retention_pruned(report.deleted as u64);
-            if let Ok(remaining) = data.sled.list_runs() {
+            if let Ok(remaining) = data.store.list_runs() {
                 data.prometheus.set_sled_runs_stored(remaining.len() as u64);
             }
             HttpResponse::Ok().json(report)
@@ -476,20 +498,20 @@ async fn prune_retention(data: web::Data<AppState>, body: web::Bytes) -> impl Re
 async fn get_run(data: web::Data<AppState>, path: web::Path<String>) -> impl Responder {
     let run_id = path.into_inner();
 
-    let plan_str = match data.sled.get_run(&run_id) {
+    let plan_str = match data.store.get_run(&run_id) {
         Ok(Some(p)) => p,
         Ok(None) => return HttpResponse::NotFound().body("Run not found"),
         Err(e) => return HttpResponse::InternalServerError().body(e.to_string()),
     };
 
-    let state_str = match data.sled.get_run_state(&run_id) {
+    let state_str = match data.store.get_run_state(&run_id) {
         Ok(Some(s)) => s,
         Ok(None) => "Unknown".to_string(),
         Err(_) => "Error".to_string(),
     };
 
     let meta_opt: Option<RunOperationalStats> = data
-        .sled
+        .store
         .get_run_meta(&run_id)
         .ok()
         .flatten()
@@ -497,7 +519,7 @@ async fn get_run(data: web::Data<AppState>, path: web::Path<String>) -> impl Res
 
     let plan_val =
         serde_json::from_str::<serde_json::Value>(&plan_str).unwrap_or(serde_json::Value::Null);
-    let replayable = data.sled.get_run_yaml(&run_id).ok().flatten().is_some();
+    let replayable = data.store.get_run_yaml(&run_id).ok().flatten().is_some();
     let replayed_from_plan = plan_val
         .get("metadata")
         .and_then(|m| m.get("replayed_from_run_id"))
@@ -563,6 +585,9 @@ async fn get_run(data: web::Data<AppState>, path: web::Path<String>) -> impl Res
                 serde_json::json!(meta.secret_variable_names),
             );
         }
+        if meta.step_traces_truncated {
+            obj.insert("step_traces_truncated".to_string(), serde_json::json!(true));
+        }
     }
 
     HttpResponse::Ok().json(response)
@@ -571,7 +596,7 @@ async fn get_run(data: web::Data<AppState>, path: web::Path<String>) -> impl Res
 #[get("/api/v1/tests/runs/{run_id}/results")]
 async fn get_run_results(data: web::Data<AppState>, path: web::Path<String>) -> impl Responder {
     let run_id = path.into_inner();
-    match data.sled.get_run_results(&run_id) {
+    match data.store.get_run_results(&run_id) {
         Ok(results) => {
             let json_results: Vec<serde_json::Value> = results
                 .into_iter()
@@ -586,20 +611,26 @@ async fn get_run_results(data: web::Data<AppState>, path: web::Path<String>) -> 
 #[get("/api/v1/tests/runs/{run_id}/summary")]
 async fn get_run_summary(data: web::Data<AppState>, path: web::Path<String>) -> impl Responder {
     let run_id = path.into_inner();
-    match data.sled.get_run(&run_id) {
+    match data.store.get_run(&run_id) {
         Ok(Some(_)) => {}
         Ok(None) => return HttpResponse::NotFound().body("Run not found"),
         Err(e) => return HttpResponse::InternalServerError().body(e.to_string()),
     }
 
+    if let Ok(Some(raw_summary)) = data.store.get_run_summary(&run_id)
+        && let Ok(summary) = serde_json::from_str::<crate::metrics::RunSummary>(&raw_summary)
+    {
+        return HttpResponse::Ok().json(summary);
+    }
+
     let meta_opt: Option<RunOperationalStats> = data
-        .sled
+        .store
         .get_run_meta(&run_id)
         .ok()
         .flatten()
         .and_then(|raw| serde_json::from_str(&raw).ok());
 
-    match data.sled.get_run_results(&run_id) {
+    match data.store.get_run_results(&run_id) {
         Ok(raw_results) => {
             let parsed: Vec<StepResult> = raw_results
                 .into_iter()
@@ -615,7 +646,7 @@ async fn get_run_summary(data: web::Data<AppState>, path: web::Path<String>) -> 
 #[delete("/api/v1/tests/runs/{run_id}")]
 async fn cancel_run(data: web::Data<AppState>, path: web::Path<String>) -> impl Responder {
     let run_id = path.into_inner();
-    match data.sled.get_run(&run_id) {
+    match data.store.get_run(&run_id) {
         Ok(Some(_)) => {}
         Ok(None) => return HttpResponse::NotFound().body("Run not found"),
         Err(e) => return HttpResponse::InternalServerError().body(e.to_string()),
@@ -626,7 +657,7 @@ async fn cancel_run(data: web::Data<AppState>, path: web::Path<String>) -> impl 
         Err(e) => return HttpResponse::InternalServerError().body(e.to_string()),
     };
 
-    if let Err(e) = data.sled.set_run_state(&run_id, &cancelled) {
+    if let Err(e) = data.store.set_run_state(&run_id, &cancelled) {
         return HttpResponse::InternalServerError().body(e.to_string());
     }
 
@@ -651,7 +682,7 @@ async fn execute_replay_one(
         ));
     }
 
-    let source_plan_json = match data.sled.get_run(source_run_id) {
+    let source_plan_json = match data.store.get_run(source_run_id) {
         Ok(Some(raw)) => raw,
         Ok(None) => {
             return Err(ReplayError::new(
@@ -673,7 +704,7 @@ async fn execute_replay_one(
         .map(|p| p.config.env)
         .filter(|s| !s.trim().is_empty());
 
-    let yaml_content = match data.sled.get_run_yaml(source_run_id) {
+    let yaml_content = match data.store.get_run_yaml(source_run_id) {
         Ok(Some(yaml)) => yaml,
         Ok(None) => {
             return Err(ReplayError::new(
@@ -818,21 +849,21 @@ async fn execute_replay_one(
         )
     })?;
 
-    if let Err(e) = data.sled.store_run(&new_run_id, &plan_json) {
+    if let Err(e) = data.store.store_run(&new_run_id, &plan_json) {
         return Err(ReplayError::new(
             StatusCode::INTERNAL_SERVER_ERROR,
             "storage_error",
             format!("Storage error: {}", e),
         ));
     }
-    if let Err(e) = data.sled.store_run_yaml(&new_run_id, &yaml_content) {
+    if let Err(e) = data.store.store_run_yaml(&new_run_id, &yaml_content) {
         return Err(ReplayError::new(
             StatusCode::INTERNAL_SERVER_ERROR,
             "storage_error",
             format!("Storage error: {}", e),
         ));
     }
-    if let Err(e) = data.sled.set_run_state(&new_run_id, &submitted_state) {
+    if let Err(e) = data.store.set_run_state(&new_run_id, &submitted_state) {
         return Err(ReplayError::new(
             StatusCode::INTERNAL_SERVER_ERROR,
             "storage_error",
@@ -840,14 +871,13 @@ async fn execute_replay_one(
         ));
     }
 
-    let sled_clone = data.sled.clone();
-    let pg_opt = data.postgres.read().await.clone();
+    let store_clone = data.store.clone();
     let prom_clone = data.prometheus.clone();
     let run_id_clone = new_run_id.clone();
     let resolved_arc = Arc::new(resolved_vars);
     task::spawn(async move {
         let _permit = permit;
-        let manager = RunManager::with_postgres(exec_plan, sled_clone, pg_opt)
+        let manager = RunManager::new(exec_plan, store_clone)
             .with_profiles(profile_registry)
             .with_resolved_variables(resolved_arc)
             .with_prometheus(prom_clone);

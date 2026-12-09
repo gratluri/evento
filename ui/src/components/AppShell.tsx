@@ -6,6 +6,7 @@ import {
   FileCode2,
   Menu,
   Moon,
+  Network,
   RefreshCw,
   ShieldCheck,
   Sun,
@@ -24,7 +25,7 @@ import { Switch } from '@/components/ui/switch';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { cn } from '@/lib/utils';
 
-export type ActiveTab = 'dashboard' | 'runs' | 'testcases' | 'profiles';
+export type ActiveTab = 'dashboard' | 'runs' | 'testcases' | 'profiles' | 'cluster';
 
 interface AppShellProps {
   activeTab: ActiveTab;
@@ -85,6 +86,7 @@ export function AppShell({
     { id: 'runs', label: 'Test Runs', icon: ControlFlowDagIcon },
     { id: 'testcases', label: 'Test Cases', icon: FileCode2 },
     { id: 'profiles', label: 'Profiles', icon: ShieldCheck },
+    { id: 'cluster', label: 'Cluster', icon: Network },
   ];
 
   const handleNavClick = (tab: ActiveTab) => {

@@ -4,7 +4,7 @@ use evento::engine::compiler::Compiler;
 use evento::engine::config::StorageConfig;
 use evento::engine::manager::RunManager;
 use evento::engine::state::{RunState, StepResult, StepStatus};
-use evento::engine::storage::sled_store::SledStore;
+use evento::engine::storage::SqlStore;
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
 use std::net::TcpListener;
@@ -16,14 +16,14 @@ fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 
-fn make_temp_store() -> (Arc<SledStore>, TempDir) {
+fn make_temp_store() -> (Arc<SqlStore>, TempDir) {
     let temp = tempdir().unwrap();
     let cfg = StorageConfig {
         data_dir: temp.path().to_path_buf(),
         ..Default::default()
     };
-    let sled = Arc::new(SledStore::new(&cfg).unwrap());
-    (sled, temp)
+    let store = Arc::new(SqlStore::new(&cfg).unwrap());
+    (store, temp)
 }
 
 fn collect_yaml_files(dir: &Path) -> Vec<PathBuf> {
@@ -258,10 +258,35 @@ async fn run_recipe(
     run_recipe_with_rewrites(relative_path, &rewrites).await
 }
 
+async fn run_recipe_with_summary(
+    relative_path: &str,
+    httpbin_base: Option<&str>,
+) -> (RunState, Vec<StepResult>, evento::metrics::RunSummary) {
+    let mut rewrites: Vec<(&str, &str)> = Vec::new();
+    if let Some(base) = httpbin_base {
+        rewrites.push(("http://localhost:8082", base));
+    }
+    let (state, results, summary, _) = run_recipe_inner(relative_path, &rewrites).await;
+    (state, results, summary)
+}
+
 async fn run_recipe_with_rewrites(
     relative_path: &str,
     rewrites: &[(&str, &str)],
 ) -> (RunState, Vec<StepResult>, HashMap<String, String>) {
+    let (state, results, _summary, task_names) = run_recipe_inner(relative_path, rewrites).await;
+    (state, results, task_names)
+}
+
+async fn run_recipe_inner(
+    relative_path: &str,
+    rewrites: &[(&str, &str)],
+) -> (
+    RunState,
+    Vec<StepResult>,
+    evento::metrics::RunSummary,
+    HashMap<String, String>,
+) {
     let path = repo_root().join(relative_path);
     let mut yaml = std::fs::read_to_string(&path)
         .unwrap_or_else(|e| panic!("Failed to read recipe {}: {e}", path.display()));
@@ -297,6 +322,18 @@ async fn run_recipe_with_rewrites(
         .collect();
     results.sort_by_key(|r| (r.executed_at, r.vu_id, r.iteration, r.retry_attempt));
 
+    let summary: evento::metrics::RunSummary = store
+        .get_run_summary(&run_id)
+        .unwrap()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_else(|| {
+            let meta = store
+                .get_run_meta(&run_id)
+                .unwrap()
+                .and_then(|m| serde_json::from_str(&m).ok());
+            evento::metrics::summarize_results_with_meta(&results, meta.as_ref())
+        });
+
     let task_names: HashMap<String, String> = plan
         .scenario
         .iter()
@@ -304,7 +341,7 @@ async fn run_recipe_with_rewrites(
         .map(|(i, s)| (format!("task_{i}"), s.name.clone()))
         .collect();
 
-    (state, results, task_names)
+    (state, results, summary, task_names)
 }
 
 fn assert_all_steps_succeeded(recipe: &str, state: &RunState, results: &[StepResult]) {
@@ -1557,25 +1594,25 @@ async fn cookbook_chapter_01_enriched_recipes_execute_and_assert() {
     assert_eq!(post_rec.status, StepStatus::Success);
 
     // Recipe 13: Multi-VU step ramp_up + duration load + per-VU cookie isolation + SLA
-    let (state, results, _) = run_recipe(
+    let (state, results, summary) = run_recipe_with_summary(
         "cookbook/recipes/01_http/13_http_multi_vu_load_ramp_up_and_isolation.yaml",
         Some(&httpbin_base),
     )
     .await;
-    assert_all_steps_succeeded(
-        "13_http_multi_vu_load_ramp_up_and_isolation",
-        &state,
-        &results,
-    );
-    let distinct_vus: HashSet<u32> = results.iter().map(|r| r.vu_id).collect();
-    assert_eq!(distinct_vus.len(), 6, "Expected all 6 VUs to execute");
-    let cookie_metrics: Vec<f64> = results
-        .iter()
-        .filter_map(|r| r.tracked_metric.as_ref().map(|m| m.value))
-        .collect();
+    assert_eq!(state, RunState::Completed);
     assert!(
-        cookie_metrics.len() >= 6 && cookie_metrics.iter().all(|&v| v == 1.0),
-        "Expected >= 6 passing cookie_isolation_ok samples"
+        results.is_empty(),
+        "failures_only should persist zero passing rows"
+    );
+    assert_eq!(summary.vu_stats.len(), 6, "Expected all 6 VUs to execute");
+    let cookie_metric = summary
+        .custom_metrics
+        .iter()
+        .find(|m| m.name == "cookie_isolation_ok")
+        .expect("Expected cookie_isolation_ok metric in RunSummary");
+    assert!(
+        cookie_metric.count >= 6 && cookie_metric.rate == Some(1.0),
+        "Expected >= 6 passing cookie_isolation_ok samples with rate 1.0, got {cookie_metric:?}"
     );
 
     // Recipe 14: Step-level timeout cancellation + fallback endpoint
@@ -2083,20 +2120,28 @@ async fn cookbook_chapter_04_recipes_execute_and_assert() {
     );
 
     // Recipe 09: Multi-VU chaos load SLA error budget (5 VUs, 500ms duration)
-    let (state, results, _) = run_recipe(
+    let (state, results, summary) = run_recipe_with_summary(
         "cookbook/recipes/04_mocking_chaos/09_chaos_load_sla_error_budget.yaml",
         None,
     )
     .await;
     assert_eq!(state, RunState::Completed);
-    let distinct_vus: HashSet<u32> = results.iter().map(|r| r.vu_id).collect();
-    assert_eq!(distinct_vus.len(), 5, "Expected all 5 VUs to execute");
-    let sla_samples: Vec<f64> = results
+    assert_eq!(summary.vu_stats.len(), 5, "Expected all 5 VUs to execute");
+    assert!(
+        results
+            .iter()
+            .all(|r| matches!(r.status, StepStatus::Failed(_))),
+        "failures_only should persist zero passing rows"
+    );
+    let sla_metric = summary
+        .custom_metrics
         .iter()
-        .filter(|r| r.step_name == "finalize_checkout")
-        .filter_map(|r| r.tracked_metric.as_ref().map(|m| m.value))
-        .collect();
-    assert!(sla_samples.len() >= 5 && sla_samples.iter().all(|&v| v == 1.0));
+        .find(|m| m.name == "checkout_sla_ok")
+        .expect("Expected checkout_sla_ok metric in RunSummary");
+    assert!(
+        sla_metric.count >= 5 && sla_metric.rate == Some(1.0),
+        "Expected >= 5 passing checkout_sla_ok samples with rate 1.0, got {sla_metric:?}"
+    );
 
     // Recipe 10: Pre-implementation distributed Saga compensation
     let (state, results, _) = run_recipe(
@@ -3520,71 +3565,62 @@ async fn cookbook_chapter_07_recipes_execute_and_assert() {
     let (httpbin_base, server_handle) = spawn_httpbin_test_server();
 
     // Recipe 01: Linear ramp_up + steady-state duration + jittered delay + failures_only traces
-    let (state, results, _) = run_recipe(
+    let (state, results, summary) = run_recipe_with_summary(
         "cookbook/recipes/07_load_metrics_sla/01_linear_ramp_up_and_duration_pacing.yaml",
         Some(&httpbin_base),
     )
     .await;
-    assert_all_steps_succeeded(
-        "07_load_metrics_sla/01_linear_ramp_up_and_duration_pacing",
-        &state,
-        &results,
-    );
-    let distinct_vus: HashSet<u32> = results.iter().map(|r| r.vu_id).collect();
-    assert_eq!(distinct_vus.len(), 6, "Expected all 6 linear-ramped VUs");
+    assert_eq!(state, RunState::Completed);
     assert!(
-        results
-            .iter()
-            .all(|r| r.request.is_none() && r.response.is_none()),
-        "failures_only should strip request/response traces on passing steps"
+        results.is_empty(),
+        "failures_only should persist zero passing step rows"
     );
+    assert_eq!(
+        summary.vu_stats.len(),
+        6,
+        "Expected all 6 linear-ramped VUs"
+    );
+    assert!(summary.passed_steps >= 6);
 
     // Recipe 02: Step wave ramp_up (3 waves across 6 VUs) + uniform latency + wave metric
-    let (state, results, _) = run_recipe(
+    let (state, results, summary) = run_recipe_with_summary(
         "cookbook/recipes/07_load_metrics_sla/02_step_wave_ramp_up_load.yaml",
         None,
     )
     .await;
-    assert_all_steps_succeeded(
-        "07_load_metrics_sla/02_step_wave_ramp_up_load",
-        &state,
-        &results,
-    );
-    let wave_vus: HashSet<u32> = results.iter().map(|r| r.vu_id).collect();
-    assert_eq!(wave_vus.len(), 6);
+    assert_eq!(state, RunState::Completed);
     assert!(
-        results
-            .iter()
-            .filter(|r| r.tracked_metric.is_some())
-            .count()
-            >= 6
+        results.is_empty(),
+        "failures_only should persist zero passing step rows"
     );
+    assert_eq!(summary.vu_stats.len(), 6);
+    assert!(summary.passed_steps >= 6);
+    let wave_metric = summary
+        .custom_metrics
+        .iter()
+        .find(|m| m.name == "wave_request_ok")
+        .expect("Expected wave_request_ok metric in RunSummary");
+    assert!(wave_metric.count >= 6);
 
     // Recipe 03: Normal distribution bell-curve ramp_up (8 VUs) + trace_mode: off
-    let (state, results, _) = run_recipe(
+    let (state, results, summary) = run_recipe_with_summary(
         "cookbook/recipes/07_load_metrics_sla/03_normal_distribution_bell_curve_ramp_up.yaml",
         None,
     )
     .await;
-    assert_all_steps_succeeded(
-        "07_load_metrics_sla/03_normal_distribution_bell_curve_ramp_up",
-        &state,
-        &results,
-    );
-    let norm_vus: HashSet<u32> = results.iter().map(|r| r.vu_id).collect();
-    assert_eq!(norm_vus.len(), 8);
+    assert_eq!(state, RunState::Completed);
     assert!(
-        results
-            .iter()
-            .all(|r| r.request.is_none() && r.response.is_none())
+        results.is_empty(),
+        "trace_mode: off should persist zero step rows"
     );
-    assert!(
-        results
-            .iter()
-            .filter(|r| r.tracked_metric.is_some())
-            .count()
-            >= 8
-    );
+    assert_eq!(summary.vu_stats.len(), 8);
+    assert!(summary.passed_steps >= 8);
+    let norm_metric = summary
+        .custom_metrics
+        .iter()
+        .find(|m| m.name == "bell_curve_ok")
+        .expect("Expected bell_curve_ok metric in RunSummary");
+    assert!(norm_metric.count >= 8);
 
     // Recipe 04: Numeric vs boolean custom metrics + all suffixes verified by business_rules
     let (state, results, _) = run_recipe(
@@ -3653,7 +3689,7 @@ async fn cookbook_chapter_07_recipes_execute_and_assert() {
     assert_eq!(results.len(), 4);
 
     // Recipe 07: Recovered failures vs unrecovered_failures + failures_only trace retention
-    let (state, results, _) = run_recipe(
+    let (state, results, summary) = run_recipe_with_summary(
         "cookbook/recipes/07_load_metrics_sla/07_recovered_failure_vs_unrecovered_sla_budget.yaml",
         None,
     )
@@ -3670,34 +3706,36 @@ async fn cookbook_chapter_07_recipes_execute_and_assert() {
         failed_attempts.iter().all(|r| r.request.is_some()),
         "failures_only should retain request traces for failed retry attempt 1"
     );
-    let recovered_attempts: Vec<&StepResult> = results
-        .iter()
-        .filter(|r| {
-            r.step_name == "transient_checkout_retry" && matches!(r.status, StepStatus::Success)
-        })
-        .collect();
-    assert_eq!(recovered_attempts.len(), 4);
     assert!(
-        recovered_attempts.iter().all(|r| r.request.is_none()),
-        "failures_only should strip request traces for succeeded retry attempt 2"
+        results
+            .iter()
+            .all(|r| matches!(r.status, StepStatus::Failed(_))),
+        "failures_only should persist zero passing retry attempt 2 rows"
     );
+    assert_eq!(summary.failed_steps, 4);
+    assert_eq!(summary.passed_steps, 8);
+    assert_eq!(summary.unrecovered_failures, 0);
 
     // Recipe 08: Production stepped load + normal chaos + multi-gate SLA
-    let (state, results, _) = run_recipe(
+    let (state, results, summary) = run_recipe_with_summary(
         "cookbook/recipes/07_load_metrics_sla/08_production_load_profile_with_multi_sla_gate.yaml",
         None,
     )
     .await;
     assert_eq!(state, RunState::Completed);
-    let prod_vus: HashSet<u32> = results.iter().map(|r| r.vu_id).collect();
-    assert_eq!(prod_vus.len(), 6);
-    let sla_samples: Vec<f64> = results
+    assert_eq!(summary.vu_stats.len(), 6);
+    assert!(
+        results
+            .iter()
+            .all(|r| matches!(r.status, StepStatus::Failed(_))),
+        "failures_only should persist zero passing step rows"
+    );
+    let order_sla = summary
+        .custom_metrics
         .iter()
-        .filter_map(|r| r.tracked_metric.as_ref())
-        .filter(|m| m.name == "order_sla_ok")
-        .map(|m| m.value)
-        .collect();
-    assert!(sla_samples.len() >= 6 && sla_samples.iter().all(|&v| v == 1.0));
+        .find(|m| m.name == "order_sla_ok")
+        .expect("Expected order_sla_ok metric in RunSummary");
+    assert!(order_sla.count >= 6 && order_sla.rate == Some(1.0));
 
     server_handle.stop(true).await;
 }
@@ -4772,23 +4810,26 @@ async fn cookbook_chapter_10_profiles_recipes_execute_and_assert() {
         Arc::clone(&reg),
     )
     .await;
-    assert_all_steps_succeeded(
-        "10_profiles/05_http_pool_cap_and_cookie_isolation",
-        &state5,
-        &res5,
+    assert_eq!(state5, RunState::Completed);
+    assert!(
+        res5.is_empty(),
+        "failures_only should persist zero passing step rows"
     );
-    assert_eq!(res5.len(), 12);
     assert!(
         peak_in_flight.load(Ordering::SeqCst) <= 2,
         "PoolManager must cap HTTP concurrency at <= 2 (observed peak {})",
         peak_in_flight.load(Ordering::SeqCst)
     );
-    let unique_sids: HashSet<&str> = res5
-        .iter()
-        .filter(|r| r.step_name == "verify_isolated_session_cookie")
-        .filter_map(|r| r.context_after.get("echoed_sid").map(String::as_str))
-        .collect();
-    assert_eq!(unique_sids.len(), 6, "All 6 VUs must keep distinct cookies");
+    let summary5: evento::metrics::RunSummary = store
+        .list_runs()
+        .unwrap()
+        .into_iter()
+        .filter_map(|id| store.get_run_summary(&id).ok().flatten())
+        .filter_map(|raw| serde_json::from_str::<evento::metrics::RunSummary>(&raw).ok())
+        .find(|s| s.vu_stats.len() == 6 && s.passed_steps == 12)
+        .expect("Expected persisted RunSummary with 6 VUs and 12 passed steps for recipe 10.5");
+    assert_eq!(summary5.passed_steps, 12);
+    assert_eq!(summary5.vu_stats.len(), 6);
 
     // Execute Recipe 10.6 (Postgres profile step with deterministic mock fallback)
     profile_store
@@ -5010,7 +5051,7 @@ async fn cookbook_chapter_11_global_variables_execute_and_assert() {
 
     let temp = tempdir().unwrap();
     let store = Arc::new(
-        SledStore::new(&StorageConfig {
+        SqlStore::new(&StorageConfig {
             data_dir: temp.path().to_path_buf(),
             ..Default::default()
         })
@@ -5277,7 +5318,7 @@ async fn cookbook_chapter_11_global_variables_guardrails() {
         .unwrap();
     let temp09 = tempdir().unwrap();
     let store09 = std::sync::Arc::new(
-        SledStore::new(&StorageConfig {
+        SqlStore::new(&StorageConfig {
             data_dir: temp09.path().to_path_buf(),
             ..Default::default()
         })

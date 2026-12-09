@@ -2,7 +2,7 @@ use crate::dsl::dsl_parser::TestPlan;
 use crate::dsl::globals::inspect_yaml_header;
 use crate::dsl::schema_check::{find_unknown_test_plan_keys_in_value, parse_merged_yaml_value};
 use crate::engine::compiler::{Compiler, validate_profile_references_with_vars};
-use crate::engine::storage::sled_store::SledStore;
+use crate::engine::storage::sql_store::SqlStore;
 use crate::profiles::{CompositeSecretResolver, ProfileRegistry, ResolvedVariables, normalize_env};
 use crate::testcases::models::{
     CreateScheduleRequest, CreateSuiteRequest, CreateTestCaseRequest, ScheduleExecutionRecord,
@@ -92,22 +92,25 @@ pub struct TestCaseCountsSummary {
     pub schedules_enabled: u64,
 }
 
-/// Persistent Sled-backed repository for managed Test Cases, Versions, Suites, and Schedules.
+/// Persistent SQL-backed repository for managed Test Cases, Versions, Suites, and Schedules.
 #[derive(Debug, Clone)]
-pub struct SledTestCaseStore {
-    sled: Arc<SledStore>,
+pub struct TestCaseStore {
+    store: Arc<SqlStore>,
 }
 
-impl SledTestCaseStore {
+/// Backward-compatible alias during Sled-to-SQL transition.
+pub type SledTestCaseStore = TestCaseStore;
+
+impl TestCaseStore {
     #[must_use]
-    pub fn new(sled: Arc<SledStore>) -> Self {
-        Self { sled }
+    pub fn new(store: Arc<SqlStore>) -> Self {
+        Self { store }
     }
 
     fn put_json<T: Serialize>(&self, key: &str, value: &T) -> Result<(), TestCaseError> {
         let bytes = serde_json::to_vec(value)
             .map_err(|e| TestCaseError::Storage(format!("serialization error: {e}")))?;
-        self.sled
+        self.store
             .put_raw(key, &bytes)
             .map_err(|e| TestCaseError::Storage(e.to_string()))
     }
@@ -117,7 +120,7 @@ impl SledTestCaseStore {
         key: &str,
     ) -> Result<Option<T>, TestCaseError> {
         let Some(bytes) = self
-            .sled
+            .store
             .get_raw(key)
             .map_err(|e| TestCaseError::Storage(e.to_string()))?
         else {
@@ -133,7 +136,7 @@ impl SledTestCaseStore {
         prefix: &str,
     ) -> Result<Vec<(String, T)>, TestCaseError> {
         let rows = self
-            .sled
+            .store
             .scan_prefix_raw(prefix)
             .map_err(|e| TestCaseError::Storage(e.to_string()))?;
         let mut out = Vec::with_capacity(rows.len());
@@ -229,7 +232,7 @@ impl SledTestCaseStore {
             ));
         }
         if self
-            .sled
+            .store
             .get_raw(&tc_ns_key(&namespace))
             .map_err(|e| TestCaseError::Storage(e.to_string()))?
             .is_some()
@@ -281,7 +284,7 @@ impl SledTestCaseStore {
 
         self.put_json(&tc_item_key(&id), &record)?;
         self.put_json(&tc_ver_key(&id, 1), &ver)?;
-        self.sled
+        self.store
             .put_raw(&tc_ns_key(&namespace), id.as_bytes())
             .map_err(|e| TestCaseError::Storage(e.to_string()))?;
 
@@ -310,7 +313,7 @@ impl SledTestCaseStore {
             Self::validate_yaml_for_status(&next_yaml, next_status, next_env.as_deref(), profiles)?;
         if next_ns != old_ns
             && let Some(existing_bytes) = self
-                .sled
+                .store
                 .get_raw(&tc_ns_key(&next_ns))
                 .map_err(|e| TestCaseError::Storage(e.to_string()))?
             && String::from_utf8_lossy(&existing_bytes) != id
@@ -362,8 +365,8 @@ impl SledTestCaseStore {
         self.put_json(&tc_item_key(id), &record)?;
         self.put_json(&tc_ver_key(id, next_version), &ver)?;
         if next_ns != old_ns {
-            let _ = self.sled.delete_raw(&tc_ns_key(&old_ns));
-            self.sled
+            let _ = self.store.delete_raw(&tc_ns_key(&old_ns));
+            self.store
                 .put_raw(&tc_ns_key(&next_ns), id.as_bytes())
                 .map_err(|e| TestCaseError::Storage(e.to_string()))?;
         }
@@ -382,7 +385,7 @@ impl SledTestCaseStore {
     ) -> Result<TestCaseRecord, TestCaseError> {
         let ns = normalize_test_namespace(raw_ns);
         let Some(id_bytes) = self
-            .sled
+            .store
             .get_raw(&tc_ns_key(&ns))
             .map_err(|e| TestCaseError::Storage(e.to_string()))?
         else {
@@ -565,14 +568,14 @@ impl SledTestCaseStore {
         }
 
         let versions = self
-            .sled
+            .store
             .scan_prefix_raw(&tc_ver_prefix(id))
             .map_err(|e| TestCaseError::Storage(e.to_string()))?;
         for (k, _) in versions {
-            let _ = self.sled.delete_raw(&k);
+            let _ = self.store.delete_raw(&k);
         }
-        let _ = self.sled.delete_raw(&tc_ns_key(&existing.namespace));
-        let _ = self.sled.delete_raw(&tc_item_key(id));
+        let _ = self.store.delete_raw(&tc_ns_key(&existing.namespace));
+        let _ = self.store.delete_raw(&tc_item_key(id));
         Ok(())
     }
 
@@ -673,7 +676,7 @@ impl SledTestCaseStore {
             ));
         }
         if self
-            .sled
+            .store
             .get_raw(&suite_name_key(&name))
             .map_err(|e| TestCaseError::Storage(e.to_string()))?
             .is_some()
@@ -713,7 +716,7 @@ impl SledTestCaseStore {
         };
 
         self.put_json(&suite_item_key(&id), &suite)?;
-        self.sled
+        self.store
             .put_raw(&suite_name_key(&name), id.as_bytes())
             .map_err(|e| TestCaseError::Storage(e.to_string()))?;
         Ok(suite)
@@ -736,7 +739,7 @@ impl SledTestCaseStore {
             }
             if new_name != old_name
                 && self
-                    .sled
+                    .store
                     .get_raw(&suite_name_key(&new_name))
                     .map_err(|e| TestCaseError::Storage(e.to_string()))?
                     .is_some()
@@ -781,8 +784,8 @@ impl SledTestCaseStore {
 
         self.put_json(&suite_item_key(id), &suite)?;
         if suite.name != old_name {
-            let _ = self.sled.delete_raw(&suite_name_key(&old_name));
-            self.sled
+            let _ = self.store.delete_raw(&suite_name_key(&old_name));
+            self.store
                 .put_raw(&suite_name_key(&suite.name), id.as_bytes())
                 .map_err(|e| TestCaseError::Storage(e.to_string()))?;
         }
@@ -837,8 +840,8 @@ impl SledTestCaseStore {
                 }
             }
         }
-        let _ = self.sled.delete_raw(&suite_name_key(&suite.name));
-        let _ = self.sled.delete_raw(&suite_item_key(id));
+        let _ = self.store.delete_raw(&suite_name_key(&suite.name));
+        let _ = self.store.delete_raw(&suite_item_key(id));
         Ok(())
     }
 
@@ -1076,13 +1079,13 @@ impl SledTestCaseStore {
     pub fn delete_schedule(&self, id: &str) -> Result<(), TestCaseError> {
         let _ = self.get_schedule(id)?;
         let hist_rows = self
-            .sled
+            .store
             .scan_prefix_raw(&sched_hist_prefix(id))
             .map_err(|e| TestCaseError::Storage(e.to_string()))?;
         for (k, _) in hist_rows {
-            let _ = self.sled.delete_raw(&k);
+            let _ = self.store.delete_raw(&k);
         }
-        let _ = self.sled.delete_raw(&sched_item_key(id));
+        let _ = self.store.delete_raw(&sched_item_key(id));
         Ok(())
     }
 
@@ -1095,14 +1098,14 @@ impl SledTestCaseStore {
 
         // Bound retained audit entries per schedule.
         let mut keys = self
-            .sled
+            .store
             .scan_prefix_raw(&sched_hist_prefix(&entry.schedule_id))
             .map_err(|e| TestCaseError::Storage(e.to_string()))?;
         if keys.len() > MAX_SCHEDULE_HISTORY {
             keys.sort_by(|a, b| a.0.cmp(&b.0));
             let excess = keys.len() - MAX_SCHEDULE_HISTORY;
             for (old_key, _) in keys.into_iter().take(excess) {
-                let _ = self.sled.delete_raw(&old_key);
+                let _ = self.store.delete_raw(&old_key);
             }
         }
         Ok(())
@@ -1126,7 +1129,7 @@ impl SledTestCaseStore {
         if let Ok(Some(sr)) = self.get_json::<SuiteRunRecord>(&suite_run_key(active_id)) {
             return sr.state == SuiteRunState::Running;
         }
-        if let Ok(Some(state_raw)) = self.sled.get_run_state(active_id) {
+        if let Ok(Some(state_raw)) = self.store.get_run_state(active_id) {
             return state_raw.contains("Submitted")
                 || state_raw.contains("Compiling")
                 || state_raw.contains("Pending")
@@ -1144,7 +1147,7 @@ impl SledTestCaseStore {
             *tc_counts.entry(tc.status.as_str().to_string()).or_insert(0) += 1;
         }
         let suites_total = self
-            .sled
+            .store
             .scan_prefix_raw(SUITE_ITEM_PREFIX)
             .map_err(|e| TestCaseError::Storage(e.to_string()))?
             .len() as u64;
@@ -1194,17 +1197,17 @@ scenario:
         status: 200
 "#;
 
-    fn make_store() -> (Arc<SledStore>, SledTestCaseStore, tempfile::TempDir) {
+    fn make_store() -> (Arc<SqlStore>, TestCaseStore, tempfile::TempDir) {
         let dir = tempdir().unwrap();
-        let sled = Arc::new(
-            SledStore::new(&StorageConfig {
+        let store = Arc::new(
+            SqlStore::new(&StorageConfig {
                 data_dir: dir.path().to_path_buf(),
                 ..Default::default()
             })
             .unwrap(),
         );
-        let tc = SledTestCaseStore::new(Arc::clone(&sled));
-        (sled, tc, dir)
+        let tc = TestCaseStore::new(Arc::clone(&store));
+        (store, tc, dir)
     }
 
     #[test]

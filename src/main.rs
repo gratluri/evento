@@ -9,8 +9,7 @@ use engine::compiler::{
 use engine::config::StorageConfig;
 use engine::manager::RunManager;
 use engine::state::{RunOperationalStats, RunState, StepResult};
-use engine::storage::postgres_store::PostgresStore;
-use engine::storage::sled_store::SledStore;
+use engine::storage::SqlStore;
 use mcp::server::{McpBackend, McpServer, McpTransport, validate_dsl_payload};
 use metrics::summarize_results_with_meta;
 use profiles::{
@@ -20,10 +19,10 @@ use profiles::{
 use std::fs;
 use std::process;
 use std::sync::Arc;
-use tokio::sync::RwLock;
 
 pub mod admin;
 pub mod cli;
+pub mod cluster;
 pub mod dsl;
 pub mod engine;
 pub mod mcp;
@@ -102,10 +101,9 @@ async fn main() -> Result<()> {
                 _ephemeral_guard = temp;
             }
 
-            let store = Arc::new(SledStore::new(&config)?);
-            let sled_profiles = Arc::new(SledProfileStore::new(store.clone())?);
-            let profile_registry =
-                Arc::new(ProfileRegistry::new(Some(sled_profiles), file_overlay));
+            let store = Arc::new(SqlStore::connect(&config).await?);
+            let sql_profiles = Arc::new(SledProfileStore::new(store.clone())?);
+            let profile_registry = Arc::new(ProfileRegistry::new(Some(sql_profiles), file_overlay));
 
             let strict_override = strict_vars.then_some(true);
             let (_test_plan, exec_plan, resolved_vars) = prepare_execution_plan(
@@ -142,7 +140,14 @@ async fn main() -> Result<()> {
                 .into_iter()
                 .filter_map(|r| serde_json::from_str(&r).ok())
                 .collect();
-            let summary = summarize_results_with_meta(&parsed_results, meta_opt.as_ref());
+            let summary: crate::metrics::RunSummary = if let Ok(Some(raw_summary)) =
+                store.get_run_summary(&run_id)
+                && let Ok(parsed_summary) = serde_json::from_str(&raw_summary)
+            {
+                parsed_summary
+            } else {
+                summarize_results_with_meta(&parsed_results, meta_opt.as_ref())
+            };
 
             let failed = matches!(run_state, RunState::Failed(_))
                 || summary.business_rules.iter().any(|r| !r.passed)
@@ -338,23 +343,17 @@ async fn main() -> Result<()> {
                 if let Some(dir) = data_dir {
                     config.data_dir = dir;
                 }
-                let sled = Arc::new(SledStore::new(&config)?);
-                let profiles = Arc::new(SledProfileStore::new(sled.clone())?);
-                let testcases = Arc::new(testcases::store::SledTestCaseStore::new(sled.clone()));
-                let pg = if config.postgres_url.is_some() {
-                    PostgresStore::new(&config).await.ok().map(Arc::new)
-                } else {
-                    None
-                };
+                let store = Arc::new(SqlStore::connect(&config).await?);
+                let profiles = Arc::new(SledProfileStore::new(store.clone())?);
+                let testcases = Arc::new(testcases::store::SledTestCaseStore::new(store.clone()));
                 let limiter = Arc::new(admin::server::RunLimiter::new(
                     config.max_concurrent_runs,
                     config.max_active_vus,
                 ));
                 McpBackend::Embedded {
-                    sled,
+                    store,
                     profiles,
                     testcases,
-                    postgres: Arc::new(RwLock::new(pg)),
                     limiter,
                     prometheus: None,
                 }
@@ -373,7 +372,7 @@ async fn main() -> Result<()> {
             port,
             mcp_port,
             no_mcp,
-            postgres_url,
+            database_url,
             data_dir,
             max_concurrent_runs,
             max_active_vus,
@@ -384,11 +383,15 @@ async fn main() -> Result<()> {
             retention_ttl,
             retention_max_runs,
             retention_sweep_interval,
+            manager_only,
+            grpc_port,
+            worker_token,
+            manager_id,
         } => {
             let mut config = StorageConfig::default();
-            if let Some(url) = postgres_url {
+            if let Some(url) = database_url {
                 let trimmed = url.trim().to_string();
-                config.postgres_url = if trimmed.is_empty() {
+                config.database_url = if trimmed.is_empty() {
                     None
                 } else {
                     Some(trimmed)
@@ -431,15 +434,130 @@ async fn main() -> Result<()> {
 
             if let Some(profiles_path) = profiles {
                 let overlay = FileProfileLoader::load_file(&profiles_path)?;
-                let temp_sled = Arc::new(SledStore::new(&config)?);
-                let profile_store = SledProfileStore::new(Arc::clone(&temp_sled))?;
+                let temp_store = Arc::new(SqlStore::connect(&config).await?);
+                let profile_store = SledProfileStore::new(Arc::clone(&temp_store))?;
                 overlay.seed_into_store(&profile_store)?;
-                temp_sled.flush()?;
+                temp_store.flush()?;
             }
 
+            let effective_manager_id = manager_id
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    std::env::var("EVENTO_MANAGER_ID")
+                        .ok()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                })
+                .unwrap_or_else(cluster::default_manager_id);
+            let effective_worker_token = worker_token
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    std::env::var("EVENTO_WORKER_TOKEN")
+                        .ok()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                });
+            let cluster_cfg = cluster::ClusterServerConfig {
+                manager_id: effective_manager_id,
+                manager_only,
+                grpc_port,
+                worker_token: effective_worker_token,
+                embedded_worker_max_vus: config.max_active_vus,
+            };
+
             let embedded_mcp = if no_mcp { None } else { Some(mcp_port) };
-            admin::server::start_admin_server(host, port, config, embedded_mcp, server_auth)
-                .await?;
+            admin::server::start_admin_server(
+                host,
+                port,
+                config,
+                embedded_mcp,
+                server_auth,
+                cluster_cfg,
+            )
+            .await?;
+        }
+        Commands::Worker {
+            manager,
+            max_vus,
+            worker_token,
+            worker_id,
+        } => {
+            let manager_url = manager
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    std::env::var("EVENTO_MANAGER_URL")
+                        .ok()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                })
+                .ok_or_else(|| {
+                    anyhow::anyhow!("--manager <URL> (or EVENTO_MANAGER_URL) is required")
+                })?;
+            let resolved_max_vus = max_vus
+                .or_else(|| {
+                    std::env::var("EVENTO_WORKER_MAX_VUS")
+                        .ok()
+                        .and_then(|s| s.trim().parse::<u32>().ok())
+                })
+                .unwrap_or(100)
+                .max(1);
+            let mut cfg = cluster::worker_agent::WorkerAgentConfig::remote_default(
+                manager_url,
+                resolved_max_vus,
+            );
+            if let Some(id) = worker_id
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    std::env::var("EVENTO_WORKER_ID")
+                        .ok()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                })
+            {
+                cfg.worker_id = id;
+            }
+            cfg.worker_token = worker_token
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    std::env::var("EVENTO_WORKER_TOKEN")
+                        .ok()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                });
+
+            let cancel = tokio_util::sync::CancellationToken::new();
+            let cancel_sig = cancel.clone();
+            tokio::spawn(async move {
+                #[cfg(unix)]
+                {
+                    let mut sigterm =
+                        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                            .ok();
+                    tokio::select! {
+                        _ = tokio::signal::ctrl_c() => {}
+                        _ = async {
+                            if let Some(ref mut s) = sigterm {
+                                let _ = s.recv().await;
+                            } else {
+                                std::future::pending::<()>().await;
+                            }
+                        } => {}
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = tokio::signal::ctrl_c().await;
+                }
+                cancel_sig.cancel();
+            });
+
+            let agent = cluster::worker_agent::WorkerAgent::new(cfg);
+            agent.run(cancel).await?;
         }
         Commands::Profiles {
             server,
@@ -810,8 +928,8 @@ async fn handle_profiles_cli(
     if let Some(dir) = data_dir {
         config.data_dir = dir;
     }
-    let sled = Arc::new(SledStore::new(&config)?);
-    let store = SledProfileStore::new(sled)?;
+    let sql_store = Arc::new(SqlStore::connect(&config).await?);
+    let store = SledProfileStore::new(sql_store)?;
 
     match action {
         ProfileCommands::List { env, kind, scope } => {

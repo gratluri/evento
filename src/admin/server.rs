@@ -1,8 +1,12 @@
 use crate::admin::auth::{ServerAuthConfig, server_auth_middleware};
 use crate::admin::metrics::{PrometheusMetrics, http_metrics_middleware};
+use crate::cluster::coordinator::ClusterCoordinator;
+use crate::cluster::manager_grpc::{ManagerGrpcService, serve_manager_grpc};
+use crate::cluster::worker_agent::{WorkerAgent, WorkerAgentConfig};
+use crate::cluster::{ClusterServerConfig, LEADER_LEASE_TTL_SECS, LEASE_RETENTION, local_hostname};
 use crate::engine::config::StorageConfig;
-use crate::engine::storage::postgres_store::PostgresStore;
-use crate::engine::storage::sled_store::SledStore;
+use crate::engine::storage::ControlPlaneStore;
+use crate::engine::storage::sql_store::{SqlStore, StorageBackendKind};
 use crate::mcp::server::{McpBackend, McpServer, McpTransport};
 use crate::profiles::SledProfileStore;
 use crate::testcases::scheduler::TestScheduler;
@@ -26,6 +30,11 @@ use tracing::{error, info, warn};
 #[derive(Serialize, Clone)]
 pub struct SystemStatus {
     pub evento_core: String,
+    pub storage_backend: String,
+    pub storage_status: String,
+    pub cluster_mode: String,
+    pub managers_online: usize,
+    pub workers_online: usize,
     pub sled_store: String,
     pub postgres_store: String,
     pub mcp_server: String,
@@ -143,15 +152,15 @@ impl Drop for RunPermit {
 pub struct AppState {
     pub status: Arc<RwLock<SystemStatus>>,
     pub metrics_history: Arc<RwLock<VecDeque<SystemMetricSnapshot>>>,
-    pub sled: Arc<SledStore>,
+    pub store: Arc<SqlStore>,
     pub profiles: Arc<SledProfileStore>,
     pub testcases: Arc<SledTestCaseStore>,
-    pub postgres: Arc<RwLock<Option<Arc<PostgresStore>>>>,
     pub limiter: Arc<RunLimiter>,
     pub auth: Arc<ServerAuthConfig>,
     pub prometheus: Arc<PrometheusMetrics>,
     pub retention_ttl: Option<Duration>,
     pub retention_max_runs: Option<usize>,
+    pub distributed_dispatch: bool,
 }
 
 #[get("/health")]
@@ -164,11 +173,16 @@ async fn health() -> impl Responder {
 
 #[get("/metrics")]
 async fn prometheus_metrics(data: web::Data<AppState>) -> impl Responder {
-    if let Ok(runs) = data.sled.list_runs() {
+    if let Ok(runs) = data.store.list_runs() {
         data.prometheus.set_sled_runs_stored(runs.len() as u64);
     }
     if let Ok(summary) = data.testcases.counts_summary() {
         data.prometheus.set_testcase_inventory(&summary);
+    }
+    if let Ok(topo) =
+        crate::cluster::topology::build_cluster_topology(&data.store, Utc::now()).await
+    {
+        data.prometheus.set_cluster_topology(&topo.summary);
     }
     let body = data.prometheus.render(&data.limiter);
     HttpResponse::Ok()
@@ -178,7 +192,13 @@ async fn prometheus_metrics(data: web::Data<AppState>) -> impl Responder {
 
 #[get("/api/status")]
 async fn status(data: web::Data<AppState>) -> impl Responder {
-    let current_status = data.status.read().await.clone();
+    let mut current_status = data.status.read().await.clone();
+    if let Ok(topo) =
+        crate::cluster::topology::build_cluster_topology(&data.store, Utc::now()).await
+    {
+        current_status.managers_online = topo.summary.managers_online;
+        current_status.workers_online = topo.summary.workers_online;
+    }
     HttpResponse::Ok().json(current_status)
 }
 
@@ -241,6 +261,7 @@ pub fn configure_admin_routes(cfg: &mut web::ServiceConfig) {
         .service(prometheus_metrics)
         .service(status);
     crate::admin::api::configure_api_routes(cfg);
+    crate::admin::cluster_api::configure_cluster_routes(cfg);
     cfg.service(index).service(serve_ui_asset);
 }
 
@@ -250,46 +271,85 @@ pub async fn start_admin_server(
     config: StorageConfig,
     mcp_port: Option<u16>,
     auth: Arc<ServerAuthConfig>,
+    cluster: ClusterServerConfig,
 ) -> Result<()> {
     info!("Starting Evento Admin UI & API on http://{}:{}", host, port);
 
-    let sled_store = Arc::new(SledStore::new(&config)?);
-    let profile_store = Arc::new(SledProfileStore::new(sled_store.clone())?);
-    let testcase_store = Arc::new(SledTestCaseStore::new(sled_store.clone()));
+    let sql_store = Arc::new(SqlStore::connect(&config).await?);
+    let profile_store = Arc::new(SledProfileStore::new(sql_store.clone())?);
+    let testcase_store = Arc::new(SledTestCaseStore::new(sql_store.clone()));
     let limiter = Arc::new(RunLimiter::new(
         config.max_concurrent_runs,
         config.max_active_vus,
     ));
     let prometheus = Arc::new(PrometheusMetrics::new());
-    if let Ok(initial_runs) = sled_store.list_runs() {
+    if let Ok(initial_runs) = sql_store.list_runs() {
         prometheus.set_sled_runs_stored(initial_runs.len() as u64);
     }
     if let Ok(summary) = testcase_store.counts_summary() {
         prometheus.set_testcase_inventory(&summary);
     }
 
-    // Probe optional Postgres analytics store once at startup
-    let (initial_pg, initial_pg_status) = match &config.postgres_url {
-        Some(_) => match PostgresStore::new(&config).await {
-            Ok(pg) => {
-                info!("Connected to Postgres analytics store");
-                (Some(Arc::new(pg)), "Green".to_string())
-            }
-            Err(e) => {
-                warn!(
-                    "Postgres unavailable at startup ({}); degrading gracefully to Sled-only",
-                    e
-                );
-                (None, "Offline (Sled fallback)".to_string())
-            }
-        },
-        None => {
-            info!("No DATABASE_URL configured; running in local Sled-only mode");
-            (None, "Disabled (Sled-only)".to_string())
-        }
-    };
+    let backend_kind = sql_store.backend_kind();
+    let backend_label = backend_kind.as_str().to_string();
+    info!(backend = %backend_label, manager_id = %cluster.manager_id, manager_only = cluster.manager_only, "Initialized unified SQL storage");
 
-    let postgres_handle = Arc::new(RwLock::new(initial_pg));
+    let hostname = local_hostname();
+    let http_addr = format!("http://{host}:{port}");
+    let grpc_listener = tokio::net::TcpListener::bind((host.as_str(), cluster.grpc_port)).await?;
+    let local_grpc_port = grpc_listener.local_addr()?.port();
+    let grpc_addr = format!("http://{host}:{local_grpc_port}");
+    let coordinator = ClusterCoordinator::new(
+        sql_store.clone(),
+        cluster.manager_id.clone(),
+        hostname,
+        http_addr,
+        grpc_addr,
+        cluster.manager_only,
+    )
+    .with_prometheus(Arc::clone(&prometheus));
+    let now = Utc::now();
+    if let Err(e) = coordinator.heartbeat_manager_once(0.0, 0.0, now).await {
+        warn!(manager_id = %cluster.manager_id, "initial manager registration heartbeat failed: {e}");
+    }
+    let cluster_cancel = tokio_util::sync::CancellationToken::new();
+    coordinator.spawn_background_tasks(None, cluster_cancel.clone());
+
+    let grpc_service = ManagerGrpcService::new(
+        sql_store.clone(),
+        profile_store.clone(),
+        coordinator.clone(),
+        cluster.worker_token.clone(),
+        Some(prometheus.clone()),
+    );
+    let grpc_cancel = cluster_cancel.clone();
+    tokio::spawn(async move {
+        if let Err(e) = serve_manager_grpc(grpc_listener, grpc_service, grpc_cancel).await {
+            error!("Cluster gRPC server exited with error: {e:#}");
+        }
+    });
+
+    if !cluster.manager_only {
+        let mut embedded_cfg = WorkerAgentConfig::remote_default(
+            format!("http://127.0.0.1:{local_grpc_port}"),
+            cluster.embedded_worker_max_vus,
+        );
+        embedded_cfg.worker_id = format!("{}-embedded", cluster.manager_id);
+        embedded_cfg.kind = "embedded".to_string();
+        embedded_cfg.worker_token = cluster.worker_token.clone();
+        let embedded_cancel = cluster_cancel.clone();
+        tokio::spawn(async move {
+            let agent = WorkerAgent::new(embedded_cfg);
+            if let Err(e) = agent.run(embedded_cancel).await {
+                error!("Embedded worker agent exited with error: {e:#}");
+            }
+        });
+    }
+
+    let initial_pg_status = match backend_kind {
+        StorageBackendKind::Postgres => "Green".to_string(),
+        StorageBackendKind::Sqlite => "Disabled (SQLite)".to_string(),
+    };
 
     let initial_mcp_status = if let Some(mp) = mcp_port {
         format!("Green (:{})", mp)
@@ -299,6 +359,11 @@ pub async fn start_admin_server(
 
     let shared_status = Arc::new(RwLock::new(SystemStatus {
         evento_core: "Active".to_string(),
+        storage_backend: backend_label,
+        storage_status: "Healthy".to_string(),
+        cluster_mode: coordinator.mode.clone(),
+        managers_online: 1,
+        workers_online: usize::from(!cluster.manager_only),
         sled_store: "Green".to_string(),
         postgres_store: initial_pg_status,
         mcp_server: initial_mcp_status,
@@ -307,7 +372,7 @@ pub async fn start_admin_server(
     }));
 
     // Spawn Simulator Server on port + 1
-    let sim_store = sled_store.clone();
+    let sim_store = sql_store.clone();
     let sim_port = port + 1;
     tokio::spawn(async move {
         if let Err(e) = crate::simulator::server::run_simulator(sim_port, sim_store).await {
@@ -318,10 +383,9 @@ pub async fn start_admin_server(
     // Spawn Embedded MCP Server (SSE) if enabled
     if let Some(mp) = mcp_port {
         let mcp_backend = McpBackend::Embedded {
-            sled: sled_store.clone(),
+            store: sql_store.clone(),
             profiles: profile_store.clone(),
             testcases: testcase_store.clone(),
-            postgres: postgres_handle.clone(),
             limiter: limiter.clone(),
             prometheus: Some(prometheus.clone()),
         };
@@ -350,34 +414,39 @@ pub async fn start_admin_server(
     let app_state = web::Data::new(AppState {
         status: shared_status.clone(),
         metrics_history: metrics_history.clone(),
-        sled: sled_store.clone(),
+        store: sql_store.clone(),
         profiles: profile_store.clone(),
         testcases: testcase_store.clone(),
-        postgres: postgres_handle.clone(),
         limiter: limiter.clone(),
         auth: Arc::clone(&auth),
         prometheus: prometheus.clone(),
         retention_ttl: config.retention_ttl,
         retention_max_runs: config.retention_max_runs,
+        distributed_dispatch: true,
     });
 
-    // Spawn Test Case & Suite Scheduler background loop
+    let scheduler_coord = coordinator.clone();
+    let scheduler_manager_id = cluster.manager_id.clone();
     let scheduler = TestScheduler::new(TestExecutionContext {
-        sled: sled_store.clone(),
+        store: sql_store.clone(),
         profiles: profile_store.clone(),
         testcases: testcase_store.clone(),
-        postgres: postgres_handle.clone(),
         limiter: limiter.clone(),
         prometheus: Some(prometheus.clone()),
     });
     tokio::spawn(async move {
-        scheduler.run_loop().await;
+        scheduler
+            .run_loop_with_lease(
+                scheduler_manager_id,
+                Arc::clone(&scheduler_coord.is_scheduler_leader),
+            )
+            .await;
     });
 
-    // Spawn Background Health Monitor (reuses Postgres pool, never creates a pool per tick)
+    // Spawn Background Health Monitor
     let monitor_status = shared_status.clone();
     let monitor_config = config.clone();
-    let monitor_pg = postgres_handle.clone();
+    let health_store = sql_store.clone();
     tokio::spawn(async move {
         let start_time = Instant::now();
         let mut interval = tokio::time::interval(Duration::from_millis(
@@ -388,38 +457,37 @@ pub async fn start_admin_server(
             interval.tick().await;
             let uptime = start_time.elapsed().as_secs();
 
-            let sled_status = if monitor_config.sled_dir().exists() {
+            let ping_ok = match health_store.ping_async().await {
+                Ok(()) => true,
+                Err(e) => {
+                    warn!("SQL storage health ping failed: {}", e);
+                    false
+                }
+            };
+            let storage_status = if ping_ok {
+                "Healthy".to_string()
+            } else {
+                "Degraded".to_string()
+            };
+            let sled_status = if ping_ok {
                 "Green".to_string()
             } else {
                 "Offline".to_string()
             };
-
-            let pg_status = if monitor_config.postgres_url.is_some() {
-                let existing = monitor_pg.read().await.clone();
-                match existing {
-                    Some(pg) => match pg.ping().await {
-                        Ok(()) => "Green".to_string(),
-                        Err(e) => {
-                            warn!("Postgres health ping failed: {}", e);
-                            *monitor_pg.write().await = None;
-                            "Offline (Sled fallback)".to_string()
-                        }
-                    },
-                    None => match PostgresStore::new(&monitor_config).await {
-                        Ok(pg) => {
-                            info!("Reconnected to Postgres analytics store");
-                            *monitor_pg.write().await = Some(Arc::new(pg));
-                            "Green".to_string()
-                        }
-                        Err(_) => "Offline (Sled fallback)".to_string(),
-                    },
+            let pg_status = match health_store.backend_kind() {
+                StorageBackendKind::Postgres => {
+                    if ping_ok {
+                        "Green".to_string()
+                    } else {
+                        "Offline".to_string()
+                    }
                 }
-            } else {
-                "Disabled (Sled-only)".to_string()
+                StorageBackendKind::Sqlite => "Disabled (SQLite)".to_string(),
             };
 
             let mut write_lock = monitor_status.write().await;
             write_lock.uptime_seconds = uptime;
+            write_lock.storage_status = storage_status;
             write_lock.sled_store = sled_status;
             write_lock.postgres_store = pg_status;
         }
@@ -427,7 +495,7 @@ pub async fn start_admin_server(
 
     // Spawn System Metrics Collector
     let monitor_metrics = metrics_history.clone();
-    let monitor_store = sled_store.clone();
+    let monitor_store = sql_store.clone();
     let monitor_tc = testcase_store.clone();
     let monitor_prom = prometheus.clone();
     tokio::spawn(async move {
@@ -499,10 +567,11 @@ pub async fn start_admin_server(
         }
     });
 
-    // Spawn periodic Sled retention sweeper when TTL or max_runs is enabled
+    // Spawn periodic retention sweeper when TTL or max_runs is enabled (leader-lease guarded)
     if config.retention_ttl.is_some() || config.retention_max_runs.is_some() {
-        let ret_store = sled_store.clone();
+        let ret_store = sql_store.clone();
         let ret_prom = prometheus.clone();
+        let ret_manager_id = cluster.manager_id.clone();
         let ttl = config.retention_ttl;
         let max_runs = config.retention_max_runs;
         let sweep_interval = config.retention_sweep_interval.max(Duration::from_secs(1));
@@ -513,14 +582,28 @@ pub async fn start_admin_server(
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 ticker.tick().await;
-                match ret_store.prune_runs(ttl, max_runs, Utc::now()) {
+                let now = Utc::now();
+                let acquired = match ret_store
+                    .try_acquire_lease(LEASE_RETENTION, &ret_manager_id, LEADER_LEASE_TTL_SECS, now)
+                    .await
+                {
+                    Ok(v) => v,
+                    Err(e) => {
+                        warn!(manager_id = %ret_manager_id, "retention lease check failed: {e}");
+                        false
+                    }
+                };
+                if !acquired {
+                    continue;
+                }
+                match ret_store.prune_runs(ttl, max_runs, now) {
                     Ok(report) => {
                         if report.deleted > 0 {
                             info!(
                                 scanned = report.scanned,
                                 deleted = report.deleted,
                                 skipped_active = report.skipped_active,
-                                "sled retention sweep pruned expired/excess runs"
+                                "retention sweep pruned expired/excess runs"
                             );
                             ret_prom.add_retention_pruned(report.deleted as u64);
                         }
@@ -529,7 +612,7 @@ pub async fn start_admin_server(
                         }
                     }
                     Err(e) => {
-                        warn!("sled retention sweep failed: {}", e);
+                        warn!("retention sweep failed: {}", e);
                     }
                 }
             }
@@ -547,10 +630,12 @@ pub async fn start_admin_server(
     .run()
     .await?;
 
-    if let Err(e) = sled_store.flush() {
-        warn!("Failed to flush Sled store on shutdown: {}", e);
+    cluster_cancel.cancel();
+
+    if let Err(e) = sql_store.flush() {
+        warn!("Failed to flush SQL store on shutdown: {}", e);
     } else {
-        info!("Flushed Sled store cleanly on shutdown");
+        info!("Flushed SQL store cleanly on shutdown");
     }
 
     Ok(())

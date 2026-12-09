@@ -1,0 +1,4473 @@
+use crate::engine::config::StorageConfig;
+use crate::engine::state::{StepResult, StepStatus};
+use crate::engine::storage::{
+    ArtifactStore, ControlPlaneStore, ManagerRecord, MetricBucketRecord, MetricsStore,
+    RunArtifactRecord, RunShardRecord, StepTraceRecord, WorkerRecord,
+};
+use anyhow::{Context, Result, anyhow, bail};
+use async_trait::async_trait;
+use chrono::{DateTime, SecondsFormat, Utc};
+use flate2::Compression;
+use flate2::read::GzDecoder;
+use flate2::write::GzEncoder;
+use serde::{Deserialize, Serialize};
+use sqlx::postgres::{PgPool, PgPoolOptions};
+use sqlx::sqlite::{
+    SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions, SqliteSynchronous,
+};
+use sqlx::{QueryBuilder, Row};
+use std::fs;
+use std::future::Future;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+/// Maximum uncompressed size (25 MiB) permitted for run-scoped artifacts in SQL storage.
+pub const MAX_ARTIFACT_UNCOMPRESSED_BYTES: usize = 25 * 1024 * 1024;
+
+/// Active SQL persistence engine selected at startup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StorageBackendKind {
+    Sqlite,
+    Postgres,
+}
+
+impl StorageBackendKind {
+    /// Human-readable backend label reported by `/api/status` and logs.
+    #[must_use]
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Sqlite => "SQLite",
+            Self::Postgres => "PostgreSQL",
+        }
+    }
+}
+
+/// Normalized summary item returned by paginated `GET /api/v1/tests/runs` and MCP `list_runs`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RunListItem {
+    pub run_id: String,
+    pub namespace: String,
+    pub env: String,
+    pub state: serde_json::Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<u64>,
+    pub replayable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_case_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_case_version: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suite_run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule_id: Option<String>,
+}
+
+/// Filter and pagination options for [`SqlStore::list_runs_paginated`].
+#[derive(Debug, Clone, Default)]
+pub struct RunListFilter {
+    pub limit: Option<usize>,
+    pub offset: Option<usize>,
+    pub namespace: Option<String>,
+    pub state: Option<String>,
+    pub env: Option<String>,
+    pub test_case_id: Option<String>,
+    pub suite_run_id: Option<String>,
+    pub schedule_id: Option<String>,
+}
+
+/// Paginated response envelope returned when query parameters are supplied.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PaginatedRuns {
+    pub items: Vec<RunListItem>,
+    pub total: usize,
+    pub limit: usize,
+    pub offset: usize,
+}
+
+/// Summary report produced by [`SqlStore::prune_runs`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RetentionPruneReport {
+    pub scanned: usize,
+    pub deleted: usize,
+    pub skipped_active: usize,
+}
+
+#[derive(Clone, Debug)]
+enum SqlBackend {
+    Sqlite(SqlitePool),
+    Postgres(PgPool),
+}
+
+#[derive(Debug)]
+struct SqlStoreInner {
+    backend: SqlBackend,
+    data_dir: PathBuf,
+}
+
+/// Unified SQLite (local) and PostgreSQL (Kubernetes) persistence store.
+#[derive(Clone, Debug)]
+pub struct SqlStore {
+    inner: Arc<SqlStoreInner>,
+}
+
+fn sql_runtime() -> &'static tokio::runtime::Runtime {
+    static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+    RT.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("evento-sql")
+            .enable_all()
+            .build()
+            .expect("failed to initialize evento SQL runtime")
+    })
+}
+
+fn run_sync<F, T>(fut: F) -> Result<T>
+where
+    F: Future<Output = Result<T>> + Send + 'static,
+    T: Send + 'static,
+{
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    sql_runtime().spawn(async move {
+        let res = fut.await;
+        let _ = tx.send(res);
+    });
+    rx.recv()
+        .map_err(|_| anyhow!("SQL runtime worker channel closed unexpectedly"))?
+}
+
+async fn run_async<F, T>(fut: F) -> Result<T>
+where
+    F: Future<Output = Result<T>> + Send + 'static,
+    T: Send + 'static,
+{
+    sql_runtime()
+        .spawn(fut)
+        .await
+        .map_err(|e| anyhow!("SQL runtime task failed: {e}"))?
+}
+
+fn fmt_ts(dt: DateTime<Utc>) -> String {
+    dt.to_rfc3339_opts(SecondsFormat::Micros, true)
+}
+
+fn parse_ts(s: &str) -> Result<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(s)
+        .map(|dt| dt.with_timezone(&Utc))
+        .with_context(|| format!("invalid RFC3339 timestamp '{s}'"))
+}
+
+fn parse_opt_ts(s: Option<String>) -> Option<DateTime<Utc>> {
+    s.as_deref()
+        .and_then(|raw| DateTime::parse_from_rfc3339(raw).ok())
+        .map(|dt| dt.with_timezone(&Utc))
+}
+
+fn parse_optional_datetime(val: Option<&serde_json::Value>) -> Option<DateTime<Utc>> {
+    val.and_then(|v| v.as_str())
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| dt.with_timezone(&Utc))
+}
+
+fn escape_like_prefix(prefix: &str) -> String {
+    let mut out = String::with_capacity(prefix.len() + 2);
+    for ch in prefix.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('%');
+    out
+}
+
+fn normalize_state_fields(state_json: &str) -> (String, Option<String>) {
+    match serde_json::from_str::<serde_json::Value>(state_json) {
+        Ok(serde_json::Value::String(s)) => (s, None),
+        Ok(serde_json::Value::Object(map)) => {
+            if let Some(reason_val) = map.get("Failed") {
+                let reason = reason_val
+                    .as_str()
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| reason_val.to_string());
+                ("Failed".to_string(), Some(reason))
+            } else if let Some((first_key, _)) = map.iter().next() {
+                (first_key.clone(), None)
+            } else {
+                ("Unknown".to_string(), None)
+            }
+        }
+        _ => ("Unknown".to_string(), None),
+    }
+}
+
+fn parse_profile_key_parts(key: &str) -> (String, String, String, String) {
+    let rest = key.strip_prefix("profile:").unwrap_or(key);
+    let mut parts = rest.splitn(3, ':');
+    let env = parts.next().unwrap_or("default").to_string();
+    let kind = parts.next().unwrap_or("unknown").to_string();
+    let tail = parts.next().unwrap_or("");
+    if kind == "variables"
+        && let Some((scope, name)) = tail.split_once(':')
+    {
+        return (env, kind, scope.to_string(), name.to_string());
+    }
+    (env, kind, String::new(), tail.to_string())
+}
+
+struct NormalizedFilters {
+    ns_exact: Option<String>,
+    ns_like: Option<String>,
+    state_mode: Option<StateFilterMode>,
+    env_lower: Option<String>,
+    test_case_id: Option<String>,
+    suite_run_id: Option<String>,
+    schedule_id: Option<String>,
+    limit: i64,
+    offset: i64,
+}
+
+enum StateFilterMode {
+    Active,
+    ExactLower(String),
+}
+
+impl NormalizedFilters {
+    fn from_filter(filter: &RunListFilter) -> Self {
+        let ns_trimmed = filter
+            .namespace
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let ns_exact = ns_trimmed.map(ToOwned::to_owned);
+        let ns_like = ns_trimmed.map(|s| escape_like_prefix(&format!("{s}/")));
+
+        let state_mode = filter
+            .state
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                let lower = s.to_ascii_lowercase();
+                if lower == "active" {
+                    StateFilterMode::Active
+                } else {
+                    StateFilterMode::ExactLower(lower)
+                }
+            });
+
+        let norm_opt = |v: &Option<String>| {
+            v.as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+        };
+
+        let limit = filter.limit.unwrap_or(50).clamp(1, 500) as i64;
+        let offset = filter.offset.unwrap_or(0) as i64;
+
+        Self {
+            ns_exact,
+            ns_like,
+            state_mode,
+            env_lower: norm_opt(&filter.env).map(|s| s.to_ascii_lowercase()),
+            test_case_id: norm_opt(&filter.test_case_id),
+            suite_run_id: norm_opt(&filter.suite_run_id),
+            schedule_id: norm_opt(&filter.schedule_id),
+            limit,
+            offset,
+        }
+    }
+}
+
+struct ParsedPlanMeta {
+    namespace: String,
+    env: String,
+    trace_mode: String,
+    virtual_users: i32,
+    submitted_at: Option<DateTime<Utc>>,
+    replayed_from_run_id: Option<String>,
+    test_case_id: Option<String>,
+    test_case_version: Option<i32>,
+    suite_run_id: Option<String>,
+    schedule_id: Option<String>,
+}
+
+impl ParsedPlanMeta {
+    fn from_plan_json(plan_json: &str) -> Self {
+        let val: serde_json::Value =
+            serde_json::from_str(plan_json).unwrap_or(serde_json::Value::Null);
+        let namespace = val
+            .get("namespace")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let env = val
+            .pointer("/config/env")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("default")
+            .to_string();
+        let trace_mode = val
+            .pointer("/config/trace_mode")
+            .and_then(|v| v.as_str())
+            .unwrap_or("full")
+            .to_string();
+        let virtual_users = val
+            .pointer("/config/virtual_users")
+            .and_then(|v| v.as_i64())
+            .and_then(|n| i32::try_from(n).ok())
+            .unwrap_or(1);
+        let submitted_at = parse_optional_datetime(val.pointer("/metadata/submitted_at"));
+        let replayed_from_run_id = val
+            .pointer("/metadata/replayed_from_run_id")
+            .and_then(|v| v.as_str())
+            .map(ToOwned::to_owned);
+        let test_case_id = val
+            .pointer("/metadata/test_case_id")
+            .and_then(|v| v.as_str())
+            .map(ToOwned::to_owned);
+        let test_case_version = val
+            .pointer("/metadata/test_case_version")
+            .and_then(|v| v.as_i64())
+            .and_then(|n| i32::try_from(n).ok());
+        let suite_run_id = val
+            .pointer("/metadata/suite_run_id")
+            .and_then(|v| v.as_str())
+            .map(ToOwned::to_owned);
+        let schedule_id = val
+            .pointer("/metadata/schedule_id")
+            .and_then(|v| v.as_str())
+            .map(ToOwned::to_owned);
+
+        Self {
+            namespace,
+            env,
+            trace_mode,
+            virtual_users,
+            submitted_at,
+            replayed_from_run_id,
+            test_case_id,
+            test_case_version,
+            suite_run_id,
+            schedule_id,
+        }
+    }
+}
+
+struct ParsedStepTraceFields {
+    iteration: i64,
+    task_id: String,
+    step_name: String,
+    retry_attempt: i32,
+    status: String,
+    latency_ms: i64,
+    executed_at: DateTime<Utc>,
+}
+
+impl ParsedStepTraceFields {
+    fn from_value(value: &str) -> Self {
+        if let Ok(sr) = serde_json::from_str::<StepResult>(value) {
+            let status = match sr.status {
+                StepStatus::Success => "Success".to_string(),
+                StepStatus::Failed(_) => "Failed".to_string(),
+            };
+            return Self {
+                iteration: i64::try_from(sr.iteration).unwrap_or(i64::MAX),
+                task_id: sr.task_id,
+                step_name: sr.step_name,
+                retry_attempt: i32::try_from(sr.retry_attempt).unwrap_or(i32::MAX),
+                status,
+                latency_ms: i64::try_from(sr.latency_ms).unwrap_or(i64::MAX),
+                executed_at: sr.executed_at,
+            };
+        }
+        Self {
+            iteration: 0,
+            task_id: String::new(),
+            step_name: String::new(),
+            retry_attempt: 1,
+            status: "Context".to_string(),
+            latency_ms: 0,
+            executed_at: Utc::now(),
+        }
+    }
+}
+
+impl SqlStore {
+    /// Opens the SQL store synchronously (safe inside both sync code and any Tokio runtime).
+    pub fn new(config: &StorageConfig) -> Result<Self> {
+        let cfg = config.clone();
+        run_sync(Self::connect_and_init(cfg))
+    }
+
+    /// Opens the SQL store asynchronously on the internal SQL runtime.
+    pub async fn connect(config: &StorageConfig) -> Result<Self> {
+        let cfg = config.clone();
+        run_async(Self::connect_and_init(cfg)).await
+    }
+
+    async fn connect_and_init(config: StorageConfig) -> Result<Self> {
+        let backend = match config
+            .database_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(url) if url.starts_with("postgres://") || url.starts_with("postgresql://") => {
+                let pool = PgPoolOptions::new()
+                    .max_connections(20)
+                    .acquire_timeout(Duration::from_secs(5))
+                    .connect(url)
+                    .await
+                    .with_context(|| "Failed to connect to PostgreSQL database")?;
+                init_postgres_schema(&pool).await?;
+                SqlBackend::Postgres(pool)
+            }
+            Some(url) if url.starts_with("sqlite:") => {
+                if !config.data_dir.exists() {
+                    fs::create_dir_all(&config.data_dir).with_context(|| {
+                        format!("Failed to create data directory at {:?}", config.data_dir)
+                    })?;
+                }
+                let opts = SqliteConnectOptions::from_str(url)
+                    .with_context(|| format!("Invalid SQLite URL '{url}'"))?
+                    .create_if_missing(true)
+                    .journal_mode(SqliteJournalMode::Wal)
+                    .synchronous(SqliteSynchronous::Normal)
+                    .busy_timeout(Duration::from_secs(10))
+                    .foreign_keys(true);
+                let pool = SqlitePoolOptions::new()
+                    .max_connections(8)
+                    .connect_with(opts)
+                    .await
+                    .with_context(|| format!("Failed to open SQLite database '{url}'"))?;
+                init_sqlite_schema(&pool).await?;
+                SqlBackend::Sqlite(pool)
+            }
+            Some(other) => {
+                bail!(
+                    "Unsupported DATABASE_URL scheme '{}': expected postgres://, postgresql://, or sqlite:",
+                    other.split(':').next().unwrap_or(other)
+                );
+            }
+            None => {
+                if !config.data_dir.exists() {
+                    fs::create_dir_all(&config.data_dir).with_context(|| {
+                        format!("Failed to create data directory at {:?}", config.data_dir)
+                    })?;
+                }
+                let db_path = config.sqlite_path();
+                let opts = SqliteConnectOptions::new()
+                    .filename(&db_path)
+                    .create_if_missing(true)
+                    .journal_mode(SqliteJournalMode::Wal)
+                    .synchronous(SqliteSynchronous::Normal)
+                    .busy_timeout(Duration::from_secs(10))
+                    .foreign_keys(true);
+                let pool = SqlitePoolOptions::new()
+                    .max_connections(8)
+                    .connect_with(opts)
+                    .await
+                    .with_context(|| format!("Failed to open SQLite database at {:?}", db_path))?;
+                init_sqlite_schema(&pool).await?;
+                SqlBackend::Sqlite(pool)
+            }
+        };
+
+        Ok(Self {
+            inner: Arc::new(SqlStoreInner {
+                backend,
+                data_dir: config.data_dir,
+            }),
+        })
+    }
+
+    /// Returns the root data directory (`master.key`, SQLite file).
+    #[must_use]
+    pub fn data_dir(&self) -> &Path {
+        &self.inner.data_dir
+    }
+
+    /// Returns which SQL backend (`SQLite` or `PostgreSQL`) is active.
+    #[must_use]
+    pub fn backend_kind(&self) -> StorageBackendKind {
+        match &self.inner.backend {
+            SqlBackend::Sqlite(_) => StorageBackendKind::Sqlite,
+            SqlBackend::Postgres(_) => StorageBackendKind::Postgres,
+        }
+    }
+
+    /// Verifies database connectivity (`SELECT 1`).
+    pub async fn ping_async(&self) -> Result<()> {
+        let inner = Arc::clone(&self.inner);
+        run_async(async move { inner.ping_impl().await }).await
+    }
+
+    /// Synchronous health ping (`SELECT 1`).
+    pub fn ping(&self) -> Result<()> {
+        let inner = Arc::clone(&self.inner);
+        run_sync(async move { inner.ping_impl().await })
+    }
+
+    /// Inserts raw bytes under `key` (profiles or catalog entities).
+    pub fn put_raw(&self, key: &str, value: &[u8]) -> Result<()> {
+        let inner = Arc::clone(&self.inner);
+        let key = key.to_string();
+        let value = value.to_vec();
+        run_sync(async move { inner.put_raw_impl(&key, &value).await })
+    }
+
+    /// Retrieves raw bytes stored under `key`.
+    pub fn get_raw(&self, key: &str) -> Result<Option<Vec<u8>>> {
+        let inner = Arc::clone(&self.inner);
+        let key = key.to_string();
+        run_sync(async move { inner.get_raw_impl(&key).await })
+    }
+
+    /// Removes `key`, returning `true` if a value existed.
+    pub fn delete_raw(&self, key: &str) -> Result<bool> {
+        let inner = Arc::clone(&self.inner);
+        let key = key.to_string();
+        run_sync(async move { inner.delete_raw_impl(&key).await })
+    }
+
+    /// Scans all key-value pairs whose UTF-8 key begins with `prefix`.
+    pub fn scan_prefix_raw(&self, prefix: &str) -> Result<Vec<(String, Vec<u8>)>> {
+        let inner = Arc::clone(&self.inner);
+        let prefix = prefix.to_string();
+        run_sync(async move { inner.scan_prefix_raw_impl(&prefix).await })
+    }
+
+    /// Stores a run state machine entry.
+    pub fn set_run_state(&self, run_id: &str, state_json: &str) -> Result<()> {
+        let inner = Arc::clone(&self.inner);
+        let run_id = run_id.to_string();
+        let state_json = state_json.to_string();
+        run_sync(async move { inner.set_run_state_impl(&run_id, &state_json).await })
+    }
+
+    /// Retrieves a run state machine entry.
+    pub fn get_run_state(&self, run_id: &str) -> Result<Option<String>> {
+        let inner = Arc::clone(&self.inner);
+        let run_id = run_id.to_string();
+        run_sync(async move { inner.get_run_state_impl(&run_id).await })
+    }
+
+    /// Persists a `StepResult` trace or VU context entry under `step_traces`.
+    pub fn set_vu_context(&self, run_id: &str, vu_id: u32, key: &str, value: &str) -> Result<()> {
+        let inner = Arc::clone(&self.inner);
+        let run_id = run_id.to_string();
+        let key = key.to_string();
+        let value = value.to_string();
+        run_sync(async move {
+            inner
+                .set_vu_context_impl(&run_id, vu_id, &key, &value)
+                .await
+        })
+    }
+
+    /// Retrieves a persisted `StepResult` or VU context entry by key.
+    pub fn get_vu_context(&self, run_id: &str, vu_id: u32, key: &str) -> Result<Option<String>> {
+        let inner = Arc::clone(&self.inner);
+        let run_id = run_id.to_string();
+        let key = key.to_string();
+        run_sync(async move { inner.get_vu_context_impl(&run_id, vu_id, &key).await })
+    }
+
+    /// Persists a compiled execution plan for `run_id`.
+    pub fn store_run(&self, run_id: &str, plan_json: &str) -> Result<()> {
+        let inner = Arc::clone(&self.inner);
+        let run_id = run_id.to_string();
+        let plan_json = plan_json.to_string();
+        run_sync(async move { inner.store_run_impl(&run_id, &plan_json).await })
+    }
+
+    /// Retrieves the compiled execution plan JSON for `run_id`.
+    pub fn get_run(&self, run_id: &str) -> Result<Option<String>> {
+        let inner = Arc::clone(&self.inner);
+        let run_id = run_id.to_string();
+        run_sync(async move { inner.get_run_impl(&run_id).await })
+    }
+
+    /// Lists all stored run IDs.
+    pub fn list_runs(&self) -> Result<Vec<String>> {
+        let inner = Arc::clone(&self.inner);
+        run_sync(async move { inner.list_runs_impl().await })
+    }
+
+    /// Retrieves all persisted `StepResult` JSON rows for `run_id`.
+    pub fn get_run_results(&self, run_id: &str) -> Result<Vec<String>> {
+        let inner = Arc::clone(&self.inner);
+        let run_id = run_id.to_string();
+        run_sync(async move { inner.get_run_results_impl(&run_id).await })
+    }
+
+    /// Stores run-level operational telemetry metadata (`meta_json`).
+    pub fn set_run_meta(&self, run_id: &str, meta_json: &str) -> Result<()> {
+        let inner = Arc::clone(&self.inner);
+        let run_id = run_id.to_string();
+        let meta_json = meta_json.to_string();
+        run_sync(async move { inner.set_run_meta_impl(&run_id, &meta_json).await })
+    }
+
+    /// Retrieves run-level operational telemetry metadata (`meta_json`).
+    pub fn get_run_meta(&self, run_id: &str) -> Result<Option<String>> {
+        let inner = Arc::clone(&self.inner);
+        let run_id = run_id.to_string();
+        run_sync(async move { inner.get_run_meta_impl(&run_id).await })
+    }
+
+    /// Stores the pre-aggregated `RunSummary` JSON for `run_id`.
+    pub fn set_run_summary(&self, run_id: &str, summary_json: &str) -> Result<()> {
+        let inner = Arc::clone(&self.inner);
+        let run_id = run_id.to_string();
+        let summary_json = summary_json.to_string();
+        run_sync(async move { inner.set_run_summary_impl(&run_id, &summary_json).await })
+    }
+
+    /// Retrieves the pre-aggregated `RunSummary` JSON for `run_id`.
+    pub fn get_run_summary(&self, run_id: &str) -> Result<Option<String>> {
+        let inner = Arc::clone(&self.inner);
+        let run_id = run_id.to_string();
+        run_sync(async move { inner.get_run_summary_impl(&run_id).await })
+    }
+
+    /// Persists the raw source YAML script for `run_id`.
+    pub fn store_run_yaml(&self, run_id: &str, yaml_content: &str) -> Result<()> {
+        let inner = Arc::clone(&self.inner);
+        let run_id = run_id.to_string();
+        let yaml_content = yaml_content.to_string();
+        run_sync(async move { inner.store_run_yaml_impl(&run_id, &yaml_content).await })
+    }
+
+    /// Retrieves the persisted raw source YAML script for `run_id`.
+    pub fn get_run_yaml(&self, run_id: &str) -> Result<Option<String>> {
+        let inner = Arc::clone(&self.inner);
+        let run_id = run_id.to_string();
+        run_sync(async move { inner.get_run_yaml_impl(&run_id).await })
+    }
+
+    /// Inspects metadata, state, env, timestamps, and YAML replayability for a single run.
+    pub fn inspect_run_summary(&self, run_id: &str) -> Result<RunListItem> {
+        let inner = Arc::clone(&self.inner);
+        let run_id = run_id.to_string();
+        run_sync(async move { inner.inspect_run_summary_impl(&run_id).await })
+    }
+
+    /// Lists runs newest-first with SQL-indexed filtering and `(limit, offset)` pagination.
+    pub fn list_runs_paginated(&self, filter: &RunListFilter) -> Result<PaginatedRuns> {
+        let inner = Arc::clone(&self.inner);
+        let filter = filter.clone();
+        run_sync(async move { inner.list_runs_paginated_impl(&filter).await })
+    }
+
+    /// Deletes a run and its cascaded traces/shards/buckets/artifacts without touching profiles or catalog records.
+    pub fn delete_run(&self, run_id: &str) -> Result<bool> {
+        let inner = Arc::clone(&self.inner);
+        let run_id = run_id.to_string();
+        run_sync(async move { inner.delete_run_impl(&run_id).await })
+    }
+
+    /// Prunes non-active runs older than `ttl` and oldest excess runs beyond `max_runs`.
+    pub fn prune_runs(
+        &self,
+        ttl: Option<Duration>,
+        max_runs: Option<usize>,
+        now: DateTime<Utc>,
+    ) -> Result<RetentionPruneReport> {
+        let inner = Arc::clone(&self.inner);
+        run_sync(async move { inner.prune_runs_impl(ttl, max_runs, now).await })
+    }
+
+    /// Checkpoints SQLite WAL cleanly on shutdown; no-op for PostgreSQL.
+    pub fn flush(&self) -> Result<()> {
+        let inner = Arc::clone(&self.inner);
+        run_sync(async move { inner.flush_impl().await })
+    }
+}
+
+impl SqlStoreInner {
+    async fn ping_impl(&self) -> Result<()> {
+        match &self.backend {
+            SqlBackend::Sqlite(pool) => {
+                sqlx::query("SELECT 1")
+                    .execute(pool)
+                    .await
+                    .context("SQLite ping failed")?;
+            }
+            SqlBackend::Postgres(pool) => {
+                sqlx::query("SELECT 1")
+                    .execute(pool)
+                    .await
+                    .context("PostgreSQL ping failed")?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn flush_impl(&self) -> Result<()> {
+        if let SqlBackend::Sqlite(pool) = &self.backend {
+            sqlx::query("PRAGMA wal_checkpoint(PASSIVE)")
+                .execute(pool)
+                .await
+                .context("SQLite WAL checkpoint failed")?;
+        }
+        Ok(())
+    }
+
+    async fn ensure_run_stub(&self, run_id: &str) -> Result<()> {
+        let now = Utc::now();
+        match &self.backend {
+            SqlBackend::Sqlite(pool) => {
+                sqlx::query(
+                    r#"
+                    INSERT INTO runs (run_id, namespace, env, state, state_json, trace_mode, virtual_users, updated_at)
+                    VALUES (?1, '', 'default', 'Unknown', '"Unknown"', 'full', 1, ?2)
+                    ON CONFLICT (run_id) DO NOTHING
+                    "#,
+                )
+                .bind(run_id)
+                .bind(fmt_ts(now))
+                .execute(pool)
+                .await?;
+            }
+            SqlBackend::Postgres(pool) => {
+                sqlx::query(
+                    r#"
+                    INSERT INTO runs (run_id, namespace, env, state, state_json, trace_mode, virtual_users, updated_at)
+                    VALUES ($1, '', 'default', 'Unknown', '"Unknown"', 'full', 1, $2)
+                    ON CONFLICT (run_id) DO NOTHING
+                    "#,
+                )
+                .bind(run_id)
+                .bind(now)
+                .execute(pool)
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn put_raw_impl(&self, key: &str, value: &[u8]) -> Result<()> {
+        let now = Utc::now();
+        if key.starts_with("profile:") {
+            let (env, kind, scope, name) = parse_profile_key_parts(key);
+            match &self.backend {
+                SqlBackend::Sqlite(pool) => {
+                    sqlx::query(
+                        r#"
+                        INSERT INTO profiles (key_id, env, kind, scope, name, payload, updated_at)
+                        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                        ON CONFLICT (key_id) DO UPDATE SET
+                            env = excluded.env,
+                            kind = excluded.kind,
+                            scope = excluded.scope,
+                            name = excluded.name,
+                            payload = excluded.payload,
+                            updated_at = excluded.updated_at
+                        "#,
+                    )
+                    .bind(key)
+                    .bind(env)
+                    .bind(kind)
+                    .bind(scope)
+                    .bind(name)
+                    .bind(value)
+                    .bind(fmt_ts(now))
+                    .execute(pool)
+                    .await?;
+                }
+                SqlBackend::Postgres(pool) => {
+                    sqlx::query(
+                        r#"
+                        INSERT INTO profiles (key_id, env, kind, scope, name, payload, updated_at)
+                        VALUES ($1, $2, $3, $4, $5, $6, $7)
+                        ON CONFLICT (key_id) DO UPDATE SET
+                            env = EXCLUDED.env,
+                            kind = EXCLUDED.kind,
+                            scope = EXCLUDED.scope,
+                            name = EXCLUDED.name,
+                            payload = EXCLUDED.payload,
+                            updated_at = EXCLUDED.updated_at
+                        "#,
+                    )
+                    .bind(key)
+                    .bind(env)
+                    .bind(kind)
+                    .bind(scope)
+                    .bind(name)
+                    .bind(value)
+                    .bind(now)
+                    .execute(pool)
+                    .await?;
+                }
+            }
+        } else {
+            let entity_type = key.split(':').next().unwrap_or("kv");
+            match &self.backend {
+                SqlBackend::Sqlite(pool) => {
+                    sqlx::query(
+                        r#"
+                        INSERT INTO catalog_records (key_id, entity_type, payload, updated_at)
+                        VALUES (?1, ?2, ?3, ?4)
+                        ON CONFLICT (key_id) DO UPDATE SET
+                            entity_type = excluded.entity_type,
+                            payload = excluded.payload,
+                            updated_at = excluded.updated_at
+                        "#,
+                    )
+                    .bind(key)
+                    .bind(entity_type)
+                    .bind(value)
+                    .bind(fmt_ts(now))
+                    .execute(pool)
+                    .await?;
+                }
+                SqlBackend::Postgres(pool) => {
+                    sqlx::query(
+                        r#"
+                        INSERT INTO catalog_records (key_id, entity_type, payload, updated_at)
+                        VALUES ($1, $2, $3, $4)
+                        ON CONFLICT (key_id) DO UPDATE SET
+                            entity_type = EXCLUDED.entity_type,
+                            payload = EXCLUDED.payload,
+                            updated_at = EXCLUDED.updated_at
+                        "#,
+                    )
+                    .bind(key)
+                    .bind(entity_type)
+                    .bind(value)
+                    .bind(now)
+                    .execute(pool)
+                    .await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn get_raw_impl(&self, key: &str) -> Result<Option<Vec<u8>>> {
+        let is_profile = key.starts_with("profile:");
+        match &self.backend {
+            SqlBackend::Sqlite(pool) => {
+                let sql = if is_profile {
+                    "SELECT payload FROM profiles WHERE key_id = ?1"
+                } else {
+                    "SELECT payload FROM catalog_records WHERE key_id = ?1"
+                };
+                let row = sqlx::query(sql).bind(key).fetch_optional(pool).await?;
+                Ok(row.map(|r| r.get::<Vec<u8>, _>("payload")))
+            }
+            SqlBackend::Postgres(pool) => {
+                let sql = if is_profile {
+                    "SELECT payload FROM profiles WHERE key_id = $1"
+                } else {
+                    "SELECT payload FROM catalog_records WHERE key_id = $1"
+                };
+                let row = sqlx::query(sql).bind(key).fetch_optional(pool).await?;
+                Ok(row.map(|r| r.get::<Vec<u8>, _>("payload")))
+            }
+        }
+    }
+
+    async fn delete_raw_impl(&self, key: &str) -> Result<bool> {
+        let is_profile = key.starts_with("profile:");
+        match &self.backend {
+            SqlBackend::Sqlite(pool) => {
+                let sql = if is_profile {
+                    "DELETE FROM profiles WHERE key_id = ?1"
+                } else {
+                    "DELETE FROM catalog_records WHERE key_id = ?1"
+                };
+                let res = sqlx::query(sql).bind(key).execute(pool).await?;
+                Ok(res.rows_affected() > 0)
+            }
+            SqlBackend::Postgres(pool) => {
+                let sql = if is_profile {
+                    "DELETE FROM profiles WHERE key_id = $1"
+                } else {
+                    "DELETE FROM catalog_records WHERE key_id = $1"
+                };
+                let res = sqlx::query(sql).bind(key).execute(pool).await?;
+                Ok(res.rows_affected() > 0)
+            }
+        }
+    }
+
+    async fn scan_prefix_raw_impl(&self, prefix: &str) -> Result<Vec<(String, Vec<u8>)>> {
+        let pattern = escape_like_prefix(prefix);
+        match &self.backend {
+            SqlBackend::Sqlite(pool) => {
+                let rows = if prefix.starts_with("profile:") {
+                    sqlx::query(
+                        "SELECT key_id, payload FROM profiles WHERE key_id LIKE ?1 ESCAPE '\\' ORDER BY key_id ASC",
+                    )
+                    .bind(&pattern)
+                    .fetch_all(pool)
+                    .await?
+                } else if prefix.is_empty() {
+                    sqlx::query(
+                        "SELECT key_id, payload FROM profiles UNION ALL SELECT key_id, payload FROM catalog_records ORDER BY key_id ASC",
+                    )
+                    .fetch_all(pool)
+                    .await?
+                } else {
+                    sqlx::query(
+                        "SELECT key_id, payload FROM catalog_records WHERE key_id LIKE ?1 ESCAPE '\\' ORDER BY key_id ASC",
+                    )
+                    .bind(&pattern)
+                    .fetch_all(pool)
+                    .await?
+                };
+                Ok(rows
+                    .into_iter()
+                    .map(|r| (r.get::<String, _>("key_id"), r.get::<Vec<u8>, _>("payload")))
+                    .collect())
+            }
+            SqlBackend::Postgres(pool) => {
+                let rows = if prefix.starts_with("profile:") {
+                    sqlx::query(
+                        "SELECT key_id, payload FROM profiles WHERE key_id LIKE $1 ESCAPE '\\' ORDER BY key_id ASC",
+                    )
+                    .bind(&pattern)
+                    .fetch_all(pool)
+                    .await?
+                } else if prefix.is_empty() {
+                    sqlx::query(
+                        "SELECT key_id, payload FROM profiles UNION ALL SELECT key_id, payload FROM catalog_records ORDER BY key_id ASC",
+                    )
+                    .fetch_all(pool)
+                    .await?
+                } else {
+                    sqlx::query(
+                        "SELECT key_id, payload FROM catalog_records WHERE key_id LIKE $1 ESCAPE '\\' ORDER BY key_id ASC",
+                    )
+                    .bind(&pattern)
+                    .fetch_all(pool)
+                    .await?
+                };
+                Ok(rows
+                    .into_iter()
+                    .map(|r| (r.get::<String, _>("key_id"), r.get::<Vec<u8>, _>("payload")))
+                    .collect())
+            }
+        }
+    }
+
+    async fn store_run_impl(&self, run_id: &str, plan_json: &str) -> Result<()> {
+        let meta = ParsedPlanMeta::from_plan_json(plan_json);
+        let now = Utc::now();
+        match &self.backend {
+            SqlBackend::Sqlite(pool) => {
+                sqlx::query(
+                    r#"
+                    INSERT INTO runs (
+                        run_id, namespace, env, state, state_json, trace_mode, virtual_users,
+                        plan_json, replayed_from_run_id, test_case_id, test_case_version,
+                        suite_run_id, schedule_id, submitted_at, updated_at
+                    )
+                    VALUES (?1, ?2, ?3, 'Submitted', '"Submitted"', ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                    ON CONFLICT (run_id) DO UPDATE SET
+                        namespace = excluded.namespace,
+                        env = excluded.env,
+                        trace_mode = excluded.trace_mode,
+                        virtual_users = excluded.virtual_users,
+                        plan_json = excluded.plan_json,
+                        replayed_from_run_id = COALESCE(excluded.replayed_from_run_id, runs.replayed_from_run_id),
+                        test_case_id = COALESCE(excluded.test_case_id, runs.test_case_id),
+                        test_case_version = COALESCE(excluded.test_case_version, runs.test_case_version),
+                        suite_run_id = COALESCE(excluded.suite_run_id, runs.suite_run_id),
+                        schedule_id = COALESCE(excluded.schedule_id, runs.schedule_id),
+                        submitted_at = COALESCE(excluded.submitted_at, runs.submitted_at),
+                        updated_at = excluded.updated_at
+                    "#,
+                )
+                .bind(run_id)
+                .bind(&meta.namespace)
+                .bind(&meta.env)
+                .bind(&meta.trace_mode)
+                .bind(meta.virtual_users)
+                .bind(plan_json)
+                .bind(&meta.replayed_from_run_id)
+                .bind(&meta.test_case_id)
+                .bind(meta.test_case_version)
+                .bind(&meta.suite_run_id)
+                .bind(&meta.schedule_id)
+                .bind(meta.submitted_at.map(fmt_ts))
+                .bind(fmt_ts(now))
+                .execute(pool)
+                .await?;
+            }
+            SqlBackend::Postgres(pool) => {
+                sqlx::query(
+                    r#"
+                    INSERT INTO runs (
+                        run_id, namespace, env, state, state_json, trace_mode, virtual_users,
+                        plan_json, replayed_from_run_id, test_case_id, test_case_version,
+                        suite_run_id, schedule_id, submitted_at, updated_at
+                    )
+                    VALUES ($1, $2, $3, 'Submitted', '"Submitted"', $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+                    ON CONFLICT (run_id) DO UPDATE SET
+                        namespace = EXCLUDED.namespace,
+                        env = EXCLUDED.env,
+                        trace_mode = EXCLUDED.trace_mode,
+                        virtual_users = EXCLUDED.virtual_users,
+                        plan_json = EXCLUDED.plan_json,
+                        replayed_from_run_id = COALESCE(EXCLUDED.replayed_from_run_id, runs.replayed_from_run_id),
+                        test_case_id = COALESCE(EXCLUDED.test_case_id, runs.test_case_id),
+                        test_case_version = COALESCE(EXCLUDED.test_case_version, runs.test_case_version),
+                        suite_run_id = COALESCE(EXCLUDED.suite_run_id, runs.suite_run_id),
+                        schedule_id = COALESCE(EXCLUDED.schedule_id, runs.schedule_id),
+                        submitted_at = COALESCE(EXCLUDED.submitted_at, runs.submitted_at),
+                        updated_at = EXCLUDED.updated_at
+                    "#,
+                )
+                .bind(run_id)
+                .bind(&meta.namespace)
+                .bind(&meta.env)
+                .bind(&meta.trace_mode)
+                .bind(meta.virtual_users)
+                .bind(plan_json)
+                .bind(&meta.replayed_from_run_id)
+                .bind(&meta.test_case_id)
+                .bind(meta.test_case_version)
+                .bind(&meta.suite_run_id)
+                .bind(&meta.schedule_id)
+                .bind(meta.submitted_at)
+                .bind(now)
+                .execute(pool)
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn get_run_impl(&self, run_id: &str) -> Result<Option<String>> {
+        match &self.backend {
+            SqlBackend::Sqlite(pool) => {
+                let row = sqlx::query("SELECT plan_json FROM runs WHERE run_id = ?1")
+                    .bind(run_id)
+                    .fetch_optional(pool)
+                    .await?;
+                Ok(row.and_then(|r| r.get::<Option<String>, _>("plan_json")))
+            }
+            SqlBackend::Postgres(pool) => {
+                let row = sqlx::query("SELECT plan_json FROM runs WHERE run_id = $1")
+                    .bind(run_id)
+                    .fetch_optional(pool)
+                    .await?;
+                Ok(row.and_then(|r| r.get::<Option<String>, _>("plan_json")))
+            }
+        }
+    }
+
+    async fn set_run_state_impl(&self, run_id: &str, state_json: &str) -> Result<()> {
+        let (state, state_reason) = normalize_state_fields(state_json);
+        let now = Utc::now();
+        match &self.backend {
+            SqlBackend::Sqlite(pool) => {
+                sqlx::query(
+                    r#"
+                    INSERT INTO runs (run_id, namespace, env, state, state_reason, state_json, trace_mode, virtual_users, updated_at)
+                    VALUES (?1, '', 'default', ?2, ?3, ?4, 'full', 1, ?5)
+                    ON CONFLICT (run_id) DO UPDATE SET
+                        state = excluded.state,
+                        state_reason = excluded.state_reason,
+                        state_json = excluded.state_json,
+                        updated_at = excluded.updated_at
+                    "#,
+                )
+                .bind(run_id)
+                .bind(state)
+                .bind(state_reason)
+                .bind(state_json)
+                .bind(fmt_ts(now))
+                .execute(pool)
+                .await?;
+            }
+            SqlBackend::Postgres(pool) => {
+                sqlx::query(
+                    r#"
+                    INSERT INTO runs (run_id, namespace, env, state, state_reason, state_json, trace_mode, virtual_users, updated_at)
+                    VALUES ($1, '', 'default', $2, $3, $4, 'full', 1, $5)
+                    ON CONFLICT (run_id) DO UPDATE SET
+                        state = EXCLUDED.state,
+                        state_reason = EXCLUDED.state_reason,
+                        state_json = EXCLUDED.state_json,
+                        updated_at = EXCLUDED.updated_at
+                    "#,
+                )
+                .bind(run_id)
+                .bind(state)
+                .bind(state_reason)
+                .bind(state_json)
+                .bind(now)
+                .execute(pool)
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn get_run_state_impl(&self, run_id: &str) -> Result<Option<String>> {
+        match &self.backend {
+            SqlBackend::Sqlite(pool) => {
+                let row = sqlx::query("SELECT state_json FROM runs WHERE run_id = ?1")
+                    .bind(run_id)
+                    .fetch_optional(pool)
+                    .await?;
+                Ok(row.and_then(|r| r.get::<Option<String>, _>("state_json")))
+            }
+            SqlBackend::Postgres(pool) => {
+                let row = sqlx::query("SELECT state_json FROM runs WHERE run_id = $1")
+                    .bind(run_id)
+                    .fetch_optional(pool)
+                    .await?;
+                Ok(row.and_then(|r| r.get::<Option<String>, _>("state_json")))
+            }
+        }
+    }
+
+    async fn set_run_meta_impl(&self, run_id: &str, meta_json: &str) -> Result<()> {
+        let meta_val: serde_json::Value =
+            serde_json::from_str(meta_json).unwrap_or(serde_json::Value::Null);
+        let started_at = parse_optional_datetime(meta_val.get("started_at"));
+        let completed_at = parse_optional_datetime(meta_val.get("completed_at"));
+        let elapsed_ms = meta_val.get("elapsed_ms").and_then(|v| v.as_i64());
+        let now = Utc::now();
+
+        self.ensure_run_stub(run_id).await?;
+        match &self.backend {
+            SqlBackend::Sqlite(pool) => {
+                sqlx::query(
+                    r#"
+                    UPDATE runs
+                    SET meta_json = ?2,
+                        started_at = COALESCE(?3, started_at),
+                        completed_at = COALESCE(?4, completed_at),
+                        elapsed_ms = COALESCE(?5, elapsed_ms),
+                        updated_at = ?6
+                    WHERE run_id = ?1
+                    "#,
+                )
+                .bind(run_id)
+                .bind(meta_json)
+                .bind(started_at.map(fmt_ts))
+                .bind(completed_at.map(fmt_ts))
+                .bind(elapsed_ms)
+                .bind(fmt_ts(now))
+                .execute(pool)
+                .await?;
+            }
+            SqlBackend::Postgres(pool) => {
+                sqlx::query(
+                    r#"
+                    UPDATE runs
+                    SET meta_json = $2,
+                        started_at = COALESCE($3, started_at),
+                        completed_at = COALESCE($4, completed_at),
+                        elapsed_ms = COALESCE($5, elapsed_ms),
+                        updated_at = $6
+                    WHERE run_id = $1
+                    "#,
+                )
+                .bind(run_id)
+                .bind(meta_json)
+                .bind(started_at)
+                .bind(completed_at)
+                .bind(elapsed_ms)
+                .bind(now)
+                .execute(pool)
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn get_run_meta_impl(&self, run_id: &str) -> Result<Option<String>> {
+        match &self.backend {
+            SqlBackend::Sqlite(pool) => {
+                let row = sqlx::query("SELECT meta_json FROM runs WHERE run_id = ?1")
+                    .bind(run_id)
+                    .fetch_optional(pool)
+                    .await?;
+                Ok(row.and_then(|r| r.get::<Option<String>, _>("meta_json")))
+            }
+            SqlBackend::Postgres(pool) => {
+                let row = sqlx::query("SELECT meta_json FROM runs WHERE run_id = $1")
+                    .bind(run_id)
+                    .fetch_optional(pool)
+                    .await?;
+                Ok(row.and_then(|r| r.get::<Option<String>, _>("meta_json")))
+            }
+        }
+    }
+
+    async fn set_run_summary_impl(&self, run_id: &str, summary_json: &str) -> Result<()> {
+        let now = Utc::now();
+        self.ensure_run_stub(run_id).await?;
+        match &self.backend {
+            SqlBackend::Sqlite(pool) => {
+                sqlx::query("UPDATE runs SET summary_json = ?2, updated_at = ?3 WHERE run_id = ?1")
+                    .bind(run_id)
+                    .bind(summary_json)
+                    .bind(fmt_ts(now))
+                    .execute(pool)
+                    .await?;
+            }
+            SqlBackend::Postgres(pool) => {
+                sqlx::query("UPDATE runs SET summary_json = $2, updated_at = $3 WHERE run_id = $1")
+                    .bind(run_id)
+                    .bind(summary_json)
+                    .bind(now)
+                    .execute(pool)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn get_run_summary_impl(&self, run_id: &str) -> Result<Option<String>> {
+        match &self.backend {
+            SqlBackend::Sqlite(pool) => {
+                let row = sqlx::query("SELECT summary_json FROM runs WHERE run_id = ?1")
+                    .bind(run_id)
+                    .fetch_optional(pool)
+                    .await?;
+                Ok(row.and_then(|r| r.get::<Option<String>, _>("summary_json")))
+            }
+            SqlBackend::Postgres(pool) => {
+                let row = sqlx::query("SELECT summary_json FROM runs WHERE run_id = $1")
+                    .bind(run_id)
+                    .fetch_optional(pool)
+                    .await?;
+                Ok(row.and_then(|r| r.get::<Option<String>, _>("summary_json")))
+            }
+        }
+    }
+
+    async fn store_run_yaml_impl(&self, run_id: &str, yaml_content: &str) -> Result<()> {
+        let now = Utc::now();
+        self.ensure_run_stub(run_id).await?;
+        match &self.backend {
+            SqlBackend::Sqlite(pool) => {
+                sqlx::query("UPDATE runs SET yaml_source = ?2, updated_at = ?3 WHERE run_id = ?1")
+                    .bind(run_id)
+                    .bind(yaml_content)
+                    .bind(fmt_ts(now))
+                    .execute(pool)
+                    .await?;
+            }
+            SqlBackend::Postgres(pool) => {
+                sqlx::query("UPDATE runs SET yaml_source = $2, updated_at = $3 WHERE run_id = $1")
+                    .bind(run_id)
+                    .bind(yaml_content)
+                    .bind(now)
+                    .execute(pool)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn get_run_yaml_impl(&self, run_id: &str) -> Result<Option<String>> {
+        match &self.backend {
+            SqlBackend::Sqlite(pool) => {
+                let row = sqlx::query("SELECT yaml_source FROM runs WHERE run_id = ?1")
+                    .bind(run_id)
+                    .fetch_optional(pool)
+                    .await?;
+                Ok(row.and_then(|r| r.get::<Option<String>, _>("yaml_source")))
+            }
+            SqlBackend::Postgres(pool) => {
+                let row = sqlx::query("SELECT yaml_source FROM runs WHERE run_id = $1")
+                    .bind(run_id)
+                    .fetch_optional(pool)
+                    .await?;
+                Ok(row.and_then(|r| r.get::<Option<String>, _>("yaml_source")))
+            }
+        }
+    }
+
+    async fn set_vu_context_impl(
+        &self,
+        run_id: &str,
+        vu_id: u32,
+        key: &str,
+        value: &str,
+    ) -> Result<()> {
+        self.ensure_run_stub(run_id).await?;
+        let trace_key = format!("vu:{vu_id}:{key}");
+        let fields = ParsedStepTraceFields::from_value(value);
+        let trace = StepTraceRecord {
+            run_id: run_id.to_string(),
+            trace_key,
+            vu_id,
+            iteration: u64::try_from(fields.iteration).unwrap_or(0),
+            task_id: fields.task_id,
+            step_name: fields.step_name,
+            retry_attempt: u32::try_from(fields.retry_attempt).unwrap_or(1),
+            status: fields.status,
+            latency_ms: u64::try_from(fields.latency_ms).unwrap_or(0),
+            executed_at: fields.executed_at,
+            result_json: value.to_string(),
+        };
+        self.insert_step_trace_impl(&trace).await
+    }
+
+    async fn get_vu_context_impl(
+        &self,
+        run_id: &str,
+        vu_id: u32,
+        key: &str,
+    ) -> Result<Option<String>> {
+        let trace_key = format!("vu:{vu_id}:{key}");
+        match &self.backend {
+            SqlBackend::Sqlite(pool) => {
+                let row = sqlx::query(
+                    "SELECT result_json FROM step_traces WHERE run_id = ?1 AND trace_key = ?2",
+                )
+                .bind(run_id)
+                .bind(trace_key)
+                .fetch_optional(pool)
+                .await?;
+                Ok(row.map(|r| r.get::<String, _>("result_json")))
+            }
+            SqlBackend::Postgres(pool) => {
+                let row = sqlx::query(
+                    "SELECT result_json FROM step_traces WHERE run_id = $1 AND trace_key = $2",
+                )
+                .bind(run_id)
+                .bind(trace_key)
+                .fetch_optional(pool)
+                .await?;
+                Ok(row.map(|r| r.get::<String, _>("result_json")))
+            }
+        }
+    }
+
+    async fn get_run_results_impl(&self, run_id: &str) -> Result<Vec<String>> {
+        match &self.backend {
+            SqlBackend::Sqlite(pool) => {
+                let rows = sqlx::query(
+                    "SELECT result_json FROM step_traces WHERE run_id = ?1 AND status != 'Context' ORDER BY id ASC",
+                )
+                .bind(run_id)
+                .fetch_all(pool)
+                .await?;
+                Ok(rows
+                    .into_iter()
+                    .map(|r| r.get::<String, _>("result_json"))
+                    .filter(|s| s.contains("\"task_id\"") && s.contains("\"status\""))
+                    .collect())
+            }
+            SqlBackend::Postgres(pool) => {
+                let rows = sqlx::query(
+                    "SELECT result_json FROM step_traces WHERE run_id = $1 AND status != 'Context' ORDER BY id ASC",
+                )
+                .bind(run_id)
+                .fetch_all(pool)
+                .await?;
+                Ok(rows
+                    .into_iter()
+                    .map(|r| r.get::<String, _>("result_json"))
+                    .filter(|s| s.contains("\"task_id\"") && s.contains("\"status\""))
+                    .collect())
+            }
+        }
+    }
+
+    async fn list_runs_impl(&self) -> Result<Vec<String>> {
+        match &self.backend {
+            SqlBackend::Sqlite(pool) => {
+                let rows = sqlx::query(
+                    "SELECT run_id FROM runs WHERE plan_json IS NOT NULL AND plan_json != '' ORDER BY run_id ASC",
+                )
+                .fetch_all(pool)
+                .await?;
+                Ok(rows
+                    .into_iter()
+                    .map(|r| r.get::<String, _>("run_id"))
+                    .collect())
+            }
+            SqlBackend::Postgres(pool) => {
+                let rows = sqlx::query(
+                    "SELECT run_id FROM runs WHERE plan_json IS NOT NULL AND plan_json != '' ORDER BY run_id ASC",
+                )
+                .fetch_all(pool)
+                .await?;
+                Ok(rows
+                    .into_iter()
+                    .map(|r| r.get::<String, _>("run_id"))
+                    .collect())
+            }
+        }
+    }
+
+    async fn inspect_run_summary_impl(&self, run_id: &str) -> Result<RunListItem> {
+        match &self.backend {
+            SqlBackend::Sqlite(pool) => {
+                let row = sqlx::query(
+                    r#"
+                    SELECT run_id, namespace, env, state_json, started_at, completed_at,
+                           submitted_at, elapsed_ms, (yaml_source IS NOT NULL) AS replayable,
+                           test_case_id, test_case_version, suite_run_id, schedule_id
+                    FROM runs WHERE run_id = ?1
+                    "#,
+                )
+                .bind(run_id)
+                .fetch_optional(pool)
+                .await?;
+                let Some(r) = row else {
+                    return Ok(empty_run_list_item(run_id));
+                };
+                Ok(row_to_run_list_item_sqlite(&r))
+            }
+            SqlBackend::Postgres(pool) => {
+                let row = sqlx::query(
+                    r#"
+                    SELECT run_id, namespace, env, state_json, started_at, completed_at,
+                           submitted_at, elapsed_ms, (yaml_source IS NOT NULL) AS replayable,
+                           test_case_id, test_case_version, suite_run_id, schedule_id
+                    FROM runs WHERE run_id = $1
+                    "#,
+                )
+                .bind(run_id)
+                .fetch_optional(pool)
+                .await?;
+                let Some(r) = row else {
+                    return Ok(empty_run_list_item(run_id));
+                };
+                Ok(row_to_run_list_item_postgres(&r))
+            }
+        }
+    }
+
+    async fn list_runs_paginated_impl(&self, filter: &RunListFilter) -> Result<PaginatedRuns> {
+        let nf = NormalizedFilters::from_filter(filter);
+        match &self.backend {
+            SqlBackend::Sqlite(pool) => list_runs_paginated_sqlite(pool, &nf).await,
+            SqlBackend::Postgres(pool) => list_runs_paginated_postgres(pool, &nf).await,
+        }
+    }
+
+    async fn delete_run_impl(&self, run_id: &str) -> Result<bool> {
+        match &self.backend {
+            SqlBackend::Sqlite(pool) => {
+                let res = sqlx::query("DELETE FROM runs WHERE run_id = ?1")
+                    .bind(run_id)
+                    .execute(pool)
+                    .await?;
+                Ok(res.rows_affected() > 0)
+            }
+            SqlBackend::Postgres(pool) => {
+                let res = sqlx::query("DELETE FROM runs WHERE run_id = $1")
+                    .bind(run_id)
+                    .execute(pool)
+                    .await?;
+                Ok(res.rows_affected() > 0)
+            }
+        }
+    }
+
+    async fn prune_runs_impl(
+        &self,
+        ttl: Option<Duration>,
+        max_runs: Option<usize>,
+        now: DateTime<Utc>,
+    ) -> Result<RetentionPruneReport> {
+        let ttl_chrono =
+            ttl.map(|d| chrono::Duration::from_std(d).unwrap_or(chrono::Duration::MAX));
+
+        type PruneCandidate = (String, Option<DateTime<Utc>>);
+        let (scanned, skipped_active, candidates): (usize, usize, Vec<PruneCandidate>) = match &self
+            .backend
+        {
+            SqlBackend::Sqlite(pool) => {
+                let rows = sqlx::query(
+                    r#"
+                    SELECT run_id, state, COALESCE(completed_at, started_at, submitted_at) AS anchor_ts
+                    FROM runs
+                    WHERE plan_json IS NOT NULL AND plan_json != ''
+                    ORDER BY COALESCE(completed_at, started_at, submitted_at, '') DESC, run_id DESC
+                    "#,
+                )
+                .fetch_all(pool)
+                .await?;
+                let scanned = rows.len();
+                let mut skipped_active = 0usize;
+                let mut candidates = Vec::new();
+                for r in rows {
+                    let state: String = r.get("state");
+                    if is_active_state_str(&state) {
+                        skipped_active += 1;
+                        continue;
+                    }
+                    let anchor = parse_opt_ts(r.get("anchor_ts"));
+                    candidates.push((r.get::<String, _>("run_id"), anchor));
+                }
+                (scanned, skipped_active, candidates)
+            }
+            SqlBackend::Postgres(pool) => {
+                let rows = sqlx::query(
+                    r#"
+                    SELECT run_id, state, COALESCE(completed_at, started_at, submitted_at) AS anchor_ts
+                    FROM runs
+                    WHERE plan_json IS NOT NULL AND plan_json != ''
+                    ORDER BY COALESCE(completed_at, started_at, submitted_at) DESC NULLS LAST, run_id DESC
+                    "#,
+                )
+                .fetch_all(pool)
+                .await?;
+                let scanned = rows.len();
+                let mut skipped_active = 0usize;
+                let mut candidates = Vec::new();
+                for r in rows {
+                    let state: String = r.get("state");
+                    if is_active_state_str(&state) {
+                        skipped_active += 1;
+                        continue;
+                    }
+                    let anchor: Option<DateTime<Utc>> = r.get("anchor_ts");
+                    candidates.push((r.get::<String, _>("run_id"), anchor));
+                }
+                (scanned, skipped_active, candidates)
+            }
+        };
+
+        let mut kept: Vec<String> = Vec::new();
+        let mut to_delete: Vec<String> = Vec::new();
+        for (run_id, anchor) in candidates {
+            if let (Some(max_age), Some(ts)) = (ttl_chrono, anchor)
+                && now - ts >= max_age
+            {
+                to_delete.push(run_id);
+                continue;
+            }
+            kept.push(run_id);
+        }
+
+        if let Some(max_keep) = max_runs
+            && kept.len() > max_keep
+        {
+            to_delete.extend(kept.into_iter().skip(max_keep));
+        }
+
+        let mut deleted = 0usize;
+        if !to_delete.is_empty() {
+            match &self.backend {
+                SqlBackend::Sqlite(pool) => {
+                    let mut tx = pool.begin().await?;
+                    for run_id in to_delete {
+                        let res = sqlx::query("DELETE FROM runs WHERE run_id = ?1")
+                            .bind(run_id)
+                            .execute(&mut *tx)
+                            .await?;
+                        if res.rows_affected() > 0 {
+                            deleted += 1;
+                        }
+                    }
+                    tx.commit().await?;
+                }
+                SqlBackend::Postgres(pool) => {
+                    let mut tx = pool.begin().await?;
+                    for run_id in to_delete {
+                        let res = sqlx::query("DELETE FROM runs WHERE run_id = $1")
+                            .bind(run_id)
+                            .execute(&mut *tx)
+                            .await?;
+                        if res.rows_affected() > 0 {
+                            deleted += 1;
+                        }
+                    }
+                    tx.commit().await?;
+                }
+            }
+        }
+
+        Ok(RetentionPruneReport {
+            scanned,
+            deleted,
+            skipped_active,
+        })
+    }
+
+    async fn try_acquire_lease_impl(
+        &self,
+        lease_name: &str,
+        holder_id: &str,
+        ttl_secs: i64,
+        now: DateTime<Utc>,
+    ) -> Result<bool> {
+        let expires_at = now + chrono::Duration::seconds(ttl_secs.max(1));
+        match &self.backend {
+            SqlBackend::Sqlite(pool) => {
+                let res = sqlx::query(
+                    r#"
+                    INSERT INTO cluster_leases (lease_name, holder_id, expires_at)
+                    VALUES (?1, ?2, ?3)
+                    ON CONFLICT (lease_name) DO UPDATE
+                        SET holder_id = excluded.holder_id,
+                            expires_at = excluded.expires_at
+                        WHERE cluster_leases.expires_at < ?4
+                           OR cluster_leases.holder_id = excluded.holder_id
+                    "#,
+                )
+                .bind(lease_name)
+                .bind(holder_id)
+                .bind(fmt_ts(expires_at))
+                .bind(fmt_ts(now))
+                .execute(pool)
+                .await?;
+                Ok(res.rows_affected() > 0)
+            }
+            SqlBackend::Postgres(pool) => {
+                let res = sqlx::query(
+                    r#"
+                    INSERT INTO cluster_leases (lease_name, holder_id, expires_at)
+                    VALUES ($1, $2, $3)
+                    ON CONFLICT (lease_name) DO UPDATE
+                        SET holder_id = EXCLUDED.holder_id,
+                            expires_at = EXCLUDED.expires_at
+                        WHERE cluster_leases.expires_at < $4
+                           OR cluster_leases.holder_id = EXCLUDED.holder_id
+                    "#,
+                )
+                .bind(lease_name)
+                .bind(holder_id)
+                .bind(expires_at)
+                .bind(now)
+                .execute(pool)
+                .await?;
+                Ok(res.rows_affected() > 0)
+            }
+        }
+    }
+
+    async fn upsert_manager_impl(&self, m: &ManagerRecord) -> Result<()> {
+        match &self.backend {
+            SqlBackend::Sqlite(pool) => {
+                sqlx::query(
+                    r#"
+                    INSERT INTO managers (
+                        manager_id, hostname, http_addr, grpc_addr, mode, version,
+                        is_scheduler_leader, cpu_pct, rss_mb, started_at, last_heartbeat_at
+                    )
+                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                    ON CONFLICT (manager_id) DO UPDATE SET
+                        hostname = excluded.hostname,
+                        http_addr = excluded.http_addr,
+                        grpc_addr = excluded.grpc_addr,
+                        mode = excluded.mode,
+                        version = excluded.version,
+                        is_scheduler_leader = excluded.is_scheduler_leader,
+                        cpu_pct = excluded.cpu_pct,
+                        rss_mb = excluded.rss_mb,
+                        last_heartbeat_at = excluded.last_heartbeat_at
+                    "#,
+                )
+                .bind(&m.manager_id)
+                .bind(&m.hostname)
+                .bind(&m.http_addr)
+                .bind(&m.grpc_addr)
+                .bind(&m.mode)
+                .bind(&m.version)
+                .bind(i32::from(m.is_scheduler_leader))
+                .bind(m.cpu_pct)
+                .bind(m.rss_mb)
+                .bind(fmt_ts(m.started_at))
+                .bind(fmt_ts(m.last_heartbeat_at))
+                .execute(pool)
+                .await?;
+            }
+            SqlBackend::Postgres(pool) => {
+                sqlx::query(
+                    r#"
+                    INSERT INTO managers (
+                        manager_id, hostname, http_addr, grpc_addr, mode, version,
+                        is_scheduler_leader, cpu_pct, rss_mb, started_at, last_heartbeat_at
+                    )
+                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+                    ON CONFLICT (manager_id) DO UPDATE SET
+                        hostname = EXCLUDED.hostname,
+                        http_addr = EXCLUDED.http_addr,
+                        grpc_addr = EXCLUDED.grpc_addr,
+                        mode = EXCLUDED.mode,
+                        version = EXCLUDED.version,
+                        is_scheduler_leader = EXCLUDED.is_scheduler_leader,
+                        cpu_pct = EXCLUDED.cpu_pct,
+                        rss_mb = EXCLUDED.rss_mb,
+                        last_heartbeat_at = EXCLUDED.last_heartbeat_at
+                    "#,
+                )
+                .bind(&m.manager_id)
+                .bind(&m.hostname)
+                .bind(&m.http_addr)
+                .bind(&m.grpc_addr)
+                .bind(&m.mode)
+                .bind(&m.version)
+                .bind(m.is_scheduler_leader)
+                .bind(m.cpu_pct)
+                .bind(m.rss_mb)
+                .bind(m.started_at)
+                .bind(m.last_heartbeat_at)
+                .execute(pool)
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn list_managers_impl(&self) -> Result<Vec<ManagerRecord>> {
+        match &self.backend {
+            SqlBackend::Sqlite(pool) => {
+                let rows = sqlx::query(
+                    r#"
+                    SELECT manager_id, hostname, http_addr, grpc_addr, mode, version,
+                           is_scheduler_leader, cpu_pct, rss_mb, started_at, last_heartbeat_at
+                    FROM managers ORDER BY manager_id ASC
+                    "#,
+                )
+                .fetch_all(pool)
+                .await?;
+                let mut out = Vec::with_capacity(rows.len());
+                for r in rows {
+                    out.push(ManagerRecord {
+                        manager_id: r.get("manager_id"),
+                        hostname: r.get("hostname"),
+                        http_addr: r.get("http_addr"),
+                        grpc_addr: r.get("grpc_addr"),
+                        mode: r.get("mode"),
+                        version: r.get("version"),
+                        is_scheduler_leader: r.get::<i32, _>("is_scheduler_leader") != 0,
+                        cpu_pct: r.get("cpu_pct"),
+                        rss_mb: r.get("rss_mb"),
+                        started_at: parse_ts(&r.get::<String, _>("started_at"))?,
+                        last_heartbeat_at: parse_ts(&r.get::<String, _>("last_heartbeat_at"))?,
+                    });
+                }
+                Ok(out)
+            }
+            SqlBackend::Postgres(pool) => {
+                let rows = sqlx::query(
+                    r#"
+                    SELECT manager_id, hostname, http_addr, grpc_addr, mode, version,
+                           is_scheduler_leader, cpu_pct, rss_mb, started_at, last_heartbeat_at
+                    FROM managers ORDER BY manager_id ASC
+                    "#,
+                )
+                .fetch_all(pool)
+                .await?;
+                Ok(rows
+                    .into_iter()
+                    .map(|r| ManagerRecord {
+                        manager_id: r.get("manager_id"),
+                        hostname: r.get("hostname"),
+                        http_addr: r.get("http_addr"),
+                        grpc_addr: r.get("grpc_addr"),
+                        mode: r.get("mode"),
+                        version: r.get("version"),
+                        is_scheduler_leader: r.get("is_scheduler_leader"),
+                        cpu_pct: r.get("cpu_pct"),
+                        rss_mb: r.get("rss_mb"),
+                        started_at: r.get("started_at"),
+                        last_heartbeat_at: r.get("last_heartbeat_at"),
+                    })
+                    .collect())
+            }
+        }
+    }
+
+    async fn upsert_worker_impl(&self, w: &WorkerRecord) -> Result<()> {
+        match &self.backend {
+            SqlBackend::Sqlite(pool) => {
+                sqlx::query(
+                    r#"
+                    INSERT INTO workers (
+                        worker_id, manager_id, hostname, kind, version, status,
+                        max_vus, active_vus, available_vus, effective_available_vus,
+                        active_shards, cpu_pct, mem_used_mb, mem_total_mb, mem_pct,
+                        accepting_work, tags_json, started_at, last_heartbeat_at
+                    )
+                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+                    ON CONFLICT (worker_id) DO UPDATE SET
+                        manager_id = excluded.manager_id,
+                        hostname = excluded.hostname,
+                        kind = excluded.kind,
+                        version = excluded.version,
+                        status = excluded.status,
+                        max_vus = excluded.max_vus,
+                        active_vus = excluded.active_vus,
+                        available_vus = excluded.available_vus,
+                        effective_available_vus = excluded.effective_available_vus,
+                        active_shards = excluded.active_shards,
+                        cpu_pct = excluded.cpu_pct,
+                        mem_used_mb = excluded.mem_used_mb,
+                        mem_total_mb = excluded.mem_total_mb,
+                        mem_pct = excluded.mem_pct,
+                        accepting_work = excluded.accepting_work,
+                        tags_json = excluded.tags_json,
+                        last_heartbeat_at = excluded.last_heartbeat_at
+                    "#,
+                )
+                .bind(&w.worker_id)
+                .bind(&w.manager_id)
+                .bind(&w.hostname)
+                .bind(&w.kind)
+                .bind(&w.version)
+                .bind(&w.status)
+                .bind(i64::from(w.max_vus))
+                .bind(i64::from(w.active_vus))
+                .bind(i64::from(w.available_vus))
+                .bind(i64::from(w.effective_available_vus))
+                .bind(i64::from(w.active_shards))
+                .bind(w.cpu_pct)
+                .bind(w.mem_used_mb)
+                .bind(w.mem_total_mb)
+                .bind(w.mem_pct)
+                .bind(i32::from(w.accepting_work))
+                .bind(&w.tags_json)
+                .bind(fmt_ts(w.started_at))
+                .bind(fmt_ts(w.last_heartbeat_at))
+                .execute(pool)
+                .await?;
+            }
+            SqlBackend::Postgres(pool) => {
+                sqlx::query(
+                    r#"
+                    INSERT INTO workers (
+                        worker_id, manager_id, hostname, kind, version, status,
+                        max_vus, active_vus, available_vus, effective_available_vus,
+                        active_shards, cpu_pct, mem_used_mb, mem_total_mb, mem_pct,
+                        accepting_work, tags_json, started_at, last_heartbeat_at
+                    )
+                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
+                    ON CONFLICT (worker_id) DO UPDATE SET
+                        manager_id = EXCLUDED.manager_id,
+                        hostname = EXCLUDED.hostname,
+                        kind = EXCLUDED.kind,
+                        version = EXCLUDED.version,
+                        status = EXCLUDED.status,
+                        max_vus = EXCLUDED.max_vus,
+                        active_vus = EXCLUDED.active_vus,
+                        available_vus = EXCLUDED.available_vus,
+                        effective_available_vus = EXCLUDED.effective_available_vus,
+                        active_shards = EXCLUDED.active_shards,
+                        cpu_pct = EXCLUDED.cpu_pct,
+                        mem_used_mb = EXCLUDED.mem_used_mb,
+                        mem_total_mb = EXCLUDED.mem_total_mb,
+                        mem_pct = EXCLUDED.mem_pct,
+                        accepting_work = EXCLUDED.accepting_work,
+                        tags_json = EXCLUDED.tags_json,
+                        last_heartbeat_at = EXCLUDED.last_heartbeat_at
+                    "#,
+                )
+                .bind(&w.worker_id)
+                .bind(&w.manager_id)
+                .bind(&w.hostname)
+                .bind(&w.kind)
+                .bind(&w.version)
+                .bind(&w.status)
+                .bind(i32::try_from(w.max_vus).unwrap_or(i32::MAX))
+                .bind(i32::try_from(w.active_vus).unwrap_or(i32::MAX))
+                .bind(i32::try_from(w.available_vus).unwrap_or(i32::MAX))
+                .bind(i32::try_from(w.effective_available_vus).unwrap_or(i32::MAX))
+                .bind(i32::try_from(w.active_shards).unwrap_or(i32::MAX))
+                .bind(w.cpu_pct)
+                .bind(w.mem_used_mb)
+                .bind(w.mem_total_mb)
+                .bind(w.mem_pct)
+                .bind(w.accepting_work)
+                .bind(&w.tags_json)
+                .bind(w.started_at)
+                .bind(w.last_heartbeat_at)
+                .execute(pool)
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn list_workers_impl(&self) -> Result<Vec<WorkerRecord>> {
+        match &self.backend {
+            SqlBackend::Sqlite(pool) => {
+                let rows = sqlx::query(
+                    r#"
+                    SELECT worker_id, manager_id, hostname, kind, version, status,
+                           max_vus, active_vus, available_vus, effective_available_vus,
+                           active_shards, cpu_pct, mem_used_mb, mem_total_mb, mem_pct,
+                           accepting_work, tags_json, started_at, last_heartbeat_at
+                    FROM workers ORDER BY worker_id ASC
+                    "#,
+                )
+                .fetch_all(pool)
+                .await?;
+                let mut out = Vec::with_capacity(rows.len());
+                for r in rows {
+                    out.push(WorkerRecord {
+                        worker_id: r.get("worker_id"),
+                        manager_id: r.get("manager_id"),
+                        hostname: r.get("hostname"),
+                        kind: r.get("kind"),
+                        version: r.get("version"),
+                        status: r.get("status"),
+                        max_vus: u32::try_from(r.get::<i64, _>("max_vus")).unwrap_or(0),
+                        active_vus: u32::try_from(r.get::<i64, _>("active_vus")).unwrap_or(0),
+                        available_vus: u32::try_from(r.get::<i64, _>("available_vus")).unwrap_or(0),
+                        effective_available_vus: u32::try_from(
+                            r.get::<i64, _>("effective_available_vus"),
+                        )
+                        .unwrap_or(0),
+                        active_shards: u32::try_from(r.get::<i64, _>("active_shards")).unwrap_or(0),
+                        cpu_pct: r.get("cpu_pct"),
+                        mem_used_mb: r.get("mem_used_mb"),
+                        mem_total_mb: r.get("mem_total_mb"),
+                        mem_pct: r.get("mem_pct"),
+                        accepting_work: r.get::<i32, _>("accepting_work") != 0,
+                        tags_json: r.get("tags_json"),
+                        started_at: parse_ts(&r.get::<String, _>("started_at"))?,
+                        last_heartbeat_at: parse_ts(&r.get::<String, _>("last_heartbeat_at"))?,
+                    });
+                }
+                Ok(out)
+            }
+            SqlBackend::Postgres(pool) => {
+                let rows = sqlx::query(
+                    r#"
+                    SELECT worker_id, manager_id, hostname, kind, version, status,
+                           max_vus, active_vus, available_vus, effective_available_vus,
+                           active_shards, cpu_pct, mem_used_mb, mem_total_mb, mem_pct,
+                           accepting_work, tags_json, started_at, last_heartbeat_at
+                    FROM workers ORDER BY worker_id ASC
+                    "#,
+                )
+                .fetch_all(pool)
+                .await?;
+                Ok(rows
+                    .into_iter()
+                    .map(|r| WorkerRecord {
+                        worker_id: r.get("worker_id"),
+                        manager_id: r.get("manager_id"),
+                        hostname: r.get("hostname"),
+                        kind: r.get("kind"),
+                        version: r.get("version"),
+                        status: r.get("status"),
+                        max_vus: u32::try_from(r.get::<i32, _>("max_vus")).unwrap_or(0),
+                        active_vus: u32::try_from(r.get::<i32, _>("active_vus")).unwrap_or(0),
+                        available_vus: u32::try_from(r.get::<i32, _>("available_vus")).unwrap_or(0),
+                        effective_available_vus: u32::try_from(
+                            r.get::<i32, _>("effective_available_vus"),
+                        )
+                        .unwrap_or(0),
+                        active_shards: u32::try_from(r.get::<i32, _>("active_shards")).unwrap_or(0),
+                        cpu_pct: r.get("cpu_pct"),
+                        mem_used_mb: r.get("mem_used_mb"),
+                        mem_total_mb: r.get("mem_total_mb"),
+                        mem_pct: r.get("mem_pct"),
+                        accepting_work: r.get("accepting_work"),
+                        tags_json: r.get("tags_json"),
+                        started_at: r.get("started_at"),
+                        last_heartbeat_at: r.get("last_heartbeat_at"),
+                    })
+                    .collect())
+            }
+        }
+    }
+
+    async fn create_shards_impl(&self, shards: &[RunShardRecord]) -> Result<()> {
+        if shards.is_empty() {
+            return Ok(());
+        }
+        match &self.backend {
+            SqlBackend::Sqlite(pool) => {
+                let mut tx = pool.begin().await?;
+                for s in shards {
+                    insert_shard_sqlite(&mut tx, s).await?;
+                }
+                tx.commit().await?;
+            }
+            SqlBackend::Postgres(pool) => {
+                let mut tx = pool.begin().await?;
+                for s in shards {
+                    insert_shard_postgres(&mut tx, s).await?;
+                }
+                tx.commit().await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn list_run_shards_impl(&self, run_id: &str) -> Result<Vec<RunShardRecord>> {
+        match &self.backend {
+            SqlBackend::Sqlite(pool) => {
+                let rows = sqlx::query(
+                    r#"
+                    SELECT shard_id, run_id, shard_index, total_shards, vu_start, vu_end,
+                           status, target_worker_id, worker_id, manager_id, lease_expires_at,
+                           error_message, created_at, started_at, completed_at, updated_at
+                    FROM run_shards WHERE run_id = ?1 ORDER BY shard_index ASC
+                    "#,
+                )
+                .bind(run_id)
+                .fetch_all(pool)
+                .await?;
+                rows.iter().map(shard_from_sqlite_row).collect()
+            }
+            SqlBackend::Postgres(pool) => {
+                let rows = sqlx::query(
+                    r#"
+                    SELECT shard_id, run_id, shard_index, total_shards, vu_start, vu_end,
+                           status, target_worker_id, worker_id, manager_id, lease_expires_at,
+                           error_message, created_at, started_at, completed_at, updated_at
+                    FROM run_shards WHERE run_id = $1 ORDER BY shard_index ASC
+                    "#,
+                )
+                .bind(run_id)
+                .fetch_all(pool)
+                .await?;
+                Ok(rows.iter().map(shard_from_postgres_row).collect())
+            }
+        }
+    }
+
+    async fn list_active_shards_impl(&self) -> Result<Vec<RunShardRecord>> {
+        match &self.backend {
+            SqlBackend::Sqlite(pool) => {
+                let rows = sqlx::query(
+                    r#"
+                    SELECT shard_id, run_id, shard_index, total_shards, vu_start, vu_end,
+                           status, target_worker_id, worker_id, manager_id, lease_expires_at,
+                           error_message, created_at, started_at, completed_at, updated_at
+                    FROM run_shards
+                    WHERE status IN ('Queued', 'Claimed', 'Running')
+                    ORDER BY created_at ASC, shard_index ASC
+                    "#,
+                )
+                .fetch_all(pool)
+                .await?;
+                rows.iter().map(shard_from_sqlite_row).collect()
+            }
+            SqlBackend::Postgres(pool) => {
+                let rows = sqlx::query(
+                    r#"
+                    SELECT shard_id, run_id, shard_index, total_shards, vu_start, vu_end,
+                           status, target_worker_id, worker_id, manager_id, lease_expires_at,
+                           error_message, created_at, started_at, completed_at, updated_at
+                    FROM run_shards
+                    WHERE status IN ('Queued', 'Claimed', 'Running')
+                    ORDER BY created_at ASC, shard_index ASC
+                    "#,
+                )
+                .fetch_all(pool)
+                .await?;
+                Ok(rows.iter().map(shard_from_postgres_row).collect())
+            }
+        }
+    }
+
+    async fn enqueue_run_with_state_impl(&self, run_id: &str, now: DateTime<Utc>) -> Result<()> {
+        match &self.backend {
+            SqlBackend::Sqlite(pool) => {
+                sqlx::query(
+                    r#"
+                    UPDATE runs
+                    SET state = 'Queued',
+                        state_json = '"Queued"',
+                        queued_at = ?1,
+                        updated_at = ?2
+                    WHERE run_id = ?3
+                    "#,
+                )
+                .bind(fmt_ts(now))
+                .bind(fmt_ts(now))
+                .bind(run_id)
+                .execute(pool)
+                .await?;
+            }
+            SqlBackend::Postgres(pool) => {
+                sqlx::query(
+                    r#"
+                    UPDATE runs
+                    SET state = 'Queued',
+                        state_json = '"Queued"',
+                        queued_at = $1,
+                        updated_at = $2
+                    WHERE run_id = $3
+                    "#,
+                )
+                .bind(now)
+                .bind(now)
+                .bind(run_id)
+                .execute(pool)
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn list_queued_runs_fifo_impl(&self, limit: usize) -> Result<Vec<(String, u32)>> {
+        let clamped_limit = i64::try_from(limit.max(1)).unwrap_or(i64::MAX);
+        match &self.backend {
+            SqlBackend::Sqlite(pool) => {
+                let rows = sqlx::query(
+                    r#"
+                    SELECT run_id, virtual_users
+                    FROM runs
+                    WHERE state = 'Queued'
+                    ORDER BY COALESCE(queued_at, submitted_at, '') ASC, run_id ASC
+                    LIMIT ?1
+                    "#,
+                )
+                .bind(clamped_limit)
+                .fetch_all(pool)
+                .await?;
+                Ok(rows
+                    .into_iter()
+                    .map(|r| {
+                        let vus = u32::try_from(r.get::<i64, _>("virtual_users")).unwrap_or(1);
+                        (r.get::<String, _>("run_id"), vus.max(1))
+                    })
+                    .collect())
+            }
+            SqlBackend::Postgres(pool) => {
+                let rows = sqlx::query(
+                    r#"
+                    SELECT run_id, virtual_users
+                    FROM runs
+                    WHERE state = 'Queued'
+                    ORDER BY COALESCE(queued_at, submitted_at) ASC NULLS LAST, run_id ASC
+                    LIMIT $1
+                    "#,
+                )
+                .bind(clamped_limit)
+                .fetch_all(pool)
+                .await?;
+                Ok(rows
+                    .into_iter()
+                    .map(|r| {
+                        let vus = u32::try_from(r.get::<i32, _>("virtual_users")).unwrap_or(1);
+                        (r.get::<String, _>("run_id"), vus.max(1))
+                    })
+                    .collect())
+            }
+        }
+    }
+
+    async fn transition_queued_run_to_pending_with_shards_impl(
+        &self,
+        run_id: &str,
+        shards: &[RunShardRecord],
+        now: DateTime<Utc>,
+    ) -> Result<bool> {
+        match &self.backend {
+            SqlBackend::Sqlite(pool) => {
+                let mut conn = pool.acquire().await?;
+                sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
+                let res: Result<bool> = async {
+                    let upd = sqlx::query(
+                        r#"
+                        UPDATE runs
+                        SET state = 'Pending',
+                            state_json = '"Pending"',
+                            started_at = COALESCE(started_at, ?1),
+                            updated_at = ?2
+                        WHERE run_id = ?3 AND state = 'Queued'
+                        "#,
+                    )
+                    .bind(fmt_ts(now))
+                    .bind(fmt_ts(now))
+                    .bind(run_id)
+                    .execute(&mut *conn)
+                    .await?;
+                    if upd.rows_affected() == 0 {
+                        return Ok(false);
+                    }
+                    for s in shards {
+                        insert_shard_sqlite(&mut conn, s).await?;
+                    }
+                    Ok(true)
+                }
+                .await;
+                match res {
+                    Ok(true) => {
+                        sqlx::query("COMMIT").execute(&mut *conn).await?;
+                        Ok(true)
+                    }
+                    Ok(false) => {
+                        let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+                        Ok(false)
+                    }
+                    Err(e) => {
+                        let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+                        Err(e)
+                    }
+                }
+            }
+            SqlBackend::Postgres(pool) => {
+                let mut tx = pool.begin().await?;
+                let upd = sqlx::query(
+                    r#"
+                    UPDATE runs
+                    SET state = 'Pending',
+                        state_json = '"Pending"',
+                        started_at = COALESCE(started_at, $1),
+                        updated_at = $2
+                    WHERE run_id = $3 AND state = 'Queued'
+                    "#,
+                )
+                .bind(now)
+                .bind(now)
+                .bind(run_id)
+                .execute(&mut *tx)
+                .await?;
+                if upd.rows_affected() == 0 {
+                    tx.rollback().await?;
+                    return Ok(false);
+                }
+                for s in shards {
+                    insert_shard_postgres(&mut tx, s).await?;
+                }
+                tx.commit().await?;
+                Ok(true)
+            }
+        }
+    }
+
+    async fn claim_next_shard_impl(
+        &self,
+        worker_id: &str,
+        manager_id: &str,
+        available_vus: u32,
+        lease_expires_at: DateTime<Utc>,
+        soft_affinity_cutoff: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Result<Option<RunShardRecord>> {
+        match &self.backend {
+            SqlBackend::Sqlite(pool) => {
+                let mut conn = pool.acquire().await?;
+                sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
+                let res: Result<Option<RunShardRecord>> = async {
+                    let candidate = sqlx::query(
+                        r#"
+                        SELECT s.shard_id, s.run_id
+                        FROM run_shards s
+                        JOIN runs r ON r.run_id = s.run_id
+                        WHERE s.status = 'Queued'
+                          AND (s.vu_end - s.vu_start) <= ?1
+                          AND r.state NOT IN ('Cancelled', 'Failed')
+                          AND (s.target_worker_id = ?2 OR s.target_worker_id IS NULL OR s.created_at <= ?3)
+                        ORDER BY CASE WHEN s.target_worker_id = ?2 THEN 0 ELSE 1 END ASC,
+                                 s.created_at ASC,
+                                 s.shard_index ASC
+                        LIMIT 1
+                        "#,
+                    )
+                    .bind(i64::from(available_vus))
+                    .bind(worker_id)
+                    .bind(fmt_ts(soft_affinity_cutoff))
+                    .fetch_optional(&mut *conn)
+                    .await?;
+                    let Some(row) = candidate else {
+                        return Ok(None);
+                    };
+                    let shard_id: String = row.get("shard_id");
+                    let run_id: String = row.get("run_id");
+                    let updated_row = sqlx::query(
+                        r#"
+                        UPDATE run_shards
+                        SET status = 'Claimed',
+                            worker_id = ?1,
+                            manager_id = ?2,
+                            lease_expires_at = ?3,
+                            started_at = COALESCE(started_at, ?4),
+                            updated_at = ?5
+                        WHERE shard_id = ?6
+                        RETURNING shard_id, run_id, shard_index, total_shards, vu_start, vu_end,
+                                  status, target_worker_id, worker_id, manager_id, lease_expires_at,
+                                  error_message, created_at, started_at, completed_at, updated_at
+                        "#,
+                    )
+                    .bind(worker_id)
+                    .bind(manager_id)
+                    .bind(fmt_ts(lease_expires_at))
+                    .bind(fmt_ts(now))
+                    .bind(fmt_ts(now))
+                    .bind(&shard_id)
+                    .fetch_one(&mut *conn)
+                    .await?;
+                    sqlx::query(
+                        r#"
+                        UPDATE runs
+                        SET state = 'Running',
+                            state_json = '"Running"',
+                            started_at = COALESCE(started_at, ?1),
+                            updated_at = ?2
+                        WHERE run_id = ?3 AND state IN ('Pending', 'Queued', 'Submitted')
+                        "#,
+                    )
+                    .bind(fmt_ts(now))
+                    .bind(fmt_ts(now))
+                    .bind(&run_id)
+                    .execute(&mut *conn)
+                    .await?;
+                    Ok(Some(shard_from_sqlite_row(&updated_row)?))
+                }
+                .await;
+                match res {
+                    Ok(val) => {
+                        sqlx::query("COMMIT").execute(&mut *conn).await?;
+                        Ok(val)
+                    }
+                    Err(e) => {
+                        let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+                        Err(e)
+                    }
+                }
+            }
+            SqlBackend::Postgres(pool) => {
+                let mut tx = pool.begin().await?;
+                let candidate = sqlx::query(
+                    r#"
+                    SELECT s.shard_id, s.run_id
+                    FROM run_shards s
+                    JOIN runs r ON r.run_id = s.run_id
+                    WHERE s.status = 'Queued'
+                      AND (s.vu_end - s.vu_start) <= $1
+                      AND r.state NOT IN ('Cancelled', 'Failed')
+                      AND (s.target_worker_id = $2 OR s.target_worker_id IS NULL OR s.created_at <= $3)
+                    ORDER BY CASE WHEN s.target_worker_id = $2 THEN 0 ELSE 1 END ASC,
+                             s.created_at ASC,
+                             s.shard_index ASC
+                    LIMIT 1
+                    FOR UPDATE OF s SKIP LOCKED
+                    "#,
+                )
+                .bind(i32::try_from(available_vus).unwrap_or(i32::MAX))
+                .bind(worker_id)
+                .bind(soft_affinity_cutoff)
+                .fetch_optional(&mut *tx)
+                .await?;
+                let Some(row) = candidate else {
+                    tx.rollback().await?;
+                    return Ok(None);
+                };
+                let shard_id: String = row.get("shard_id");
+                let run_id: String = row.get("run_id");
+                let updated_row = sqlx::query(
+                    r#"
+                    UPDATE run_shards
+                    SET status = 'Claimed',
+                        worker_id = $1,
+                        manager_id = $2,
+                        lease_expires_at = $3,
+                        started_at = COALESCE(started_at, $4),
+                        updated_at = $5
+                    WHERE shard_id = $6
+                    RETURNING shard_id, run_id, shard_index, total_shards, vu_start, vu_end,
+                              status, target_worker_id, worker_id, manager_id, lease_expires_at,
+                              error_message, created_at, started_at, completed_at, updated_at
+                    "#,
+                )
+                .bind(worker_id)
+                .bind(manager_id)
+                .bind(lease_expires_at)
+                .bind(now)
+                .bind(now)
+                .bind(&shard_id)
+                .fetch_one(&mut *tx)
+                .await?;
+                sqlx::query(
+                    r#"
+                    UPDATE runs
+                    SET state = 'Running',
+                        state_json = '"Running"',
+                        started_at = COALESCE(started_at, $1),
+                        updated_at = $2
+                    WHERE run_id = $3 AND state IN ('Pending', 'Queued', 'Submitted')
+                    "#,
+                )
+                .bind(now)
+                .bind(now)
+                .bind(&run_id)
+                .execute(&mut *tx)
+                .await?;
+                let shard = shard_from_postgres_row(&updated_row);
+                tx.commit().await?;
+                Ok(Some(shard))
+            }
+        }
+    }
+
+    async fn renew_shard_leases_impl(
+        &self,
+        worker_id: &str,
+        shard_ids: &[String],
+        lease_expires_at: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<(String, bool)>> {
+        if shard_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut decisions = Vec::with_capacity(shard_ids.len());
+        match &self.backend {
+            SqlBackend::Sqlite(pool) => {
+                for shard_id in shard_ids {
+                    let row = sqlx::query(
+                        r#"
+                        SELECT s.status, s.worker_id, r.state
+                        FROM run_shards s
+                        JOIN runs r ON r.run_id = s.run_id
+                        WHERE s.shard_id = ?1
+                        "#,
+                    )
+                    .bind(shard_id)
+                    .fetch_optional(pool)
+                    .await?;
+                    let should_cancel = match row {
+                        Some(r) => {
+                            let st: String = r.get("status");
+                            let owner: Option<String> = r.get("worker_id");
+                            let run_state: String = r.get("state");
+                            owner.as_deref() != Some(worker_id)
+                                || !matches!(st.as_str(), "Claimed" | "Running")
+                                || matches!(run_state.as_str(), "Cancelled" | "Failed")
+                        }
+                        None => true,
+                    };
+                    if !should_cancel {
+                        sqlx::query(
+                            r#"
+                            UPDATE run_shards
+                            SET status = 'Running',
+                                lease_expires_at = ?1,
+                                updated_at = ?2
+                            WHERE shard_id = ?3
+                              AND worker_id = ?4
+                              AND status IN ('Claimed', 'Running')
+                            "#,
+                        )
+                        .bind(fmt_ts(lease_expires_at))
+                        .bind(fmt_ts(now))
+                        .bind(shard_id)
+                        .bind(worker_id)
+                        .execute(pool)
+                        .await?;
+                    }
+                    decisions.push((shard_id.clone(), should_cancel));
+                }
+            }
+            SqlBackend::Postgres(pool) => {
+                for shard_id in shard_ids {
+                    let row = sqlx::query(
+                        r#"
+                        SELECT s.status, s.worker_id, r.state
+                        FROM run_shards s
+                        JOIN runs r ON r.run_id = s.run_id
+                        WHERE s.shard_id = $1
+                        "#,
+                    )
+                    .bind(shard_id)
+                    .fetch_optional(pool)
+                    .await?;
+                    let should_cancel = match row {
+                        Some(r) => {
+                            let st: String = r.get("status");
+                            let owner: Option<String> = r.get("worker_id");
+                            let run_state: String = r.get("state");
+                            owner.as_deref() != Some(worker_id)
+                                || !matches!(st.as_str(), "Claimed" | "Running")
+                                || matches!(run_state.as_str(), "Cancelled" | "Failed")
+                        }
+                        None => true,
+                    };
+                    if !should_cancel {
+                        sqlx::query(
+                            r#"
+                            UPDATE run_shards
+                            SET status = 'Running',
+                                lease_expires_at = $1,
+                                updated_at = $2
+                            WHERE shard_id = $3
+                              AND worker_id = $4
+                              AND status IN ('Claimed', 'Running')
+                            "#,
+                        )
+                        .bind(lease_expires_at)
+                        .bind(now)
+                        .bind(shard_id)
+                        .bind(worker_id)
+                        .execute(pool)
+                        .await?;
+                    }
+                    decisions.push((shard_id.clone(), should_cancel));
+                }
+            }
+        }
+        Ok(decisions)
+    }
+
+    async fn complete_shard_impl(
+        &self,
+        shard_id: &str,
+        worker_id: &str,
+        status: &str,
+        error_message: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<Option<RunShardRecord>> {
+        match &self.backend {
+            SqlBackend::Sqlite(pool) => {
+                let row = sqlx::query(
+                    r#"
+                    UPDATE run_shards
+                    SET status = ?1,
+                        error_message = ?2,
+                        completed_at = COALESCE(completed_at, ?3),
+                        updated_at = ?4,
+                        lease_expires_at = NULL
+                    WHERE shard_id = ?5 AND worker_id = ?6
+                    RETURNING shard_id, run_id, shard_index, total_shards, vu_start, vu_end,
+                              status, target_worker_id, worker_id, manager_id, lease_expires_at,
+                              error_message, created_at, started_at, completed_at, updated_at
+                    "#,
+                )
+                .bind(status)
+                .bind(error_message)
+                .bind(fmt_ts(now))
+                .bind(fmt_ts(now))
+                .bind(shard_id)
+                .bind(worker_id)
+                .fetch_optional(pool)
+                .await?;
+                row.as_ref().map(shard_from_sqlite_row).transpose()
+            }
+            SqlBackend::Postgres(pool) => {
+                let row = sqlx::query(
+                    r#"
+                    UPDATE run_shards
+                    SET status = $1,
+                        error_message = $2,
+                        completed_at = COALESCE(completed_at, $3),
+                        updated_at = $4,
+                        lease_expires_at = NULL
+                    WHERE shard_id = $5 AND worker_id = $6
+                    RETURNING shard_id, run_id, shard_index, total_shards, vu_start, vu_end,
+                              status, target_worker_id, worker_id, manager_id, lease_expires_at,
+                              error_message, created_at, started_at, completed_at, updated_at
+                    "#,
+                )
+                .bind(status)
+                .bind(error_message)
+                .bind(now)
+                .bind(now)
+                .bind(shard_id)
+                .bind(worker_id)
+                .fetch_optional(pool)
+                .await?;
+                Ok(row.as_ref().map(shard_from_postgres_row))
+            }
+        }
+    }
+
+    async fn reap_expired_shards_impl(&self, now: DateTime<Utc>) -> Result<Vec<RunShardRecord>> {
+        match &self.backend {
+            SqlBackend::Sqlite(pool) => {
+                let rows = sqlx::query(
+                    r#"
+                    UPDATE run_shards
+                    SET status = 'Failed',
+                        error_message = 'Shard lease expired (worker lost)',
+                        completed_at = ?1,
+                        updated_at = ?2,
+                        lease_expires_at = NULL
+                    WHERE status IN ('Claimed', 'Running')
+                      AND lease_expires_at IS NOT NULL
+                      AND lease_expires_at < ?3
+                    RETURNING shard_id, run_id, shard_index, total_shards, vu_start, vu_end,
+                              status, target_worker_id, worker_id, manager_id, lease_expires_at,
+                              error_message, created_at, started_at, completed_at, updated_at
+                    "#,
+                )
+                .bind(fmt_ts(now))
+                .bind(fmt_ts(now))
+                .bind(fmt_ts(now))
+                .fetch_all(pool)
+                .await?;
+                rows.iter().map(shard_from_sqlite_row).collect()
+            }
+            SqlBackend::Postgres(pool) => {
+                let rows = sqlx::query(
+                    r#"
+                    UPDATE run_shards
+                    SET status = 'Failed',
+                        error_message = 'Shard lease expired (worker lost)',
+                        completed_at = $1,
+                        updated_at = $2,
+                        lease_expires_at = NULL
+                    WHERE status IN ('Claimed', 'Running')
+                      AND lease_expires_at IS NOT NULL
+                      AND lease_expires_at < $3
+                    RETURNING shard_id, run_id, shard_index, total_shards, vu_start, vu_end,
+                              status, target_worker_id, worker_id, manager_id, lease_expires_at,
+                              error_message, created_at, started_at, completed_at, updated_at
+                    "#,
+                )
+                .bind(now)
+                .bind(now)
+                .bind(now)
+                .fetch_all(pool)
+                .await?;
+                Ok(rows.iter().map(shard_from_postgres_row).collect())
+            }
+        }
+    }
+
+    async fn mark_stale_workers_offline_impl(
+        &self,
+        offline_before: DateTime<Utc>,
+    ) -> Result<usize> {
+        let affected = match &self.backend {
+            SqlBackend::Sqlite(pool) => sqlx::query(
+                r#"
+                    UPDATE workers
+                    SET status = 'Offline',
+                        accepting_work = 0,
+                        effective_available_vus = 0
+                    WHERE last_heartbeat_at < ?1
+                      AND status != 'Offline'
+                    "#,
+            )
+            .bind(fmt_ts(offline_before))
+            .execute(pool)
+            .await?
+            .rows_affected(),
+            SqlBackend::Postgres(pool) => sqlx::query(
+                r#"
+                    UPDATE workers
+                    SET status = 'Offline',
+                        accepting_work = FALSE,
+                        effective_available_vus = 0
+                    WHERE last_heartbeat_at < $1
+                      AND status != 'Offline'
+                    "#,
+            )
+            .bind(offline_before)
+            .execute(pool)
+            .await?
+            .rows_affected(),
+        };
+        Ok(usize::try_from(affected).unwrap_or(0))
+    }
+
+    async fn insert_metric_bucket_impl(&self, b: &MetricBucketRecord) -> Result<()> {
+        match &self.backend {
+            SqlBackend::Sqlite(pool) => {
+                sqlx::query(
+                    r#"
+                    INSERT INTO run_metric_buckets (
+                        run_id, shard_id, worker_id, bucket_start, step_name, protocol,
+                        passed_count, failed_count, unrecovered_failures, min_latency_ms,
+                        max_latency_ms, sum_latency_ms, histogram_bytes, custom_metrics_json, vu_stats_json
+                    )
+                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+                    "#,
+                )
+                .bind(&b.run_id)
+                .bind(&b.shard_id)
+                .bind(&b.worker_id)
+                .bind(fmt_ts(b.bucket_start))
+                .bind(&b.step_name)
+                .bind(&b.protocol)
+                .bind(i64::try_from(b.passed_count).unwrap_or(i64::MAX))
+                .bind(i64::try_from(b.failed_count).unwrap_or(i64::MAX))
+                .bind(i64::try_from(b.unrecovered_failures).unwrap_or(i64::MAX))
+                .bind(i64::try_from(b.min_latency_ms).unwrap_or(i64::MAX))
+                .bind(i64::try_from(b.max_latency_ms).unwrap_or(i64::MAX))
+                .bind(i64::try_from(b.sum_latency_ms).unwrap_or(i64::MAX))
+                .bind(&b.histogram_bytes)
+                .bind(&b.custom_metrics_json)
+                .bind(&b.vu_stats_json)
+                .execute(pool)
+                .await?;
+            }
+            SqlBackend::Postgres(pool) => {
+                sqlx::query(
+                    r#"
+                    INSERT INTO run_metric_buckets (
+                        run_id, shard_id, worker_id, bucket_start, step_name, protocol,
+                        passed_count, failed_count, unrecovered_failures, min_latency_ms,
+                        max_latency_ms, sum_latency_ms, histogram_bytes, custom_metrics_json, vu_stats_json
+                    )
+                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+                    "#,
+                )
+                .bind(&b.run_id)
+                .bind(&b.shard_id)
+                .bind(&b.worker_id)
+                .bind(b.bucket_start)
+                .bind(&b.step_name)
+                .bind(&b.protocol)
+                .bind(i64::try_from(b.passed_count).unwrap_or(i64::MAX))
+                .bind(i64::try_from(b.failed_count).unwrap_or(i64::MAX))
+                .bind(i64::try_from(b.unrecovered_failures).unwrap_or(i64::MAX))
+                .bind(i64::try_from(b.min_latency_ms).unwrap_or(i64::MAX))
+                .bind(i64::try_from(b.max_latency_ms).unwrap_or(i64::MAX))
+                .bind(i64::try_from(b.sum_latency_ms).unwrap_or(i64::MAX))
+                .bind(&b.histogram_bytes)
+                .bind(&b.custom_metrics_json)
+                .bind(&b.vu_stats_json)
+                .execute(pool)
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn list_metric_buckets_impl(&self, run_id: &str) -> Result<Vec<MetricBucketRecord>> {
+        match &self.backend {
+            SqlBackend::Sqlite(pool) => {
+                let rows = sqlx::query(
+                    r#"
+                    SELECT run_id, shard_id, worker_id, bucket_start, step_name, protocol,
+                           passed_count, failed_count, unrecovered_failures, min_latency_ms,
+                           max_latency_ms, sum_latency_ms, histogram_bytes, custom_metrics_json, vu_stats_json
+                    FROM run_metric_buckets WHERE run_id = ?1 ORDER BY bucket_start ASC, id ASC
+                    "#,
+                )
+                .bind(run_id)
+                .fetch_all(pool)
+                .await?;
+                let mut out = Vec::with_capacity(rows.len());
+                for r in rows {
+                    out.push(MetricBucketRecord {
+                        run_id: r.get("run_id"),
+                        shard_id: r.get("shard_id"),
+                        worker_id: r.get("worker_id"),
+                        bucket_start: parse_ts(&r.get::<String, _>("bucket_start"))?,
+                        step_name: r.get("step_name"),
+                        protocol: r.get("protocol"),
+                        passed_count: u64::try_from(r.get::<i64, _>("passed_count")).unwrap_or(0),
+                        failed_count: u64::try_from(r.get::<i64, _>("failed_count")).unwrap_or(0),
+                        unrecovered_failures: u64::try_from(
+                            r.get::<i64, _>("unrecovered_failures"),
+                        )
+                        .unwrap_or(0),
+                        min_latency_ms: u64::try_from(r.get::<i64, _>("min_latency_ms"))
+                            .unwrap_or(0),
+                        max_latency_ms: u64::try_from(r.get::<i64, _>("max_latency_ms"))
+                            .unwrap_or(0),
+                        sum_latency_ms: u64::try_from(r.get::<i64, _>("sum_latency_ms"))
+                            .unwrap_or(0),
+                        histogram_bytes: r.get("histogram_bytes"),
+                        custom_metrics_json: r.get("custom_metrics_json"),
+                        vu_stats_json: r.get("vu_stats_json"),
+                    });
+                }
+                Ok(out)
+            }
+            SqlBackend::Postgres(pool) => {
+                let rows = sqlx::query(
+                    r#"
+                    SELECT run_id, shard_id, worker_id, bucket_start, step_name, protocol,
+                           passed_count, failed_count, unrecovered_failures, min_latency_ms,
+                           max_latency_ms, sum_latency_ms, histogram_bytes, custom_metrics_json, vu_stats_json
+                    FROM run_metric_buckets WHERE run_id = $1 ORDER BY bucket_start ASC, id ASC
+                    "#,
+                )
+                .bind(run_id)
+                .fetch_all(pool)
+                .await?;
+                Ok(rows
+                    .into_iter()
+                    .map(|r| MetricBucketRecord {
+                        run_id: r.get("run_id"),
+                        shard_id: r.get("shard_id"),
+                        worker_id: r.get("worker_id"),
+                        bucket_start: r.get("bucket_start"),
+                        step_name: r.get("step_name"),
+                        protocol: r.get("protocol"),
+                        passed_count: u64::try_from(r.get::<i64, _>("passed_count")).unwrap_or(0),
+                        failed_count: u64::try_from(r.get::<i64, _>("failed_count")).unwrap_or(0),
+                        unrecovered_failures: u64::try_from(
+                            r.get::<i64, _>("unrecovered_failures"),
+                        )
+                        .unwrap_or(0),
+                        min_latency_ms: u64::try_from(r.get::<i64, _>("min_latency_ms"))
+                            .unwrap_or(0),
+                        max_latency_ms: u64::try_from(r.get::<i64, _>("max_latency_ms"))
+                            .unwrap_or(0),
+                        sum_latency_ms: u64::try_from(r.get::<i64, _>("sum_latency_ms"))
+                            .unwrap_or(0),
+                        histogram_bytes: r.get("histogram_bytes"),
+                        custom_metrics_json: r.get("custom_metrics_json"),
+                        vu_stats_json: r.get("vu_stats_json"),
+                    })
+                    .collect())
+            }
+        }
+    }
+
+    async fn insert_step_trace_impl(&self, t: &StepTraceRecord) -> Result<()> {
+        match &self.backend {
+            SqlBackend::Sqlite(pool) => {
+                sqlx::query(
+                    r#"
+                    INSERT INTO step_traces (
+                        run_id, trace_key, vu_id, iteration, task_id, step_name,
+                        retry_attempt, status, latency_ms, executed_at, result_json
+                    )
+                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                    ON CONFLICT (run_id, trace_key) DO UPDATE SET
+                        vu_id = excluded.vu_id,
+                        iteration = excluded.iteration,
+                        task_id = excluded.task_id,
+                        step_name = excluded.step_name,
+                        retry_attempt = excluded.retry_attempt,
+                        status = excluded.status,
+                        latency_ms = excluded.latency_ms,
+                        executed_at = excluded.executed_at,
+                        result_json = excluded.result_json
+                    "#,
+                )
+                .bind(&t.run_id)
+                .bind(&t.trace_key)
+                .bind(i64::from(t.vu_id))
+                .bind(i64::try_from(t.iteration).unwrap_or(i64::MAX))
+                .bind(&t.task_id)
+                .bind(&t.step_name)
+                .bind(i64::from(t.retry_attempt))
+                .bind(&t.status)
+                .bind(i64::try_from(t.latency_ms).unwrap_or(i64::MAX))
+                .bind(fmt_ts(t.executed_at))
+                .bind(&t.result_json)
+                .execute(pool)
+                .await?;
+            }
+            SqlBackend::Postgres(pool) => {
+                sqlx::query(
+                    r#"
+                    INSERT INTO step_traces (
+                        run_id, trace_key, vu_id, iteration, task_id, step_name,
+                        retry_attempt, status, latency_ms, executed_at, result_json
+                    )
+                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+                    ON CONFLICT (run_id, trace_key) DO UPDATE SET
+                        vu_id = EXCLUDED.vu_id,
+                        iteration = EXCLUDED.iteration,
+                        task_id = EXCLUDED.task_id,
+                        step_name = EXCLUDED.step_name,
+                        retry_attempt = EXCLUDED.retry_attempt,
+                        status = EXCLUDED.status,
+                        latency_ms = EXCLUDED.latency_ms,
+                        executed_at = EXCLUDED.executed_at,
+                        result_json = EXCLUDED.result_json
+                    "#,
+                )
+                .bind(&t.run_id)
+                .bind(&t.trace_key)
+                .bind(i32::try_from(t.vu_id).unwrap_or(i32::MAX))
+                .bind(i64::try_from(t.iteration).unwrap_or(i64::MAX))
+                .bind(&t.task_id)
+                .bind(&t.step_name)
+                .bind(i32::try_from(t.retry_attempt).unwrap_or(i32::MAX))
+                .bind(&t.status)
+                .bind(i64::try_from(t.latency_ms).unwrap_or(i64::MAX))
+                .bind(t.executed_at)
+                .bind(&t.result_json)
+                .execute(pool)
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn list_step_traces_impl(&self, run_id: &str) -> Result<Vec<StepTraceRecord>> {
+        match &self.backend {
+            SqlBackend::Sqlite(pool) => {
+                let rows = sqlx::query(
+                    r#"
+                    SELECT run_id, trace_key, vu_id, iteration, task_id, step_name,
+                           retry_attempt, status, latency_ms, executed_at, result_json
+                    FROM step_traces WHERE run_id = ?1 ORDER BY id ASC
+                    "#,
+                )
+                .bind(run_id)
+                .fetch_all(pool)
+                .await?;
+                let mut out = Vec::with_capacity(rows.len());
+                for r in rows {
+                    out.push(StepTraceRecord {
+                        run_id: r.get("run_id"),
+                        trace_key: r.get("trace_key"),
+                        vu_id: u32::try_from(r.get::<i64, _>("vu_id")).unwrap_or(0),
+                        iteration: u64::try_from(r.get::<i64, _>("iteration")).unwrap_or(0),
+                        task_id: r.get("task_id"),
+                        step_name: r.get("step_name"),
+                        retry_attempt: u32::try_from(r.get::<i64, _>("retry_attempt")).unwrap_or(1),
+                        status: r.get("status"),
+                        latency_ms: u64::try_from(r.get::<i64, _>("latency_ms")).unwrap_or(0),
+                        executed_at: parse_ts(&r.get::<String, _>("executed_at"))?,
+                        result_json: r.get("result_json"),
+                    });
+                }
+                Ok(out)
+            }
+            SqlBackend::Postgres(pool) => {
+                let rows = sqlx::query(
+                    r#"
+                    SELECT run_id, trace_key, vu_id, iteration, task_id, step_name,
+                           retry_attempt, status, latency_ms, executed_at, result_json
+                    FROM step_traces WHERE run_id = $1 ORDER BY id ASC
+                    "#,
+                )
+                .bind(run_id)
+                .fetch_all(pool)
+                .await?;
+                Ok(rows
+                    .into_iter()
+                    .map(|r| StepTraceRecord {
+                        run_id: r.get("run_id"),
+                        trace_key: r.get("trace_key"),
+                        vu_id: u32::try_from(r.get::<i32, _>("vu_id")).unwrap_or(0),
+                        iteration: u64::try_from(r.get::<i64, _>("iteration")).unwrap_or(0),
+                        task_id: r.get("task_id"),
+                        step_name: r.get("step_name"),
+                        retry_attempt: u32::try_from(r.get::<i32, _>("retry_attempt")).unwrap_or(1),
+                        status: r.get("status"),
+                        latency_ms: u64::try_from(r.get::<i64, _>("latency_ms")).unwrap_or(0),
+                        executed_at: r.get("executed_at"),
+                        result_json: r.get("result_json"),
+                    })
+                    .collect())
+            }
+        }
+    }
+
+    async fn put_run_artifact_impl(
+        &self,
+        run_id: &str,
+        artifact_name: &str,
+        content_type: &str,
+        bytes: &[u8],
+    ) -> Result<()> {
+        if bytes.len() > MAX_ARTIFACT_UNCOMPRESSED_BYTES {
+            bail!(
+                "Run artifact '{}' exceeds {} MiB uncompressed limit ({} bytes)",
+                artifact_name,
+                MAX_ARTIFACT_UNCOMPRESSED_BYTES / (1024 * 1024),
+                bytes.len()
+            );
+        }
+        self.ensure_run_stub(run_id).await?;
+        let compressed = gzip_compress(bytes)?;
+        let uncompressed_size = i64::try_from(bytes.len()).unwrap_or(i64::MAX);
+        let now = Utc::now();
+
+        match &self.backend {
+            SqlBackend::Sqlite(pool) => {
+                sqlx::query(
+                    r#"
+                    INSERT INTO run_artifacts (
+                        run_id, artifact_name, content_type, compressed_bytes, uncompressed_size, created_at
+                    )
+                    VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                    ON CONFLICT (run_id, artifact_name) DO UPDATE SET
+                        content_type = excluded.content_type,
+                        compressed_bytes = excluded.compressed_bytes,
+                        uncompressed_size = excluded.uncompressed_size
+                    "#,
+                )
+                .bind(run_id)
+                .bind(artifact_name)
+                .bind(content_type)
+                .bind(compressed)
+                .bind(uncompressed_size)
+                .bind(fmt_ts(now))
+                .execute(pool)
+                .await?;
+            }
+            SqlBackend::Postgres(pool) => {
+                sqlx::query(
+                    r#"
+                    INSERT INTO run_artifacts (
+                        run_id, artifact_name, content_type, compressed_bytes, uncompressed_size, created_at
+                    )
+                    VALUES ($1, $2, $3, $4, $5, $6)
+                    ON CONFLICT (run_id, artifact_name) DO UPDATE SET
+                        content_type = EXCLUDED.content_type,
+                        compressed_bytes = EXCLUDED.compressed_bytes,
+                        uncompressed_size = EXCLUDED.uncompressed_size
+                    "#,
+                )
+                .bind(run_id)
+                .bind(artifact_name)
+                .bind(content_type)
+                .bind(compressed)
+                .bind(uncompressed_size)
+                .bind(now)
+                .execute(pool)
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn get_run_artifact_impl(
+        &self,
+        run_id: &str,
+        artifact_name: &str,
+    ) -> Result<Option<RunArtifactRecord>> {
+        match &self.backend {
+            SqlBackend::Sqlite(pool) => {
+                let row = sqlx::query(
+                    r#"
+                    SELECT run_id, artifact_name, content_type, compressed_bytes, uncompressed_size
+                    FROM run_artifacts WHERE run_id = ?1 AND artifact_name = ?2
+                    "#,
+                )
+                .bind(run_id)
+                .bind(artifact_name)
+                .fetch_optional(pool)
+                .await?;
+                let Some(r) = row else {
+                    return Ok(None);
+                };
+                let compressed: Vec<u8> = r.get("compressed_bytes");
+                let bytes = gzip_decompress(&compressed)?;
+                Ok(Some(RunArtifactRecord {
+                    run_id: r.get("run_id"),
+                    artifact_name: r.get("artifact_name"),
+                    content_type: r.get("content_type"),
+                    bytes,
+                    uncompressed_size: usize::try_from(r.get::<i64, _>("uncompressed_size"))
+                        .unwrap_or(0),
+                }))
+            }
+            SqlBackend::Postgres(pool) => {
+                let row = sqlx::query(
+                    r#"
+                    SELECT run_id, artifact_name, content_type, compressed_bytes, uncompressed_size
+                    FROM run_artifacts WHERE run_id = $1 AND artifact_name = $2
+                    "#,
+                )
+                .bind(run_id)
+                .bind(artifact_name)
+                .fetch_optional(pool)
+                .await?;
+                let Some(r) = row else {
+                    return Ok(None);
+                };
+                let compressed: Vec<u8> = r.get("compressed_bytes");
+                let bytes = gzip_decompress(&compressed)?;
+                Ok(Some(RunArtifactRecord {
+                    run_id: r.get("run_id"),
+                    artifact_name: r.get("artifact_name"),
+                    content_type: r.get("content_type"),
+                    bytes,
+                    uncompressed_size: usize::try_from(r.get::<i64, _>("uncompressed_size"))
+                        .unwrap_or(0),
+                }))
+            }
+        }
+    }
+
+    async fn list_run_artifacts_impl(&self, run_id: &str) -> Result<Vec<RunArtifactRecord>> {
+        match &self.backend {
+            SqlBackend::Sqlite(pool) => {
+                let rows = sqlx::query(
+                    r#"
+                    SELECT run_id, artifact_name, content_type, compressed_bytes, uncompressed_size
+                    FROM run_artifacts WHERE run_id = ?1 ORDER BY artifact_name ASC
+                    "#,
+                )
+                .bind(run_id)
+                .fetch_all(pool)
+                .await?;
+                let mut out = Vec::with_capacity(rows.len());
+                for r in rows {
+                    let compressed: Vec<u8> = r.get("compressed_bytes");
+                    out.push(RunArtifactRecord {
+                        run_id: r.get("run_id"),
+                        artifact_name: r.get("artifact_name"),
+                        content_type: r.get("content_type"),
+                        bytes: gzip_decompress(&compressed)?,
+                        uncompressed_size: usize::try_from(r.get::<i64, _>("uncompressed_size"))
+                            .unwrap_or(0),
+                    });
+                }
+                Ok(out)
+            }
+            SqlBackend::Postgres(pool) => {
+                let rows = sqlx::query(
+                    r#"
+                    SELECT run_id, artifact_name, content_type, compressed_bytes, uncompressed_size
+                    FROM run_artifacts WHERE run_id = $1 ORDER BY artifact_name ASC
+                    "#,
+                )
+                .bind(run_id)
+                .fetch_all(pool)
+                .await?;
+                let mut out = Vec::with_capacity(rows.len());
+                for r in rows {
+                    let compressed: Vec<u8> = r.get("compressed_bytes");
+                    out.push(RunArtifactRecord {
+                        run_id: r.get("run_id"),
+                        artifact_name: r.get("artifact_name"),
+                        content_type: r.get("content_type"),
+                        bytes: gzip_decompress(&compressed)?,
+                        uncompressed_size: usize::try_from(r.get::<i64, _>("uncompressed_size"))
+                            .unwrap_or(0),
+                    });
+                }
+                Ok(out)
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl ControlPlaneStore for SqlStore {
+    async fn store_run_async(&self, run_id: &str, plan_json: &str) -> Result<()> {
+        let inner = Arc::clone(&self.inner);
+        let run_id = run_id.to_string();
+        let plan_json = plan_json.to_string();
+        run_async(async move { inner.store_run_impl(&run_id, &plan_json).await }).await
+    }
+
+    async fn get_run_async(&self, run_id: &str) -> Result<Option<String>> {
+        let inner = Arc::clone(&self.inner);
+        let run_id = run_id.to_string();
+        run_async(async move { inner.get_run_impl(&run_id).await }).await
+    }
+
+    async fn set_run_state_async(&self, run_id: &str, state_json: &str) -> Result<()> {
+        let inner = Arc::clone(&self.inner);
+        let run_id = run_id.to_string();
+        let state_json = state_json.to_string();
+        run_async(async move { inner.set_run_state_impl(&run_id, &state_json).await }).await
+    }
+
+    async fn get_run_state_async(&self, run_id: &str) -> Result<Option<String>> {
+        let inner = Arc::clone(&self.inner);
+        let run_id = run_id.to_string();
+        run_async(async move { inner.get_run_state_impl(&run_id).await }).await
+    }
+
+    async fn list_runs_paginated_async(&self, filter: &RunListFilter) -> Result<PaginatedRuns> {
+        let inner = Arc::clone(&self.inner);
+        let filter = filter.clone();
+        run_async(async move { inner.list_runs_paginated_impl(&filter).await }).await
+    }
+
+    async fn delete_run_async(&self, run_id: &str) -> Result<bool> {
+        let inner = Arc::clone(&self.inner);
+        let run_id = run_id.to_string();
+        run_async(async move { inner.delete_run_impl(&run_id).await }).await
+    }
+
+    async fn prune_runs_async(
+        &self,
+        ttl: Option<Duration>,
+        max_runs: Option<usize>,
+        now: DateTime<Utc>,
+    ) -> Result<RetentionPruneReport> {
+        let inner = Arc::clone(&self.inner);
+        run_async(async move { inner.prune_runs_impl(ttl, max_runs, now).await }).await
+    }
+
+    async fn try_acquire_lease(
+        &self,
+        lease_name: &str,
+        holder_id: &str,
+        ttl_secs: i64,
+        now: DateTime<Utc>,
+    ) -> Result<bool> {
+        let inner = Arc::clone(&self.inner);
+        let lease_name = lease_name.to_string();
+        let holder_id = holder_id.to_string();
+        run_async(async move {
+            inner
+                .try_acquire_lease_impl(&lease_name, &holder_id, ttl_secs, now)
+                .await
+        })
+        .await
+    }
+
+    async fn upsert_manager(&self, manager: &ManagerRecord) -> Result<()> {
+        let inner = Arc::clone(&self.inner);
+        let manager = manager.clone();
+        run_async(async move { inner.upsert_manager_impl(&manager).await }).await
+    }
+
+    async fn list_managers(&self) -> Result<Vec<ManagerRecord>> {
+        let inner = Arc::clone(&self.inner);
+        run_async(async move { inner.list_managers_impl().await }).await
+    }
+
+    async fn upsert_worker(&self, worker: &WorkerRecord) -> Result<()> {
+        let inner = Arc::clone(&self.inner);
+        let worker = worker.clone();
+        run_async(async move { inner.upsert_worker_impl(&worker).await }).await
+    }
+
+    async fn list_workers(&self) -> Result<Vec<WorkerRecord>> {
+        let inner = Arc::clone(&self.inner);
+        run_async(async move { inner.list_workers_impl().await }).await
+    }
+
+    async fn create_shards(&self, shards: &[RunShardRecord]) -> Result<()> {
+        let inner = Arc::clone(&self.inner);
+        let shards = shards.to_vec();
+        run_async(async move { inner.create_shards_impl(&shards).await }).await
+    }
+
+    async fn list_run_shards(&self, run_id: &str) -> Result<Vec<RunShardRecord>> {
+        let inner = Arc::clone(&self.inner);
+        let run_id = run_id.to_string();
+        run_async(async move { inner.list_run_shards_impl(&run_id).await }).await
+    }
+
+    async fn list_active_shards(&self) -> Result<Vec<RunShardRecord>> {
+        let inner = Arc::clone(&self.inner);
+        run_async(async move { inner.list_active_shards_impl().await }).await
+    }
+
+    async fn enqueue_run_with_state(&self, run_id: &str, now: DateTime<Utc>) -> Result<()> {
+        let inner = Arc::clone(&self.inner);
+        let run_id = run_id.to_string();
+        run_async(async move { inner.enqueue_run_with_state_impl(&run_id, now).await }).await
+    }
+
+    async fn list_queued_runs_fifo(&self, limit: usize) -> Result<Vec<(String, u32)>> {
+        let inner = Arc::clone(&self.inner);
+        run_async(async move { inner.list_queued_runs_fifo_impl(limit).await }).await
+    }
+
+    async fn transition_queued_run_to_pending_with_shards(
+        &self,
+        run_id: &str,
+        shards: &[RunShardRecord],
+        now: DateTime<Utc>,
+    ) -> Result<bool> {
+        let inner = Arc::clone(&self.inner);
+        let run_id = run_id.to_string();
+        let shards = shards.to_vec();
+        run_async(async move {
+            inner
+                .transition_queued_run_to_pending_with_shards_impl(&run_id, &shards, now)
+                .await
+        })
+        .await
+    }
+
+    async fn claim_next_shard(
+        &self,
+        worker_id: &str,
+        manager_id: &str,
+        available_vus: u32,
+        lease_expires_at: DateTime<Utc>,
+        soft_affinity_cutoff: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Result<Option<RunShardRecord>> {
+        let inner = Arc::clone(&self.inner);
+        let worker_id = worker_id.to_string();
+        let manager_id = manager_id.to_string();
+        run_async(async move {
+            inner
+                .claim_next_shard_impl(
+                    &worker_id,
+                    &manager_id,
+                    available_vus,
+                    lease_expires_at,
+                    soft_affinity_cutoff,
+                    now,
+                )
+                .await
+        })
+        .await
+    }
+
+    async fn renew_shard_leases(
+        &self,
+        worker_id: &str,
+        shard_ids: &[String],
+        lease_expires_at: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<(String, bool)>> {
+        let inner = Arc::clone(&self.inner);
+        let worker_id = worker_id.to_string();
+        let shard_ids = shard_ids.to_vec();
+        run_async(async move {
+            inner
+                .renew_shard_leases_impl(&worker_id, &shard_ids, lease_expires_at, now)
+                .await
+        })
+        .await
+    }
+
+    async fn complete_shard(
+        &self,
+        shard_id: &str,
+        worker_id: &str,
+        status: &str,
+        error_message: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<Option<RunShardRecord>> {
+        let inner = Arc::clone(&self.inner);
+        let shard_id = shard_id.to_string();
+        let worker_id = worker_id.to_string();
+        let status = status.to_string();
+        let error_message = error_message.map(str::to_string);
+        run_async(async move {
+            inner
+                .complete_shard_impl(
+                    &shard_id,
+                    &worker_id,
+                    &status,
+                    error_message.as_deref(),
+                    now,
+                )
+                .await
+        })
+        .await
+    }
+
+    async fn reap_expired_shards(&self, now: DateTime<Utc>) -> Result<Vec<RunShardRecord>> {
+        let inner = Arc::clone(&self.inner);
+        run_async(async move { inner.reap_expired_shards_impl(now).await }).await
+    }
+
+    async fn mark_stale_workers_offline(&self, offline_before: DateTime<Utc>) -> Result<usize> {
+        let inner = Arc::clone(&self.inner);
+        run_async(async move { inner.mark_stale_workers_offline_impl(offline_before).await }).await
+    }
+}
+
+#[async_trait]
+impl MetricsStore for SqlStore {
+    async fn insert_metric_bucket(&self, bucket: &MetricBucketRecord) -> Result<()> {
+        let inner = Arc::clone(&self.inner);
+        let bucket = bucket.clone();
+        run_async(async move { inner.insert_metric_bucket_impl(&bucket).await }).await
+    }
+
+    async fn list_metric_buckets(&self, run_id: &str) -> Result<Vec<MetricBucketRecord>> {
+        let inner = Arc::clone(&self.inner);
+        let run_id = run_id.to_string();
+        run_async(async move { inner.list_metric_buckets_impl(&run_id).await }).await
+    }
+
+    async fn insert_step_trace(&self, trace: &StepTraceRecord) -> Result<()> {
+        let inner = Arc::clone(&self.inner);
+        let trace = trace.clone();
+        run_async(async move { inner.insert_step_trace_impl(&trace).await }).await
+    }
+
+    async fn list_step_traces(&self, run_id: &str) -> Result<Vec<StepTraceRecord>> {
+        let inner = Arc::clone(&self.inner);
+        let run_id = run_id.to_string();
+        run_async(async move { inner.list_step_traces_impl(&run_id).await }).await
+    }
+}
+
+#[async_trait]
+impl ArtifactStore for SqlStore {
+    async fn put_run_artifact(
+        &self,
+        run_id: &str,
+        artifact_name: &str,
+        content_type: &str,
+        bytes: &[u8],
+    ) -> Result<()> {
+        let inner = Arc::clone(&self.inner);
+        let run_id = run_id.to_string();
+        let artifact_name = artifact_name.to_string();
+        let content_type = content_type.to_string();
+        let bytes = bytes.to_vec();
+        run_async(async move {
+            inner
+                .put_run_artifact_impl(&run_id, &artifact_name, &content_type, &bytes)
+                .await
+        })
+        .await
+    }
+
+    async fn get_run_artifact(
+        &self,
+        run_id: &str,
+        artifact_name: &str,
+    ) -> Result<Option<RunArtifactRecord>> {
+        let inner = Arc::clone(&self.inner);
+        let run_id = run_id.to_string();
+        let artifact_name = artifact_name.to_string();
+        run_async(async move { inner.get_run_artifact_impl(&run_id, &artifact_name).await }).await
+    }
+
+    async fn list_run_artifacts(&self, run_id: &str) -> Result<Vec<RunArtifactRecord>> {
+        let inner = Arc::clone(&self.inner);
+        let run_id = run_id.to_string();
+        run_async(async move { inner.list_run_artifacts_impl(&run_id).await }).await
+    }
+}
+
+fn is_active_state_str(state: &str) -> bool {
+    state.eq_ignore_ascii_case("submitted")
+        || state.eq_ignore_ascii_case("compiling")
+        || state.eq_ignore_ascii_case("pending")
+        || state.eq_ignore_ascii_case("queued")
+        || state.eq_ignore_ascii_case("running")
+}
+
+fn empty_run_list_item(run_id: &str) -> RunListItem {
+    RunListItem {
+        run_id: run_id.to_string(),
+        namespace: String::new(),
+        env: "default".to_string(),
+        state: serde_json::Value::String("Unknown".to_string()),
+        started_at: None,
+        completed_at: None,
+        elapsed_ms: None,
+        replayable: false,
+        test_case_id: None,
+        test_case_version: None,
+        suite_run_id: None,
+        schedule_id: None,
+    }
+}
+
+fn row_to_run_list_item_sqlite(r: &sqlx::sqlite::SqliteRow) -> RunListItem {
+    let state_json: String = r.get("state_json");
+    let state = match serde_json::from_str(&state_json) {
+        Ok(v) => v,
+        Err(_) => serde_json::Value::String(state_json),
+    };
+    let started_at =
+        parse_opt_ts(r.get("started_at")).or_else(|| parse_opt_ts(r.get("submitted_at")));
+    let completed_at = parse_opt_ts(r.get("completed_at"));
+    let elapsed_ms = r
+        .get::<Option<i64>, _>("elapsed_ms")
+        .and_then(|v| u64::try_from(v).ok());
+    let test_case_version = r
+        .get::<Option<i64>, _>("test_case_version")
+        .and_then(|v| u32::try_from(v).ok());
+    RunListItem {
+        run_id: r.get("run_id"),
+        namespace: r.get("namespace"),
+        env: r.get("env"),
+        state,
+        started_at,
+        completed_at,
+        elapsed_ms,
+        replayable: r.get::<i32, _>("replayable") != 0,
+        test_case_id: r.get("test_case_id"),
+        test_case_version,
+        suite_run_id: r.get("suite_run_id"),
+        schedule_id: r.get("schedule_id"),
+    }
+}
+
+fn row_to_run_list_item_postgres(r: &sqlx::postgres::PgRow) -> RunListItem {
+    let state_json: String = r.get("state_json");
+    let state = match serde_json::from_str(&state_json) {
+        Ok(v) => v,
+        Err(_) => serde_json::Value::String(state_json),
+    };
+    let started_at: Option<DateTime<Utc>> = r
+        .get::<Option<DateTime<Utc>>, _>("started_at")
+        .or_else(|| r.get("submitted_at"));
+    let completed_at: Option<DateTime<Utc>> = r.get("completed_at");
+    let elapsed_ms = r
+        .get::<Option<i64>, _>("elapsed_ms")
+        .and_then(|v| u64::try_from(v).ok());
+    let test_case_version = r
+        .get::<Option<i32>, _>("test_case_version")
+        .and_then(|v| u32::try_from(v).ok());
+    RunListItem {
+        run_id: r.get("run_id"),
+        namespace: r.get("namespace"),
+        env: r.get("env"),
+        state,
+        started_at,
+        completed_at,
+        elapsed_ms,
+        replayable: r.get("replayable"),
+        test_case_id: r.get("test_case_id"),
+        test_case_version,
+        suite_run_id: r.get("suite_run_id"),
+        schedule_id: r.get("schedule_id"),
+    }
+}
+
+fn shard_from_sqlite_row(r: &sqlx::sqlite::SqliteRow) -> Result<RunShardRecord> {
+    Ok(RunShardRecord {
+        shard_id: r.get("shard_id"),
+        run_id: r.get("run_id"),
+        shard_index: u32::try_from(r.get::<i64, _>("shard_index")).unwrap_or(0),
+        total_shards: u32::try_from(r.get::<i64, _>("total_shards")).unwrap_or(0),
+        vu_start: u32::try_from(r.get::<i64, _>("vu_start")).unwrap_or(0),
+        vu_end: u32::try_from(r.get::<i64, _>("vu_end")).unwrap_or(0),
+        status: r.get("status"),
+        target_worker_id: r.get("target_worker_id"),
+        worker_id: r.get("worker_id"),
+        manager_id: r.get("manager_id"),
+        lease_expires_at: parse_opt_ts(r.get("lease_expires_at")),
+        error_message: r.get("error_message"),
+        created_at: parse_ts(&r.get::<String, _>("created_at"))?,
+        started_at: parse_opt_ts(r.get("started_at")),
+        completed_at: parse_opt_ts(r.get("completed_at")),
+        updated_at: parse_ts(&r.get::<String, _>("updated_at"))?,
+    })
+}
+
+fn shard_from_postgres_row(r: &sqlx::postgres::PgRow) -> RunShardRecord {
+    RunShardRecord {
+        shard_id: r.get("shard_id"),
+        run_id: r.get("run_id"),
+        shard_index: u32::try_from(r.get::<i32, _>("shard_index")).unwrap_or(0),
+        total_shards: u32::try_from(r.get::<i32, _>("total_shards")).unwrap_or(0),
+        vu_start: u32::try_from(r.get::<i32, _>("vu_start")).unwrap_or(0),
+        vu_end: u32::try_from(r.get::<i32, _>("vu_end")).unwrap_or(0),
+        status: r.get("status"),
+        target_worker_id: r.get("target_worker_id"),
+        worker_id: r.get("worker_id"),
+        manager_id: r.get("manager_id"),
+        lease_expires_at: r.get("lease_expires_at"),
+        error_message: r.get("error_message"),
+        created_at: r.get("created_at"),
+        started_at: r.get("started_at"),
+        completed_at: r.get("completed_at"),
+        updated_at: r.get("updated_at"),
+    }
+}
+
+async fn insert_shard_sqlite(conn: &mut sqlx::SqliteConnection, s: &RunShardRecord) -> Result<()> {
+    sqlx::query(
+        r#"
+        INSERT INTO run_shards (
+            shard_id, run_id, shard_index, total_shards, vu_start, vu_end,
+            status, target_worker_id, worker_id, manager_id, lease_expires_at,
+            error_message, created_at, started_at, completed_at, updated_at
+        )
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+        ON CONFLICT (shard_id) DO NOTHING
+        "#,
+    )
+    .bind(&s.shard_id)
+    .bind(&s.run_id)
+    .bind(i64::from(s.shard_index))
+    .bind(i64::from(s.total_shards))
+    .bind(i64::from(s.vu_start))
+    .bind(i64::from(s.vu_end))
+    .bind(&s.status)
+    .bind(&s.target_worker_id)
+    .bind(&s.worker_id)
+    .bind(&s.manager_id)
+    .bind(s.lease_expires_at.map(fmt_ts))
+    .bind(&s.error_message)
+    .bind(fmt_ts(s.created_at))
+    .bind(s.started_at.map(fmt_ts))
+    .bind(s.completed_at.map(fmt_ts))
+    .bind(fmt_ts(s.updated_at))
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+async fn insert_shard_postgres(conn: &mut sqlx::PgConnection, s: &RunShardRecord) -> Result<()> {
+    sqlx::query(
+        r#"
+        INSERT INTO run_shards (
+            shard_id, run_id, shard_index, total_shards, vu_start, vu_end,
+            status, target_worker_id, worker_id, manager_id, lease_expires_at,
+            error_message, created_at, started_at, completed_at, updated_at
+        )
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+        ON CONFLICT (shard_id) DO NOTHING
+        "#,
+    )
+    .bind(&s.shard_id)
+    .bind(&s.run_id)
+    .bind(i32::try_from(s.shard_index).unwrap_or(0))
+    .bind(i32::try_from(s.total_shards).unwrap_or(1))
+    .bind(i32::try_from(s.vu_start).unwrap_or(0))
+    .bind(i32::try_from(s.vu_end).unwrap_or(0))
+    .bind(&s.status)
+    .bind(&s.target_worker_id)
+    .bind(&s.worker_id)
+    .bind(&s.manager_id)
+    .bind(s.lease_expires_at)
+    .bind(&s.error_message)
+    .bind(s.created_at)
+    .bind(s.started_at)
+    .bind(s.completed_at)
+    .bind(s.updated_at)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+fn push_sqlite_filters<'a>(qb: &mut QueryBuilder<'a, sqlx::Sqlite>, nf: &'a NormalizedFilters) {
+    qb.push(" WHERE plan_json IS NOT NULL AND plan_json != ''");
+    if let (Some(exact), Some(like_pat)) = (&nf.ns_exact, &nf.ns_like) {
+        qb.push(" AND (namespace = ");
+        qb.push_bind(exact.as_str());
+        qb.push(" OR namespace LIKE ");
+        qb.push_bind(like_pat.as_str());
+        qb.push(" ESCAPE '\\')");
+    }
+    if let Some(st) = &nf.state_mode {
+        match st {
+            StateFilterMode::Active => {
+                qb.push(" AND state IN ('Submitted', 'Compiling', 'Pending', 'Queued', 'Running')");
+            }
+            StateFilterMode::ExactLower(target) => {
+                qb.push(" AND LOWER(state) = ");
+                qb.push_bind(target.as_str());
+            }
+        }
+    }
+    if let Some(env) = &nf.env_lower {
+        qb.push(" AND LOWER(env) = ");
+        qb.push_bind(env.as_str());
+    }
+    if let Some(tc) = &nf.test_case_id {
+        qb.push(" AND test_case_id = ");
+        qb.push_bind(tc.as_str());
+    }
+    if let Some(sr) = &nf.suite_run_id {
+        qb.push(" AND suite_run_id = ");
+        qb.push_bind(sr.as_str());
+    }
+    if let Some(sc) = &nf.schedule_id {
+        qb.push(" AND schedule_id = ");
+        qb.push_bind(sc.as_str());
+    }
+}
+
+fn push_postgres_filters<'a>(qb: &mut QueryBuilder<'a, sqlx::Postgres>, nf: &'a NormalizedFilters) {
+    qb.push(" WHERE plan_json IS NOT NULL AND plan_json != ''");
+    if let (Some(exact), Some(like_pat)) = (&nf.ns_exact, &nf.ns_like) {
+        qb.push(" AND (namespace = ");
+        qb.push_bind(exact.as_str());
+        qb.push(" OR namespace LIKE ");
+        qb.push_bind(like_pat.as_str());
+        qb.push(" ESCAPE '\\')");
+    }
+    if let Some(st) = &nf.state_mode {
+        match st {
+            StateFilterMode::Active => {
+                qb.push(" AND state IN ('Submitted', 'Compiling', 'Pending', 'Queued', 'Running')");
+            }
+            StateFilterMode::ExactLower(target) => {
+                qb.push(" AND LOWER(state) = ");
+                qb.push_bind(target.as_str());
+            }
+        }
+    }
+    if let Some(env) = &nf.env_lower {
+        qb.push(" AND LOWER(env) = ");
+        qb.push_bind(env.as_str());
+    }
+    if let Some(tc) = &nf.test_case_id {
+        qb.push(" AND test_case_id = ");
+        qb.push_bind(tc.as_str());
+    }
+    if let Some(sr) = &nf.suite_run_id {
+        qb.push(" AND suite_run_id = ");
+        qb.push_bind(sr.as_str());
+    }
+    if let Some(sc) = &nf.schedule_id {
+        qb.push(" AND schedule_id = ");
+        qb.push_bind(sc.as_str());
+    }
+}
+
+async fn list_runs_paginated_sqlite(
+    pool: &SqlitePool,
+    nf: &NormalizedFilters,
+) -> Result<PaginatedRuns> {
+    let mut count_qb = QueryBuilder::<sqlx::Sqlite>::new("SELECT COUNT(*) AS cnt FROM runs");
+    push_sqlite_filters(&mut count_qb, nf);
+    let total_i64: i64 = count_qb.build().fetch_one(pool).await?.get("cnt");
+    let total = usize::try_from(total_i64).unwrap_or(0);
+
+    let mut data_qb = QueryBuilder::<sqlx::Sqlite>::new(
+        r#"
+        SELECT run_id, namespace, env, state_json, started_at, completed_at,
+               submitted_at, elapsed_ms, (yaml_source IS NOT NULL) AS replayable,
+               test_case_id, test_case_version, suite_run_id, schedule_id
+        FROM runs
+        "#,
+    );
+    push_sqlite_filters(&mut data_qb, nf);
+    data_qb.push(" ORDER BY COALESCE(started_at, submitted_at, '') DESC, run_id DESC LIMIT ");
+    data_qb.push_bind(nf.limit);
+    data_qb.push(" OFFSET ");
+    data_qb.push_bind(nf.offset);
+
+    let rows = data_qb.build().fetch_all(pool).await?;
+    let items = rows.iter().map(row_to_run_list_item_sqlite).collect();
+
+    Ok(PaginatedRuns {
+        items,
+        total,
+        limit: usize::try_from(nf.limit).unwrap_or(50),
+        offset: usize::try_from(nf.offset).unwrap_or(0),
+    })
+}
+
+async fn list_runs_paginated_postgres(
+    pool: &PgPool,
+    nf: &NormalizedFilters,
+) -> Result<PaginatedRuns> {
+    let mut count_qb = QueryBuilder::<sqlx::Postgres>::new("SELECT COUNT(*) AS cnt FROM runs");
+    push_postgres_filters(&mut count_qb, nf);
+    let total_i64: i64 = count_qb.build().fetch_one(pool).await?.get("cnt");
+    let total = usize::try_from(total_i64).unwrap_or(0);
+
+    let mut data_qb = QueryBuilder::<sqlx::Postgres>::new(
+        r#"
+        SELECT run_id, namespace, env, state_json, started_at, completed_at,
+               submitted_at, elapsed_ms, (yaml_source IS NOT NULL) AS replayable,
+               test_case_id, test_case_version, suite_run_id, schedule_id
+        FROM runs
+        "#,
+    );
+    push_postgres_filters(&mut data_qb, nf);
+    data_qb
+        .push(" ORDER BY COALESCE(started_at, submitted_at) DESC NULLS LAST, run_id DESC LIMIT ");
+    data_qb.push_bind(nf.limit);
+    data_qb.push(" OFFSET ");
+    data_qb.push_bind(nf.offset);
+
+    let rows = data_qb.build().fetch_all(pool).await?;
+    let items = rows.iter().map(row_to_run_list_item_postgres).collect();
+
+    Ok(PaginatedRuns {
+        items,
+        total,
+        limit: usize::try_from(nf.limit).unwrap_or(50),
+        offset: usize::try_from(nf.offset).unwrap_or(0),
+    })
+}
+
+fn gzip_compress(bytes: &[u8]) -> Result<Vec<u8>> {
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(bytes)?;
+    Ok(encoder.finish()?)
+}
+
+fn gzip_decompress(bytes: &[u8]) -> Result<Vec<u8>> {
+    let mut decoder = GzDecoder::new(bytes);
+    let mut out = Vec::new();
+    decoder.read_to_end(&mut out)?;
+    Ok(out)
+}
+
+async fn init_sqlite_schema(pool: &SqlitePool) -> Result<()> {
+    let stmts = [
+        r#"
+        CREATE TABLE IF NOT EXISTS runs (
+            run_id TEXT PRIMARY KEY,
+            namespace TEXT NOT NULL DEFAULT '',
+            env TEXT NOT NULL DEFAULT 'default',
+            state TEXT NOT NULL DEFAULT 'Submitted',
+            state_reason TEXT,
+            state_json TEXT NOT NULL DEFAULT '"Submitted"',
+            trace_mode TEXT NOT NULL DEFAULT 'full',
+            virtual_users INTEGER NOT NULL DEFAULT 1,
+            plan_json TEXT,
+            yaml_source TEXT,
+            meta_json TEXT,
+            summary_json TEXT,
+            replayed_from_run_id TEXT,
+            test_case_id TEXT,
+            test_case_version INTEGER,
+            suite_run_id TEXT,
+            schedule_id TEXT,
+            submitted_at TEXT,
+            queued_at TEXT,
+            started_at TEXT,
+            completed_at TEXT,
+            elapsed_ms INTEGER,
+            updated_at TEXT NOT NULL
+        )
+        "#,
+        "CREATE INDEX IF NOT EXISTS idx_runs_started ON runs (started_at DESC, run_id DESC)",
+        "CREATE INDEX IF NOT EXISTS idx_runs_state_queued ON runs (state, queued_at)",
+        "CREATE INDEX IF NOT EXISTS idx_runs_namespace ON runs (namespace)",
+        "CREATE INDEX IF NOT EXISTS idx_runs_env ON runs (env)",
+        "CREATE INDEX IF NOT EXISTS idx_runs_test_case ON runs (test_case_id)",
+        "CREATE INDEX IF NOT EXISTS idx_runs_suite_run ON runs (suite_run_id)",
+        r#"
+        CREATE TABLE IF NOT EXISTS run_shards (
+            shard_id TEXT PRIMARY KEY,
+            run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
+            shard_index INTEGER NOT NULL,
+            total_shards INTEGER NOT NULL,
+            vu_start INTEGER NOT NULL,
+            vu_end INTEGER NOT NULL,
+            status TEXT NOT NULL,
+            target_worker_id TEXT,
+            worker_id TEXT,
+            manager_id TEXT,
+            lease_expires_at TEXT,
+            error_message TEXT,
+            created_at TEXT NOT NULL,
+            started_at TEXT,
+            completed_at TEXT,
+            updated_at TEXT NOT NULL
+        )
+        "#,
+        "CREATE INDEX IF NOT EXISTS idx_shards_status_lease ON run_shards (status, lease_expires_at)",
+        "CREATE INDEX IF NOT EXISTS idx_shards_run ON run_shards (run_id)",
+        "CREATE INDEX IF NOT EXISTS idx_shards_worker ON run_shards (worker_id)",
+        r#"
+        CREATE TABLE IF NOT EXISTS run_metric_buckets (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
+            shard_id TEXT NOT NULL,
+            worker_id TEXT NOT NULL,
+            bucket_start TEXT NOT NULL,
+            step_name TEXT NOT NULL,
+            protocol TEXT NOT NULL,
+            passed_count INTEGER NOT NULL,
+            failed_count INTEGER NOT NULL,
+            unrecovered_failures INTEGER NOT NULL,
+            min_latency_ms INTEGER NOT NULL,
+            max_latency_ms INTEGER NOT NULL,
+            sum_latency_ms INTEGER NOT NULL,
+            histogram_bytes BLOB NOT NULL,
+            custom_metrics_json TEXT NOT NULL,
+            vu_stats_json TEXT NOT NULL
+        )
+        "#,
+        "CREATE INDEX IF NOT EXISTS idx_buckets_run_time ON run_metric_buckets (run_id, bucket_start)",
+        r#"
+        CREATE TABLE IF NOT EXISTS step_traces (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
+            trace_key TEXT NOT NULL,
+            vu_id INTEGER NOT NULL,
+            iteration INTEGER NOT NULL,
+            task_id TEXT NOT NULL,
+            step_name TEXT NOT NULL,
+            retry_attempt INTEGER NOT NULL,
+            status TEXT NOT NULL,
+            latency_ms INTEGER NOT NULL,
+            executed_at TEXT NOT NULL,
+            result_json TEXT NOT NULL,
+            UNIQUE (run_id, trace_key)
+        )
+        "#,
+        "CREATE INDEX IF NOT EXISTS idx_traces_run_id ON step_traces (run_id, id)",
+        r#"
+        CREATE TABLE IF NOT EXISTS run_artifacts (
+            run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
+            artifact_name TEXT NOT NULL,
+            content_type TEXT NOT NULL,
+            compressed_bytes BLOB NOT NULL,
+            uncompressed_size INTEGER NOT NULL,
+            created_at TEXT NOT NULL,
+            PRIMARY KEY (run_id, artifact_name)
+        )
+        "#,
+        r#"
+        CREATE TABLE IF NOT EXISTS managers (
+            manager_id TEXT PRIMARY KEY,
+            hostname TEXT NOT NULL,
+            http_addr TEXT NOT NULL,
+            grpc_addr TEXT NOT NULL,
+            mode TEXT NOT NULL,
+            version TEXT NOT NULL,
+            is_scheduler_leader INTEGER NOT NULL DEFAULT 0,
+            cpu_pct REAL NOT NULL DEFAULT 0.0,
+            rss_mb REAL NOT NULL DEFAULT 0.0,
+            started_at TEXT NOT NULL,
+            last_heartbeat_at TEXT NOT NULL
+        )
+        "#,
+        r#"
+        CREATE TABLE IF NOT EXISTS workers (
+            worker_id TEXT PRIMARY KEY,
+            manager_id TEXT NOT NULL,
+            hostname TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            version TEXT NOT NULL,
+            status TEXT NOT NULL,
+            max_vus INTEGER NOT NULL,
+            active_vus INTEGER NOT NULL,
+            available_vus INTEGER NOT NULL,
+            effective_available_vus INTEGER NOT NULL,
+            active_shards INTEGER NOT NULL DEFAULT 0,
+            cpu_pct REAL NOT NULL DEFAULT 0.0,
+            mem_used_mb REAL NOT NULL DEFAULT 0.0,
+            mem_total_mb REAL NOT NULL DEFAULT 0.0,
+            mem_pct REAL NOT NULL DEFAULT 0.0,
+            accepting_work INTEGER NOT NULL DEFAULT 1,
+            tags_json TEXT NOT NULL DEFAULT '{}',
+            started_at TEXT NOT NULL,
+            last_heartbeat_at TEXT NOT NULL
+        )
+        "#,
+        r#"
+        CREATE TABLE IF NOT EXISTS cluster_leases (
+            lease_name TEXT PRIMARY KEY,
+            holder_id TEXT NOT NULL,
+            expires_at TEXT NOT NULL
+        )
+        "#,
+        r#"
+        CREATE TABLE IF NOT EXISTS profiles (
+            key_id TEXT PRIMARY KEY,
+            env TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            scope TEXT NOT NULL DEFAULT '',
+            name TEXT NOT NULL,
+            payload BLOB NOT NULL,
+            updated_at TEXT NOT NULL
+        )
+        "#,
+        "CREATE INDEX IF NOT EXISTS idx_profiles_env_kind ON profiles (env, kind)",
+        r#"
+        CREATE TABLE IF NOT EXISTS catalog_records (
+            key_id TEXT PRIMARY KEY,
+            entity_type TEXT NOT NULL,
+            payload BLOB NOT NULL,
+            updated_at TEXT NOT NULL
+        )
+        "#,
+        "CREATE INDEX IF NOT EXISTS idx_catalog_entity ON catalog_records (entity_type, key_id)",
+    ];
+    for sql in stmts {
+        sqlx::query(sql).execute(pool).await?;
+    }
+    Ok(())
+}
+
+async fn init_postgres_schema(pool: &PgPool) -> Result<()> {
+    let stmts = [
+        r#"
+        CREATE TABLE IF NOT EXISTS runs (
+            run_id TEXT PRIMARY KEY,
+            namespace TEXT NOT NULL DEFAULT '',
+            env TEXT NOT NULL DEFAULT 'default',
+            state TEXT NOT NULL DEFAULT 'Submitted',
+            state_reason TEXT,
+            state_json TEXT NOT NULL DEFAULT '"Submitted"',
+            trace_mode TEXT NOT NULL DEFAULT 'full',
+            virtual_users INTEGER NOT NULL DEFAULT 1,
+            plan_json TEXT,
+            yaml_source TEXT,
+            meta_json TEXT,
+            summary_json TEXT,
+            replayed_from_run_id TEXT,
+            test_case_id TEXT,
+            test_case_version INTEGER,
+            suite_run_id TEXT,
+            schedule_id TEXT,
+            submitted_at TIMESTAMPTZ,
+            queued_at TIMESTAMPTZ,
+            started_at TIMESTAMPTZ,
+            completed_at TIMESTAMPTZ,
+            elapsed_ms BIGINT,
+            updated_at TIMESTAMPTZ NOT NULL
+        )
+        "#,
+        "CREATE INDEX IF NOT EXISTS idx_runs_started ON runs (started_at DESC, run_id DESC)",
+        "CREATE INDEX IF NOT EXISTS idx_runs_state_queued ON runs (state, queued_at)",
+        "CREATE INDEX IF NOT EXISTS idx_runs_namespace ON runs (namespace)",
+        "CREATE INDEX IF NOT EXISTS idx_runs_env ON runs (env)",
+        "CREATE INDEX IF NOT EXISTS idx_runs_test_case ON runs (test_case_id)",
+        "CREATE INDEX IF NOT EXISTS idx_runs_suite_run ON runs (suite_run_id)",
+        r#"
+        CREATE TABLE IF NOT EXISTS run_shards (
+            shard_id TEXT PRIMARY KEY,
+            run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
+            shard_index INTEGER NOT NULL,
+            total_shards INTEGER NOT NULL,
+            vu_start INTEGER NOT NULL,
+            vu_end INTEGER NOT NULL,
+            status TEXT NOT NULL,
+            target_worker_id TEXT,
+            worker_id TEXT,
+            manager_id TEXT,
+            lease_expires_at TIMESTAMPTZ,
+            error_message TEXT,
+            created_at TIMESTAMPTZ NOT NULL,
+            started_at TIMESTAMPTZ,
+            completed_at TIMESTAMPTZ,
+            updated_at TIMESTAMPTZ NOT NULL
+        )
+        "#,
+        "CREATE INDEX IF NOT EXISTS idx_shards_status_lease ON run_shards (status, lease_expires_at)",
+        "CREATE INDEX IF NOT EXISTS idx_shards_run ON run_shards (run_id)",
+        "CREATE INDEX IF NOT EXISTS idx_shards_worker ON run_shards (worker_id)",
+        r#"
+        CREATE TABLE IF NOT EXISTS run_metric_buckets (
+            id BIGSERIAL PRIMARY KEY,
+            run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
+            shard_id TEXT NOT NULL,
+            worker_id TEXT NOT NULL,
+            bucket_start TIMESTAMPTZ NOT NULL,
+            step_name TEXT NOT NULL,
+            protocol TEXT NOT NULL,
+            passed_count BIGINT NOT NULL,
+            failed_count BIGINT NOT NULL,
+            unrecovered_failures BIGINT NOT NULL,
+            min_latency_ms BIGINT NOT NULL,
+            max_latency_ms BIGINT NOT NULL,
+            sum_latency_ms BIGINT NOT NULL,
+            histogram_bytes BYTEA NOT NULL,
+            custom_metrics_json TEXT NOT NULL,
+            vu_stats_json TEXT NOT NULL
+        )
+        "#,
+        "CREATE INDEX IF NOT EXISTS idx_buckets_run_time ON run_metric_buckets (run_id, bucket_start)",
+        r#"
+        CREATE TABLE IF NOT EXISTS step_traces (
+            id BIGSERIAL PRIMARY KEY,
+            run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
+            trace_key TEXT NOT NULL,
+            vu_id INTEGER NOT NULL,
+            iteration BIGINT NOT NULL,
+            task_id TEXT NOT NULL,
+            step_name TEXT NOT NULL,
+            retry_attempt INTEGER NOT NULL,
+            status TEXT NOT NULL,
+            latency_ms BIGINT NOT NULL,
+            executed_at TIMESTAMPTZ NOT NULL,
+            result_json TEXT NOT NULL,
+            UNIQUE (run_id, trace_key)
+        )
+        "#,
+        "CREATE INDEX IF NOT EXISTS idx_traces_run_id ON step_traces (run_id, id)",
+        r#"
+        CREATE TABLE IF NOT EXISTS run_artifacts (
+            run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
+            artifact_name TEXT NOT NULL,
+            content_type TEXT NOT NULL,
+            compressed_bytes BYTEA NOT NULL,
+            uncompressed_size BIGINT NOT NULL,
+            created_at TIMESTAMPTZ NOT NULL,
+            PRIMARY KEY (run_id, artifact_name)
+        )
+        "#,
+        r#"
+        CREATE TABLE IF NOT EXISTS managers (
+            manager_id TEXT PRIMARY KEY,
+            hostname TEXT NOT NULL,
+            http_addr TEXT NOT NULL,
+            grpc_addr TEXT NOT NULL,
+            mode TEXT NOT NULL,
+            version TEXT NOT NULL,
+            is_scheduler_leader BOOLEAN NOT NULL DEFAULT FALSE,
+            cpu_pct DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+            rss_mb DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+            started_at TIMESTAMPTZ NOT NULL,
+            last_heartbeat_at TIMESTAMPTZ NOT NULL
+        )
+        "#,
+        r#"
+        CREATE TABLE IF NOT EXISTS workers (
+            worker_id TEXT PRIMARY KEY,
+            manager_id TEXT NOT NULL,
+            hostname TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            version TEXT NOT NULL,
+            status TEXT NOT NULL,
+            max_vus INTEGER NOT NULL,
+            active_vus INTEGER NOT NULL,
+            available_vus INTEGER NOT NULL,
+            effective_available_vus INTEGER NOT NULL,
+            active_shards INTEGER NOT NULL DEFAULT 0,
+            cpu_pct DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+            mem_used_mb DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+            mem_total_mb DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+            mem_pct DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+            accepting_work BOOLEAN NOT NULL DEFAULT TRUE,
+            tags_json TEXT NOT NULL DEFAULT '{}',
+            started_at TIMESTAMPTZ NOT NULL,
+            last_heartbeat_at TIMESTAMPTZ NOT NULL
+        )
+        "#,
+        r#"
+        CREATE TABLE IF NOT EXISTS cluster_leases (
+            lease_name TEXT PRIMARY KEY,
+            holder_id TEXT NOT NULL,
+            expires_at TIMESTAMPTZ NOT NULL
+        )
+        "#,
+        r#"
+        CREATE TABLE IF NOT EXISTS profiles (
+            key_id TEXT PRIMARY KEY,
+            env TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            scope TEXT NOT NULL DEFAULT '',
+            name TEXT NOT NULL,
+            payload BYTEA NOT NULL,
+            updated_at TIMESTAMPTZ NOT NULL
+        )
+        "#,
+        "CREATE INDEX IF NOT EXISTS idx_profiles_env_kind ON profiles (env, kind)",
+        r#"
+        CREATE TABLE IF NOT EXISTS catalog_records (
+            key_id TEXT PRIMARY KEY,
+            entity_type TEXT NOT NULL,
+            payload BYTEA NOT NULL,
+            updated_at TIMESTAMPTZ NOT NULL
+        )
+        "#,
+        "CREATE INDEX IF NOT EXISTS idx_catalog_entity ON catalog_records (entity_type, key_id)",
+    ];
+    for sql in stmts {
+        sqlx::query(sql).execute(pool).await?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    fn seed_test_run(
+        store: &SqlStore,
+        run_id: &str,
+        namespace: &str,
+        env: &str,
+        state_json: &str,
+        started_at: DateTime<Utc>,
+        completed_at: Option<DateTime<Utc>>,
+    ) {
+        let plan_json = serde_json::json!({
+            "run_id": run_id,
+            "namespace": namespace,
+            "config": { "env": env },
+            "metadata": { "submitted_at": started_at.to_rfc3339() }
+        })
+        .to_string();
+        store.store_run(run_id, &plan_json).unwrap();
+        store.set_run_state(run_id, state_json).unwrap();
+        let meta_json = serde_json::json!({
+            "started_at": started_at.to_rfc3339(),
+            "completed_at": completed_at.map(|t| t.to_rfc3339()),
+            "elapsed_ms": 42
+        })
+        .to_string();
+        store.set_run_meta(run_id, &meta_json).unwrap();
+        store.set_vu_context(run_id, 0, "step1", "ok").unwrap();
+        store.store_run_yaml(run_id, "test: seeded\n").unwrap();
+    }
+
+    async fn verify_store_parity(store: &SqlStore) {
+        let now = Utc::now();
+        let day = chrono::Duration::days(1);
+
+        // 1. Basic run lifecycle + KV isolation
+        store
+            .set_run_state("run-life", r#"{"status":"running"}"#)
+            .unwrap();
+        assert_eq!(
+            store.get_run_state("run-life").unwrap().unwrap(),
+            r#"{"status":"running"}"#
+        );
+        store
+            .set_vu_context("run-life", 42, "auth_token", "secret123")
+            .unwrap();
+        assert_eq!(
+            store
+                .get_vu_context("run-life", 42, "auth_token")
+                .unwrap()
+                .unwrap(),
+            "secret123"
+        );
+        store
+            .store_run("run-life", r#"{"run_id":"run-life","namespace":"smoke"}"#)
+            .unwrap();
+        store
+            .set_run_summary("run-life", r#"{"total_steps":1}"#)
+            .unwrap();
+        assert_eq!(
+            store.get_run_summary("run-life").unwrap().unwrap(),
+            r#"{"total_steps":1}"#
+        );
+        store.store_run_yaml("run-life", "test: smoke\n").unwrap();
+        assert_eq!(
+            store.get_run_yaml("run-life").unwrap().unwrap(),
+            "test: smoke\n"
+        );
+        assert!(store.delete_run("run-life").unwrap());
+        assert!(!store.delete_run("missing-run").unwrap());
+
+        // 2. Delete isolation preserves profiles & catalog records
+        seed_test_run(
+            store,
+            "run-a",
+            "orders/read",
+            "dev",
+            "\"Completed\"",
+            now - day * 10,
+            Some(now - day * 10),
+        );
+        seed_test_run(
+            store,
+            "run-b",
+            "orders/write",
+            "stage",
+            "\"Completed\"",
+            now - day * 2,
+            Some(now - day * 2),
+        );
+        seed_test_run(
+            store,
+            "run-active",
+            "orders/pay",
+            "stage",
+            "\"Running\"",
+            now - day * 60,
+            None,
+        );
+        store
+            .put_raw("profile:dev:auth:orders_oauth", b"enc:v1:abc")
+            .unwrap();
+        store.put_raw("tc:item:tc-1", br#"{"id":"tc-1"}"#).unwrap();
+
+        assert!(store.delete_run("run-a").unwrap());
+        assert!(store.get_run("run-a").unwrap().is_none());
+        assert!(store.get_run("run-b").unwrap().is_some());
+        assert_eq!(
+            store
+                .get_raw("profile:dev:auth:orders_oauth")
+                .unwrap()
+                .unwrap(),
+            b"enc:v1:abc"
+        );
+        assert_eq!(
+            store.get_raw("tc:item:tc-1").unwrap().unwrap(),
+            br#"{"id":"tc-1"}"#
+        );
+
+        // 3. Pagination & filtering
+        let page = store
+            .list_runs_paginated(&RunListFilter {
+                namespace: Some("orders".to_string()),
+                state: Some("active".to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(page.total, 1);
+        assert_eq!(page.items[0].run_id, "run-active");
+
+        // 4. Prune protects active runs and deletes expired/excess
+        seed_test_run(
+            store,
+            "run-expired",
+            "orders/old",
+            "dev",
+            "\"Completed\"",
+            now - day * 40,
+            Some(now - day * 40),
+        );
+        let report = store
+            .prune_runs(Some(Duration::from_secs(30 * 86_400)), Some(0), now)
+            .unwrap();
+        assert_eq!(report.deleted, 2);
+        assert_eq!(report.skipped_active, 1);
+        assert!(store.get_run("run-active").unwrap().is_some());
+        assert!(
+            store
+                .get_raw("profile:dev:auth:orders_oauth")
+                .unwrap()
+                .is_some()
+        );
+
+        // 5. Artifacts gzip round-trip & 25MB guard
+        let csv_bytes = b"user_id,tier\nu1,gold\nu2,silver\n";
+        store
+            .put_run_artifact("run-active", "users.csv", "text/csv", csv_bytes)
+            .await
+            .unwrap();
+        let loaded_art = store
+            .get_run_artifact("run-active", "users.csv")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded_art.bytes, csv_bytes);
+        let oversized = vec![b'a'; MAX_ARTIFACT_UNCOMPRESSED_BYTES + 1];
+        assert!(
+            store
+                .put_run_artifact("run-active", "too_big.csv", "text/csv", &oversized)
+                .await
+                .is_err()
+        );
+
+        // 6. Metric buckets, leases, managers, workers, shards
+        store
+            .insert_metric_bucket(&MetricBucketRecord {
+                run_id: "run-active".to_string(),
+                shard_id: "s0".to_string(),
+                worker_id: "w1".to_string(),
+                bucket_start: now,
+                step_name: "checkout".to_string(),
+                protocol: "http".to_string(),
+                passed_count: 10,
+                failed_count: 1,
+                unrecovered_failures: 1,
+                min_latency_ms: 2,
+                max_latency_ms: 50,
+                sum_latency_ms: 120,
+                histogram_bytes: vec![1, 2, 3],
+                custom_metrics_json: "[]".to_string(),
+                vu_stats_json: "[]".to_string(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            store.list_metric_buckets("run-active").await.unwrap().len(),
+            1
+        );
+
+        assert!(
+            store
+                .try_acquire_lease("scheduler", "mgr-1", 30, now)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .try_acquire_lease("scheduler", "mgr-2", 30, now + chrono::Duration::seconds(5))
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .try_acquire_lease(
+                    "scheduler",
+                    "mgr-2",
+                    30,
+                    now + chrono::Duration::seconds(31)
+                )
+                .await
+                .unwrap()
+        );
+
+        store
+            .upsert_manager(&ManagerRecord {
+                manager_id: "mgr-1".to_string(),
+                hostname: "host-1".to_string(),
+                http_addr: "0.0.0.0:8080".to_string(),
+                grpc_addr: "0.0.0.0:50051".to_string(),
+                mode: "manager-only".to_string(),
+                version: "0.4.4".to_string(),
+                is_scheduler_leader: true,
+                cpu_pct: 5.0,
+                rss_mb: 64.0,
+                started_at: now,
+                last_heartbeat_at: now,
+            })
+            .await
+            .unwrap();
+        assert_eq!(store.list_managers().await.unwrap().len(), 1);
+
+        store
+            .upsert_worker(&WorkerRecord {
+                worker_id: "w-1".to_string(),
+                manager_id: "mgr-1".to_string(),
+                hostname: "worker-1".to_string(),
+                kind: "remote".to_string(),
+                version: "0.4.4".to_string(),
+                status: "Online".to_string(),
+                max_vus: 500,
+                active_vus: 20,
+                available_vus: 480,
+                effective_available_vus: 480,
+                active_shards: 1,
+                cpu_pct: 12.0,
+                mem_used_mb: 128.0,
+                mem_total_mb: 1024.0,
+                mem_pct: 12.5,
+                accepting_work: true,
+                tags_json: "{}".to_string(),
+                started_at: now,
+                last_heartbeat_at: now,
+            })
+            .await
+            .unwrap();
+        assert_eq!(store.list_workers().await.unwrap().len(), 1);
+
+        store
+            .create_shards(&[RunShardRecord {
+                shard_id: "sh-1".to_string(),
+                run_id: "run-active".to_string(),
+                shard_index: 0,
+                total_shards: 1,
+                vu_start: 0,
+                vu_end: 10,
+                status: "Queued".to_string(),
+                target_worker_id: Some("w-1".to_string()),
+                worker_id: None,
+                manager_id: None,
+                lease_expires_at: None,
+                error_message: None,
+                created_at: now,
+                started_at: None,
+                completed_at: None,
+                updated_at: now,
+            }])
+            .await
+            .unwrap();
+        assert_eq!(store.list_run_shards("run-active").await.unwrap().len(), 1);
+
+        // Cleanup
+        assert!(store.delete_run("run-active").unwrap());
+        assert!(store.delete_raw("profile:dev:auth:orders_oauth").unwrap());
+        assert!(store.delete_raw("tc:item:tc-1").unwrap());
+    }
+
+    #[tokio::test]
+    async fn test_sqlite_sql_store_parity_and_sync_bridge() {
+        let temp = tempdir().unwrap();
+        let store = SqlStore::new(&StorageConfig {
+            data_dir: temp.path().to_path_buf(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(store.backend_kind(), StorageBackendKind::Sqlite);
+        store.ping().unwrap();
+        verify_store_parity(&store).await;
+        store.flush().unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_postgres_sql_store_parity_when_configured() {
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else {
+            return;
+        };
+        if url.trim().is_empty() {
+            return;
+        }
+        let temp = tempdir().unwrap();
+        let store = SqlStore::connect(&StorageConfig {
+            data_dir: temp.path().to_path_buf(),
+            database_url: Some(url),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert_eq!(store.backend_kind(), StorageBackendKind::Postgres);
+        store.ping_async().await.unwrap();
+        verify_store_parity(&store).await;
+    }
+}

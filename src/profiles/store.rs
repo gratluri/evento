@@ -1,4 +1,4 @@
-use crate::engine::storage::sled_store::SledStore;
+use crate::engine::storage::sql_store::SqlStore;
 use crate::profiles::models::{
     AuthProfile, ConnectionProfile, DEFAULT_ENV, EnvironmentSummary, GLOBAL_VARIABLE_SCOPE,
     ProfileError, ProfileKind, ProfileView, StoredProfile, TlsCertMetadata, TlsProfile,
@@ -56,24 +56,27 @@ fn parse_variable_key(key: &str) -> Option<(String, String, String)> {
     Some((env, decode_scope_key(scope_key).to_string(), name))
 }
 
-/// Encrypted Sled-backed storage for environment-namespaced auth, TLS, connection, and variable profiles.
+/// Encrypted SQL-backed storage for environment-namespaced auth, TLS, connection, and variable profiles.
 #[derive(Debug, Clone)]
-pub struct SledProfileStore {
-    sled: Arc<SledStore>,
+pub struct ProfileStore {
+    store: Arc<SqlStore>,
     cipher: Arc<Aes256GcmCipher>,
 }
 
-impl SledProfileStore {
-    /// Opens a profile store sharing an existing [`SledStore`] and loading/creating the master key.
-    pub fn new(sled: Arc<SledStore>) -> Result<Self, ProfileError> {
-        let cipher = Arc::new(Aes256GcmCipher::from_env_or_dir(sled.data_dir())?);
-        Ok(Self { sled, cipher })
+/// Backward-compatible alias during Sled-to-SQL transition.
+pub type SledProfileStore = ProfileStore;
+
+impl ProfileStore {
+    /// Opens a profile store sharing an existing [`SqlStore`] and loading/creating the master key.
+    pub fn new(store: Arc<SqlStore>) -> Result<Self, ProfileError> {
+        let cipher = Arc::new(Aes256GcmCipher::from_env_or_dir(store.data_dir())?);
+        Ok(Self { store, cipher })
     }
 
     /// Creates a profile store with an explicit [`Aes256GcmCipher`] (primarily for tests).
     #[must_use]
-    pub fn with_cipher(sled: Arc<SledStore>, cipher: Arc<Aes256GcmCipher>) -> Self {
-        Self { sled, cipher }
+    pub fn with_cipher(store: Arc<SqlStore>, cipher: Arc<Aes256GcmCipher>) -> Self {
+        Self { store, cipher }
     }
 
     /// Returns a reference to the active cipher.
@@ -693,7 +696,7 @@ impl SledProfileStore {
             });
         }
 
-        self.sled
+        self.store
             .delete_raw(&key)
             .map_err(|e| ProfileError::Storage(e.to_string()))?;
         Ok(())
@@ -790,7 +793,7 @@ impl SledProfileStore {
             }
         }
 
-        self.sled
+        self.store
             .delete_raw(&key)
             .map_err(|e| ProfileError::Storage(e.to_string()))?;
         Ok(())
@@ -931,13 +934,13 @@ impl SledProfileStore {
     }
 
     fn get_raw_checked(&self, key: &str) -> Result<Option<Vec<u8>>, ProfileError> {
-        self.sled
+        self.store
             .get_raw(key)
             .map_err(|e| ProfileError::Storage(e.to_string()))
     }
 
     fn scan_raw_checked(&self, prefix: &str) -> Result<Vec<(String, Vec<u8>)>, ProfileError> {
-        self.sled
+        self.store
             .scan_prefix_raw(prefix)
             .map_err(|e| ProfileError::Storage(e.to_string()))
     }
@@ -945,7 +948,7 @@ impl SledProfileStore {
     fn put_json<T: Serialize>(&self, key: &str, value: &T) -> Result<(), ProfileError> {
         let bytes = serde_json::to_vec(value)
             .map_err(|e| ProfileError::Storage(format!("failed to serialize profile: {e}")))?;
-        self.sled
+        self.store
             .put_raw(key, &bytes)
             .map_err(|e| ProfileError::Storage(e.to_string()))
     }
@@ -957,6 +960,74 @@ impl SledProfileStore {
         let parsed = serde_json::from_slice(&bytes)
             .map_err(|e| ProfileError::Storage(format!("corrupt profile JSON at '{key}': {e}")))?;
         Ok(Some(parsed))
+    }
+
+    /// Exports decrypted profiles for `env` (and `"default"` when `env != "default"`) for scoped worker dispatch.
+    pub fn export_env_profiles_file(&self, env: &str) -> Result<ProfilesFile, ProfileError> {
+        let norm_env = validate_profile_identifier("env", &normalize_env(Some(env)))?;
+        let mut envs = vec![norm_env.clone()];
+        if norm_env != DEFAULT_ENV {
+            envs.push(DEFAULT_ENV.to_string());
+        }
+        let mut file = ProfilesFile::default();
+        for target_env in envs {
+            let mut sec = EnvironmentProfilesSection::default();
+            let prefix = format!("{PROFILE_KEY_PREFIX}{target_env}:");
+            for (key, bytes) in self.scan_raw_checked(&prefix)? {
+                let Some((key_env, kind, name)) = parse_profile_key(&key) else {
+                    continue;
+                };
+                if key_env != target_env {
+                    continue;
+                }
+                match kind {
+                    ProfileKind::Auth => {
+                        let stored: StoredProfile<AuthProfile> = serde_json::from_slice(&bytes)
+                            .map_err(|e| {
+                                ProfileError::Storage(format!("corrupt auth profile '{key}': {e}"))
+                            })?;
+                        let decrypted = decrypt_auth_profile(self.cipher.as_ref(), &stored.spec)?;
+                        sec.auth_profiles.insert(name, decrypted);
+                    }
+                    ProfileKind::Tls => {
+                        let stored: StoredProfile<TlsProfile> = serde_json::from_slice(&bytes)
+                            .map_err(|e| {
+                                ProfileError::Storage(format!("corrupt tls profile '{key}': {e}"))
+                            })?;
+                        let decrypted = decrypt_tls_profile(self.cipher.as_ref(), &stored.spec)?;
+                        sec.tls_profiles.insert(name, decrypted);
+                    }
+                    ProfileKind::Connections => {
+                        let stored: StoredProfile<ConnectionProfile> =
+                            serde_json::from_slice(&bytes).map_err(|e| {
+                                ProfileError::Storage(format!(
+                                    "corrupt connection profile '{key}': {e}"
+                                ))
+                            })?;
+                        let decrypted =
+                            decrypt_connection_profile(self.cipher.as_ref(), &stored.spec)?;
+                        sec.connections.insert(name, decrypted);
+                    }
+                    ProfileKind::Variables => {}
+                }
+            }
+            let mut var_groups: BTreeMap<String, Vec<VariableYamlObject>> = BTreeMap::new();
+            for stored in self.list_variables_decrypted(Some(&target_env))? {
+                let obj = VariableYamlObject {
+                    value: VariableYamlValueField::Tagged(stored.spec.value),
+                    scope: stored.spec.scope,
+                    secret: stored.spec.secret,
+                    description: stored.spec.description,
+                };
+                var_groups.entry(stored.name).or_default().push(obj);
+            }
+            for (name, items) in var_groups {
+                sec.variables
+                    .insert(name, VariableYamlEntry::Multiple(items));
+            }
+            file.environments.insert(target_env, sec);
+        }
+        Ok(file)
     }
 }
 
@@ -1165,6 +1236,11 @@ impl FileProfileLoader {
     pub fn from_yaml_str(yaml: &str) -> Result<FileProfilesOverlay, ProfileError> {
         let parsed: ProfilesFile = serde_yaml::from_str(yaml)
             .map_err(|e| ProfileError::Validation(format!("invalid profiles YAML: {e}")))?;
+        Self::from_profiles_file(parsed)
+    }
+
+    /// Validates an already-deserialized [`ProfilesFile`] (used by workers receiving scoped bundles).
+    pub fn from_profiles_file(parsed: ProfilesFile) -> Result<FileProfilesOverlay, ProfileError> {
         let now = Utc::now();
         let mut overlay = FileProfilesOverlay::default();
 
@@ -1288,7 +1364,7 @@ impl FileProfileLoader {
 
 impl FileProfilesOverlay {
     /// Seeds all loaded profiles into `store` (creating or updating existing entries).
-    pub fn seed_into_store(&self, store: &SledProfileStore) -> Result<usize, ProfileError> {
+    pub fn seed_into_store(&self, store: &ProfileStore) -> Result<usize, ProfileError> {
         let mut count = 0usize;
         for ((env, name), item) in &self.auth {
             store.upsert_auth(Some(env), name, item.spec.clone())?;
@@ -1310,10 +1386,10 @@ impl FileProfilesOverlay {
     }
 }
 
-/// Unified runtime profile resolver combining an optional Sled store and an optional YAML file overlay.
+/// Unified runtime profile resolver combining an optional SQL store and an optional YAML file overlay.
 #[derive(Debug, Clone, Default)]
 pub struct ProfileRegistry {
-    sled: Option<Arc<SledProfileStore>>,
+    store: Option<Arc<ProfileStore>>,
     overlay: Option<Arc<FileProfilesOverlay>>,
 }
 
@@ -1324,13 +1400,13 @@ impl ProfileRegistry {
         Self::default()
     }
 
-    /// Creates a registry backed by Sled and an optional YAML file overlay.
+    /// Creates a registry backed by SQL store and an optional YAML file overlay.
     #[must_use]
     pub fn new(
-        sled: Option<Arc<SledProfileStore>>,
+        store: Option<Arc<ProfileStore>>,
         overlay: Option<Arc<FileProfilesOverlay>>,
     ) -> Self {
-        Self { sled, overlay }
+        Self { store, overlay }
     }
 
     /// Collects raw variable definitions applying 2D precedence `(env, test_namespace) -> ... -> (default, *)`.
@@ -1360,12 +1436,12 @@ impl ProfileRegistry {
             }
         }
 
-        let mut sled_index: HashMap<(String, String), Vec<StoredProfile<VariableProfile>>> =
+        let mut store_index: HashMap<(String, String), Vec<StoredProfile<VariableProfile>>> =
             HashMap::new();
-        if let Some(sled) = &self.sled {
+        if let Some(store) = &self.store {
             for target_env in &env_order {
-                for stored in sled.list_variables_decrypted(Some(target_env))? {
-                    sled_index
+                for stored in store.list_variables_decrypted(Some(target_env))? {
+                    store_index
                         .entry((stored.env.clone(), stored.spec.scope.clone()))
                         .or_default()
                         .push(stored);
@@ -1384,7 +1460,7 @@ impl ProfileRegistry {
                             .or_insert_with(|| stored.clone());
                     }
                 }
-                if let Some(items) = sled_index.get(&key) {
+                if let Some(items) = store_index.get(&key) {
                     for stored in items {
                         collected
                             .entry(stored.name.clone())
@@ -1457,8 +1533,8 @@ impl ProfileRegistry {
         {
             return Ok(Some(found.clone()));
         }
-        if let Some(sled) = &self.sled
-            && let Some(found) = sled_get_exact_auth(sled, &norm_env, name)?
+        if let Some(store) = &self.store
+            && let Some(found) = store_get_exact_auth(store, &norm_env, name)?
         {
             return Ok(Some(found));
         }
@@ -1470,8 +1546,8 @@ impl ProfileRegistry {
             {
                 return Ok(Some(found.clone()));
             }
-            if let Some(sled) = &self.sled
-                && let Some(found) = sled_get_exact_auth(sled, DEFAULT_ENV, name)?
+            if let Some(store) = &self.store
+                && let Some(found) = store_get_exact_auth(store, DEFAULT_ENV, name)?
             {
                 return Ok(Some(found));
             }
@@ -1491,8 +1567,8 @@ impl ProfileRegistry {
         {
             return Ok(Some(found.clone()));
         }
-        if let Some(sled) = &self.sled
-            && let Some(found) = sled_get_exact_tls(sled, &norm_env, name)?
+        if let Some(store) = &self.store
+            && let Some(found) = store_get_exact_tls(store, &norm_env, name)?
         {
             return Ok(Some(found));
         }
@@ -1504,8 +1580,8 @@ impl ProfileRegistry {
             {
                 return Ok(Some(found.clone()));
             }
-            if let Some(sled) = &self.sled
-                && let Some(found) = sled_get_exact_tls(sled, DEFAULT_ENV, name)?
+            if let Some(store) = &self.store
+                && let Some(found) = store_get_exact_tls(store, DEFAULT_ENV, name)?
             {
                 return Ok(Some(found));
             }
@@ -1553,8 +1629,8 @@ impl ProfileRegistry {
         {
             return Ok(Some(found.clone()));
         }
-        if let Some(sled) = &self.sled
-            && let Some(found) = sled_get_exact_connection(sled, &norm_env, name)?
+        if let Some(store) = &self.store
+            && let Some(found) = store_get_exact_connection(store, &norm_env, name)?
         {
             return Ok(Some(found));
         }
@@ -1566,8 +1642,8 @@ impl ProfileRegistry {
             {
                 return Ok(Some(found.clone()));
             }
-            if let Some(sled) = &self.sled
-                && let Some(found) = sled_get_exact_connection(sled, DEFAULT_ENV, name)?
+            if let Some(store) = &self.store
+                && let Some(found) = store_get_exact_connection(store, DEFAULT_ENV, name)?
             {
                 return Ok(Some(found));
             }
@@ -1576,36 +1652,36 @@ impl ProfileRegistry {
     }
 }
 
-fn sled_get_exact_auth(
-    sled: &SledProfileStore,
+fn store_get_exact_auth(
+    store: &ProfileStore,
     env: &str,
     name: &str,
 ) -> Result<Option<StoredProfile<AuthProfile>>, ProfileError> {
-    match sled.get_auth_decrypted(env, name) {
+    match store.get_auth_decrypted(env, name) {
         Ok(v) => Ok(Some(v)),
         Err(ProfileError::NotFound { .. }) => Ok(None),
         Err(e) => Err(e),
     }
 }
 
-fn sled_get_exact_tls(
-    sled: &SledProfileStore,
+fn store_get_exact_tls(
+    store: &ProfileStore,
     env: &str,
     name: &str,
 ) -> Result<Option<StoredProfile<TlsProfile>>, ProfileError> {
-    match sled.get_tls_decrypted(env, name) {
+    match store.get_tls_decrypted(env, name) {
         Ok(v) => Ok(Some(v)),
         Err(ProfileError::NotFound { .. }) => Ok(None),
         Err(e) => Err(e),
     }
 }
 
-fn sled_get_exact_connection(
-    sled: &SledProfileStore,
+fn store_get_exact_connection(
+    store: &ProfileStore,
     env: &str,
     name: &str,
 ) -> Result<Option<StoredProfile<ConnectionProfile>>, ProfileError> {
-    match sled.get_connection_decrypted(env, name) {
+    match store.get_connection_decrypted(env, name) {
         Ok(v) => Ok(Some(v)),
         Err(ProfileError::NotFound { .. }) => Ok(None),
         Err(e) => Err(e),

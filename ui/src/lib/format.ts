@@ -131,11 +131,21 @@ export function parseRunState(state: RunState | string | null | undefined): Pars
       isActive: false,
     };
   }
+  if (state === 'Queued') {
+    return {
+      label: 'Queued',
+      detail: 'Queued (waiting for capacity)',
+      variant: 'info',
+      isFailed: false,
+      isActive: true,
+    };
+  }
   const raw = typeof state === 'string' ? state : JSON.stringify(state);
   const isActive =
     raw === 'Submitted' ||
     raw === 'Compiling' ||
     raw === 'Pending' ||
+    raw === 'Queued' ||
     raw === 'Running';
   return {
     label: raw,
@@ -147,7 +157,12 @@ export function parseRunState(state: RunState | string | null | undefined): Pars
 }
 
 export function classifyHealthStatus(status: string): HealthTone {
-  if (status === 'Green' || status === 'Active' || status.startsWith('Green')) {
+  if (
+    status === 'Green' ||
+    status === 'Active' ||
+    status === 'Healthy' ||
+    status.startsWith('Green')
+  ) {
     return 'healthy';
   }
   if (

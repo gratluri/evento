@@ -94,7 +94,7 @@ pub enum Commands {
         #[arg(short, long, value_name = "URL")]
         server: Option<String>,
 
-        /// Local Sled data directory when running standalone embedded MCP
+        /// Local data directory when running standalone embedded MCP
         #[arg(long, value_name = "DIR")]
         data_dir: Option<PathBuf>,
 
@@ -120,11 +120,11 @@ pub enum Commands {
         #[arg(long, default_value_t = false)]
         no_mcp: bool,
 
-        /// Optional Postgres analytics connection URL (falls back to Sled-only if omitted or offline)
-        #[arg(long, value_name = "URL")]
-        postgres_url: Option<String>,
+        /// Optional database connection URL (PostgreSQL or SQLite; defaults to local SQLite)
+        #[arg(long, alias = "postgres-url", value_name = "URL")]
+        database_url: Option<String>,
 
-        /// Persistent Sled data directory
+        /// Persistent data directory (SQLite database and encryption master key)
         #[arg(long, value_name = "DIR")]
         data_dir: Option<PathBuf>,
 
@@ -136,7 +136,7 @@ pub enum Commands {
         #[arg(long)]
         max_active_vus: Option<u32>,
 
-        /// Optional YAML profiles file to seed into Sled on startup
+        /// Optional YAML profiles file to seed on startup
         #[arg(long, value_name = "FILE")]
         profiles: Option<PathBuf>,
 
@@ -152,17 +152,51 @@ pub enum Commands {
         #[arg(long, value_name = "AUD")]
         oidc_audience: Option<String>,
 
-        /// Sled run retention TTL (e.g. '30d', '72h', or '0' to disable; overrides EVENTO_RETENTION_TTL)
+        /// Run retention TTL (e.g. '30d', '72h', or '0' to disable; overrides EVENTO_RETENTION_TTL)
         #[arg(long, value_name = "DURATION")]
         retention_ttl: Option<String>,
 
-        /// Optional maximum completed runs kept in Sled (overrides EVENTO_RETENTION_MAX_RUNS)
+        /// Optional maximum completed runs kept (overrides EVENTO_RETENTION_MAX_RUNS)
         #[arg(long, value_name = "COUNT")]
         retention_max_runs: Option<usize>,
 
         /// Background retention sweep interval (e.g. '10m'; overrides EVENTO_RETENTION_SWEEP_INTERVAL)
         #[arg(long, value_name = "DURATION")]
         retention_sweep_interval: Option<String>,
+
+        /// Run as stateless API/gRPC control-plane manager without an embedded VU worker pool
+        #[arg(long, default_value_t = false)]
+        manager_only: bool,
+
+        /// gRPC cluster service port for worker registration and shard streaming
+        #[arg(long, default_value_t = 50051, value_name = "PORT")]
+        grpc_port: u16,
+
+        /// Shared bearer token required on Worker gRPC RPCs (overrides EVENTO_WORKER_TOKEN)
+        #[arg(long, value_name = "TOKEN")]
+        worker_token: Option<String>,
+
+        /// Explicit manager node identifier (overrides EVENTO_MANAGER_ID; defaults to hostname-uuid)
+        #[arg(long, value_name = "ID")]
+        manager_id: Option<String>,
+    },
+    /// Start a stateless distributed VU Worker agent connecting to a Manager over gRPC
+    Worker {
+        /// Manager gRPC endpoint URL (e.g. http://evento-manager:50051; overrides EVENTO_MANAGER_URL)
+        #[arg(long, value_name = "URL")]
+        manager: Option<String>,
+
+        /// Maximum concurrent Virtual Users this worker will execute (overrides EVENTO_WORKER_MAX_VUS)
+        #[arg(long, value_name = "N")]
+        max_vus: Option<u32>,
+
+        /// Shared bearer token matching the Manager's --worker-token (overrides EVENTO_WORKER_TOKEN)
+        #[arg(long, value_name = "TOKEN")]
+        worker_token: Option<String>,
+
+        /// Explicit worker node identifier (overrides EVENTO_WORKER_ID; defaults to hostname-worker-uuid)
+        #[arg(long, value_name = "ID")]
+        worker_id: Option<String>,
     },
     /// Manage environment-namespaced auth, TLS, and connection profiles
     Profiles {
@@ -170,7 +204,7 @@ pub enum Commands {
         #[arg(short, long, global = true, value_name = "URL")]
         server: Option<String>,
 
-        /// Local Sled data directory when operating without --server
+        /// Local data directory when operating without --server
         #[arg(long, global = true, value_name = "DIR")]
         data_dir: Option<PathBuf>,
 

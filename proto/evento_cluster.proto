@@ -1,0 +1,145 @@
+syntax = "proto3";
+
+package evento.cluster.v1;
+
+service ClusterService {
+  rpc RegisterWorker(RegisterWorkerRequest) returns (RegisterWorkerResponse);
+  rpc ClaimShard(ClaimShardRequest) returns (ClaimShardResponse);
+  rpc HeartbeatAndReport(HeartbeatAndReportRequest) returns (HeartbeatAndReportResponse);
+  rpc CompleteShard(CompleteShardRequest) returns (CompleteShardResponse);
+  rpc DeregisterWorker(DeregisterWorkerRequest) returns (DeregisterWorkerResponse);
+}
+
+message RegisterWorkerRequest {
+  string worker_id = 1;
+  string hostname = 2;
+  string kind = 3;
+  string version = 4;
+  uint32 max_vus = 5;
+  double cpu_pct = 6;
+  double mem_used_mb = 7;
+  double mem_total_mb = 8;
+  string tags_json = 9;
+}
+
+message RegisterWorkerResponse {
+  string manager_id = 1;
+  uint64 heartbeat_interval_ms = 2;
+  uint64 lease_timeout_ms = 3;
+}
+
+message ClaimShardRequest {
+  string worker_id = 1;
+  uint32 available_vus = 2;
+  double cpu_pct = 3;
+  double mem_pct = 4;
+  bool accepting_work = 5;
+}
+
+message ShardArtifact {
+  string artifact_name = 1;
+  string content_type = 2;
+  bytes compressed_bytes = 3;
+  uint64 uncompressed_size = 4;
+}
+
+message ClaimShardResponse {
+  bool has_shard = 1;
+  string shard_id = 2;
+  string run_id = 3;
+  uint32 shard_index = 4;
+  uint32 total_shards = 5;
+  uint32 vu_start = 6;
+  uint32 vu_end = 7;
+  uint32 total_vus = 8;
+  int64 run_start_epoch_ms = 9;
+  string plan_json = 10;
+  string scoped_bundle_json = 11;
+  repeated ShardArtifact artifacts = 12;
+  uint32 max_stored_traces = 13;
+}
+
+message MetricBucketProto {
+  string run_id = 1;
+  string shard_id = 2;
+  string worker_id = 3;
+  int64 bucket_start_ms = 4;
+  string step_name = 5;
+  string protocol = 6;
+  uint64 passed_count = 7;
+  uint64 failed_count = 8;
+  uint64 unrecovered_failures = 9;
+  uint64 min_latency_ms = 10;
+  uint64 max_latency_ms = 11;
+  uint64 sum_latency_ms = 12;
+  bytes histogram_v2_deflate = 13;
+  string custom_metrics_json = 14;
+}
+
+message StepTraceProto {
+  string run_id = 1;
+  string trace_key = 2;
+  uint32 vu_id = 3;
+  uint64 iteration = 4;
+  string task_id = 5;
+  string step_name = 6;
+  uint32 retry_attempt = 7;
+  string status = 8;
+  uint64 latency_ms = 9;
+  int64 executed_at_ms = 10;
+  string result_json = 11;
+}
+
+message HeartbeatAndReportRequest {
+  string worker_id = 1;
+  uint32 active_vus = 2;
+  uint32 available_vus = 3;
+  uint32 active_shards = 4;
+  double cpu_pct = 5;
+  double mem_used_mb = 6;
+  double mem_total_mb = 7;
+  double mem_pct = 8;
+  bool accepting_work = 9;
+  repeated string active_shard_ids = 10;
+  repeated MetricBucketProto metric_buckets = 11;
+  repeated StepTraceProto step_traces = 12;
+}
+
+message ShardCommand {
+  string shard_id = 1;
+  bool should_cancel = 2;
+}
+
+message HeartbeatAndReportResponse {
+  string manager_id = 1;
+  int64 server_time_ms = 2;
+  repeated ShardCommand commands = 3;
+}
+
+message CompleteShardRequest {
+  string worker_id = 1;
+  string shard_id = 2;
+  string run_id = 3;
+  string terminal_status = 4;
+  string error_message = 5;
+  string hard_error_message = 6;
+  string vu_stats_json = 7;
+  string resource_stats_json = 8;
+  bool step_traces_truncated = 9;
+  repeated MetricBucketProto final_metric_buckets = 10;
+  repeated StepTraceProto final_step_traces = 11;
+}
+
+message CompleteShardResponse {
+  bool acknowledged = 1;
+  bool run_finalized = 2;
+}
+
+message DeregisterWorkerRequest {
+  string worker_id = 1;
+  bool draining = 2;
+}
+
+message DeregisterWorkerResponse {
+  bool acknowledged = 1;
+}

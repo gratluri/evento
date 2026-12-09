@@ -1,6 +1,6 @@
 [package]
 name = "evento"
-version = "0.4.4"
+version = "0.4.5"
 edition = "2024"
 description = "AI-first, multi-protocol integration, chaos, and load testing platform with an embedded MCP server"
 license = "Apache-2.0"
@@ -32,14 +32,13 @@ opentelemetry_sdk = { version = "0.27", features = ["rt-tokio"] }
 opentelemetry-otlp = { version = "0.27", features = ["grpc-tonic"] }
 mcp-core = { version = "0.1.50", features = ["sse"] }
 serde_json = "1.0"
-sled = "0.34"
 dirs = "5.0"
 uuid = { version = "1.7", features = ["v4", "serde"] }
 chrono = { version = "0.4", features = ["serde"] }
 chrono-tz = "0.10"
 cron = "0.15"
 async-trait = "0.1"
-sqlx = { version = "0.8", features = ["runtime-tokio-rustls", "postgres", "uuid", "chrono"] }
+sqlx = { version = "0.8", features = ["runtime-tokio-rustls", "postgres", "sqlite", "uuid", "chrono"] }
 actix-web = "4.4"
 rust-embed = "8"
 mime_guess = "2"
@@ -69,6 +68,9 @@ simple-ldap = { version = "11", default-features = false, features = ["pool", "t
 jsonwebtoken = "9"
 subtle = "2"
 futures-util = "0.3"
+hdrhistogram = "7.5"
+tokio-util = { version = "0.7", features = ["rt"] }
+flate2 = "1.1"
 
 [dev-dependencies]
 tempfile = "3.8"

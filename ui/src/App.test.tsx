@@ -6,11 +6,201 @@ import { TooltipProvider } from '@/components/ui/tooltip';
 
 const mockStatus = {
   evento_core: 'Active',
+  storage_backend: 'sqlite',
+  storage_status: 'Healthy',
+  cluster_mode: 'standalone',
+  managers_online: 1,
+  workers_online: 1,
   sled_store: 'Green',
-  postgres_store: 'Disabled (Sled-only)',
+  postgres_store: 'Disabled (SQLite)',
   mcp_server: 'Green (:8090)',
   uptime_seconds: 125,
   version: '0.4.0',
+};
+
+const mockClusterTopology = {
+  generated_at: '2026-12-09T02:00:00Z',
+  storage_backend: 'sqlite',
+  summary: {
+    managers_online: 2,
+    managers_total: 2,
+    workers_online: 3,
+    workers_total: 5,
+    total_vu_capacity: 70,
+    effective_available_vus: 33,
+    active_vus: 17,
+    queued_runs: 1,
+    queued_vus: 10,
+    active_shards: 2,
+  },
+  managers: [
+    {
+      manager_id: 'mgr-leader',
+      hostname: 'mgr-1.cluster',
+      http_addr: 'http://127.0.0.1:8080',
+      grpc_addr: 'http://127.0.0.1:50051',
+      mode: 'manager_only',
+      version: '0.4.4',
+      is_scheduler_leader: true,
+      liveness: 'online',
+      heartbeat_age_secs: 2,
+      cpu_pct: 12.5,
+      rss_mb: 96.0,
+      started_at: '2026-12-09T01:50:00Z',
+      last_heartbeat_at: '2026-12-09T01:59:58Z',
+      workers: [
+        {
+          worker_id: 'w-avail',
+          manager_id: 'mgr-leader',
+          hostname: 'w-avail.cluster',
+          kind: 'remote',
+          version: '0.4.4',
+          status: 'Online',
+          liveness: 'online',
+          availability_state: 'available',
+          heartbeat_age_secs: 1,
+          max_vus: 20,
+          active_vus: 2,
+          available_vus: 18,
+          effective_available_vus: 18,
+          active_shards: 1,
+          cpu_pct: 22.0,
+          mem_used_mb: 250.0,
+          mem_total_mb: 1000.0,
+          mem_pct: 25.0,
+          accepting_work: true,
+          started_at: '2026-12-09T01:50:00Z',
+          last_heartbeat_at: '2026-12-09T01:59:59Z',
+        },
+        {
+          worker_id: 'w-busy',
+          manager_id: 'mgr-leader',
+          hostname: 'w-busy.cluster',
+          kind: 'embedded',
+          version: '0.4.4',
+          status: 'Online',
+          liveness: 'online',
+          availability_state: 'busy',
+          heartbeat_age_secs: 3,
+          max_vus: 20,
+          active_vus: 5,
+          available_vus: 15,
+          effective_available_vus: 4,
+          active_shards: 1,
+          cpu_pct: 75.0,
+          mem_used_mb: 300.0,
+          mem_total_mb: 1000.0,
+          mem_pct: 30.0,
+          accepting_work: true,
+          started_at: '2026-12-09T01:50:00Z',
+          last_heartbeat_at: '2026-12-09T01:59:57Z',
+        },
+      ],
+    },
+    {
+      manager_id: 'mgr-standby',
+      hostname: 'mgr-2.cluster',
+      http_addr: 'http://127.0.0.1:8082',
+      grpc_addr: 'http://127.0.0.1:50052',
+      mode: 'manager_only',
+      version: '0.4.4',
+      is_scheduler_leader: false,
+      liveness: 'online',
+      heartbeat_age_secs: 4,
+      cpu_pct: 14.0,
+      rss_mb: 88.0,
+      started_at: '2026-12-09T01:52:00Z',
+      last_heartbeat_at: '2026-12-09T01:59:56Z',
+      workers: [
+        {
+          worker_id: 'w-sat',
+          manager_id: 'mgr-standby',
+          hostname: 'w-sat.cluster',
+          kind: 'remote',
+          version: '0.4.4',
+          status: 'Saturated',
+          liveness: 'online',
+          availability_state: 'saturated',
+          heartbeat_age_secs: 2,
+          max_vus: 20,
+          active_vus: 10,
+          available_vus: 10,
+          effective_available_vus: 0,
+          active_shards: 1,
+          cpu_pct: 91.0,
+          mem_used_mb: 400.0,
+          mem_total_mb: 1000.0,
+          mem_pct: 40.0,
+          accepting_work: false,
+          started_at: '2026-12-09T01:52:00Z',
+          last_heartbeat_at: '2026-12-09T01:59:58Z',
+        },
+        {
+          worker_id: 'w-off',
+          manager_id: 'mgr-standby',
+          hostname: 'w-off.cluster',
+          kind: 'remote',
+          version: '0.4.4',
+          status: 'Offline',
+          liveness: 'offline',
+          availability_state: 'offline',
+          heartbeat_age_secs: 45,
+          max_vus: 20,
+          active_vus: 0,
+          available_vus: 20,
+          effective_available_vus: 0,
+          active_shards: 0,
+          cpu_pct: 5.0,
+          mem_used_mb: 100.0,
+          mem_total_mb: 1000.0,
+          mem_pct: 10.0,
+          accepting_work: false,
+          started_at: '2026-12-09T01:40:00Z',
+          last_heartbeat_at: '2026-12-09T01:59:15Z',
+        },
+      ],
+    },
+  ],
+  unassigned_workers: [
+    {
+      worker_id: 'w-orphan',
+      manager_id: 'mgr-dead',
+      hostname: 'w-orphan.cluster',
+      kind: 'remote',
+      version: '0.4.4',
+      status: 'Offline',
+      liveness: 'offline',
+      availability_state: 'offline',
+      heartbeat_age_secs: 60,
+      max_vus: 10,
+      active_vus: 0,
+      available_vus: 10,
+      effective_available_vus: 0,
+      active_shards: 0,
+      cpu_pct: 2.0,
+      mem_used_mb: 50.0,
+      mem_total_mb: 1000.0,
+      mem_pct: 5.0,
+      accepting_work: false,
+      started_at: '2026-12-09T01:30:00Z',
+      last_heartbeat_at: '2026-12-09T01:59:00Z',
+    },
+  ],
+  active_shards: [
+    {
+      shard_id: 'shard-1111',
+      run_id: 'run-active-2222',
+      shard_index: 0,
+      total_shards: 1,
+      vu_start: 0,
+      vu_end: 2,
+      status: 'Running',
+      target_worker_id: 'w-avail',
+      worker_id: 'w-avail',
+      manager_id: 'mgr-leader',
+      lease_expires_at: '2026-12-09T02:00:30Z',
+    },
+  ],
 };
 
 const mockMetrics = [
@@ -299,6 +489,7 @@ describe('Evento Admin UI App', () => {
       const url = typeof input === 'string' ? input : input.toString();
       if (url === '/api/status') return jsonResponse(mockStatus);
       if (url === '/api/v1/system/metrics/history') return jsonResponse(mockMetrics);
+      if (url === '/api/v1/cluster/topology') return jsonResponse(mockClusterTopology);
       if (url === '/api/v1/environments') {
         return jsonResponse([
           { name: 'default', auth_count: 1, tls_count: 1, connection_count: 1 },
@@ -395,7 +586,8 @@ describe('Evento Admin UI App', () => {
       if (
         url === '/api/v1/tests/runs/run-active-2222/results' ||
         url === '/api/v1/tests/runs/run-legacy-3333/results' ||
-        url === '/api/v1/tests/runs/run-failed-7777/results'
+        url === '/api/v1/tests/runs/run-failed-7777/results' ||
+        url.endsWith('/shards')
       ) {
         return jsonResponse([]);
       }
@@ -418,9 +610,11 @@ describe('Evento Admin UI App', () => {
 
     expect(await screen.findByText('Green (:8090)')).toBeInTheDocument();
     expect(document.querySelector('#card-evento')).toBeInTheDocument();
-    expect(document.querySelector('#card-sled')).toBeInTheDocument();
-    expect(document.querySelector('#card-postgres')).toBeInTheDocument();
+    expect(document.querySelector('#card-storage')).toBeInTheDocument();
+    expect(document.querySelector('#card-cluster')).toBeInTheDocument();
     expect(document.querySelector('#card-mcp')).toBeInTheDocument();
+    expect(screen.getByText('SQLite')).toBeInTheDocument();
+    expect(screen.getByText('1 Mgr · 1 Wkr')).toBeInTheDocument();
     expect(screen.getByText('2m 5s')).toBeInTheDocument();
     expect(screen.getByText('CPU Consumption (%)')).toBeInTheDocument();
     expect((await screen.findAllByText('payments/checkout')).length).toBeGreaterThan(0);
@@ -685,6 +879,7 @@ describe('Evento Admin UI App', () => {
       const method = init?.method ?? 'GET';
       if (url === '/api/status') return jsonResponse(mockStatus);
       if (url === '/api/v1/system/metrics/history') return jsonResponse(mockMetrics);
+      if (url === '/api/v1/cluster/topology') return jsonResponse(mockClusterTopology);
       if (url === '/api/v1/tests/runs') return jsonResponse([]);
       if (url === '/api/v1/environments') {
         return jsonResponse([
@@ -837,6 +1032,7 @@ describe('Evento Admin UI App', () => {
       const method = init?.method ?? 'GET';
       if (url === '/api/status') return jsonResponse(mockStatus);
       if (url === '/api/v1/system/metrics/history') return jsonResponse(mockMetrics);
+      if (url === '/api/v1/cluster/topology') return jsonResponse(mockClusterTopology);
       if (url === '/api/v1/tests/runs') return jsonResponse(['run-globals-3333']);
       if (url === '/api/v1/tests/runs/run-globals-3333') return jsonResponse(runWithGlobals);
       if (url === '/api/v1/tests/runs/run-globals-3333/summary') {
@@ -969,5 +1165,97 @@ describe('Evento Admin UI App', () => {
     await waitFor(() => {
       expect(deletedUrl).toBe('/api/v1/environments/default/variables/region?force=false&scope=*');
     });
+  });
+
+  it('renders Cluster tab with Manager cards, Leader badge, all 4 color-coded Worker pills, detail panel, and orphaned workers alert', async () => {
+    const user = userEvent.setup();
+    renderApp();
+
+    // Clicking Cluster Topology summary card on Dashboard opens Cluster tab
+    const clusterCard = await screen.findByText('Cluster Topology');
+    await user.click(clusterCard);
+
+    expect(await screen.findByText('mgr-leader')).toBeInTheDocument();
+    expect(screen.getByText('mgr-standby')).toBeInTheDocument();
+    expect(screen.getByText('Leader')).toBeInTheDocument();
+    expect(screen.getByText('2 / 2')).toBeInTheDocument();
+    expect(screen.getByText('3 / 5')).toBeInTheDocument();
+    expect(screen.getByText('33 / 70')).toBeInTheDocument();
+
+    // All 4 color-coded Worker availability pills render with matching data-availability attributes
+    const availPill = screen.getByRole('button', { name: 'Worker w-avail (Available)' });
+    const busyPill = screen.getByRole('button', { name: 'Worker w-busy (Busy / Degraded)' });
+    const satPill = screen.getByRole('button', { name: 'Worker w-sat (Saturated / Draining)' });
+    const offPill = screen.getByRole('button', { name: 'Worker w-off (Offline)' });
+    expect(availPill).toHaveAttribute('data-availability', 'available');
+    expect(busyPill).toHaveAttribute('data-availability', 'busy');
+    expect(satPill).toHaveAttribute('data-availability', 'saturated');
+    expect(offPill).toHaveAttribute('data-availability', 'offline');
+
+    // Orphaned/unassigned worker warning banner renders
+    expect(screen.getByText(/Unassigned or Orphaned Workers \(1\)/)).toBeInTheDocument();
+    expect(screen.getByText('w-orphan')).toBeInTheDocument();
+
+    // Clicking a worker pill opens its detailed resource telemetry panel
+    await user.click(availPill);
+    expect(document.querySelector('#worker-detail-panel')).toBeInTheDocument();
+    expect(screen.getByText('w-avail.cluster', { exact: false })).toBeInTheDocument();
+    expect(screen.getByText('18 VUs')).toBeInTheDocument();
+    expect(screen.getByText('22.0%')).toBeInTheDocument();
+  });
+
+  it('renders step_traces_truncated warning alert and Worker Shard Breakdown in RunInspector', async () => {
+    const user = userEvent.setup();
+    const baseImpl = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/v1/tests/runs/run-completed-1111/summary') {
+        return jsonResponse({ ...mockSummaryCompleted, step_traces_truncated: true });
+      }
+      if (url === '/api/v1/tests/runs/run-completed-1111/shards') {
+        return jsonResponse([
+          {
+            shard_id: 'sh-1',
+            run_id: 'run-completed-1111',
+            shard_index: 0,
+            total_shards: 2,
+            vu_start: 0,
+            vu_end: 5,
+            status: 'Completed',
+            worker_id: 'w-avail',
+            created_at: '2026-12-09T01:59:00Z',
+            updated_at: '2026-12-09T01:59:02Z',
+          },
+          {
+            shard_id: 'sh-2',
+            run_id: 'run-completed-1111',
+            shard_index: 1,
+            total_shards: 2,
+            vu_start: 5,
+            vu_end: 10,
+            status: 'Completed',
+            worker_id: 'w-busy',
+            created_at: '2026-12-09T01:59:00Z',
+            updated_at: '2026-12-09T01:59:02Z',
+          },
+        ]);
+      }
+      return baseImpl(input, init);
+    });
+
+    renderApp();
+    await screen.findAllByText('payments/checkout');
+    await user.click(screen.getByRole('button', { name: 'Test Runs' }));
+    const runsBody = document.querySelector('#runs-table-body') as HTMLElement;
+    await user.click(within(runsBody).getAllByText('payments/checkout')[1]);
+
+    expect(
+      await screen.findByText('Step Trace Cap Reached (10,000 Rows)'),
+    ).toBeInTheDocument();
+    expect(await screen.findByText('Worker Shard Breakdown (2)')).toBeInTheDocument();
+    expect(screen.getByText('w-avail')).toBeInTheDocument();
+    expect(screen.getByText('w-busy')).toBeInTheDocument();
+    expect(screen.getByText('0..5')).toBeInTheDocument();
+    expect(screen.getByText('5..10')).toBeInTheDocument();
   });
 });

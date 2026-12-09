@@ -14,9 +14,9 @@
 | :--- | :---: | :--- |
 | **DSL Parser & Compiler** | <img src="./evento-asset-library/assets/icons/adaptive/execution-compiler.svg" width="20" height="20" alt="Execution Compiler" /> | Parses `eDSL` YAML and compiles dependency-resolved `ExecutionPlan` graphs |
 | **Run Manager & VuWorker** | <img src="./evento-asset-library/assets/icons/adaptive/run-manager.svg" width="20" height="20" alt="Run Manager" /> | Dispatches Tokio virtual user pools and evaluates business rules |
-| **Embedded Sled Store** | <img src="./evento-asset-library/assets/icons/adaptive/sled-storage.svg" width="20" height="20" alt="Sled Storage" /> | Persists plans, source YAML, states, operational metadata, and step telemetry |
+| **Unified SQL Storage (`SQLite` / `PostgreSQL`)** | <img src="./evento-asset-library/assets/icons/adaptive/sled-storage.svg" width="20" height="20" alt="SQL Storage" /> | Persists plans, YAML, cluster leases/shards, summaries, and bounded step telemetry |
 | **Protocol Executors** | <img src="./evento-asset-library/assets/icons/adaptive/protocol-http.svg" width="20" height="20" alt="Protocol Executors" /> | Executes HTTP/HTTPS, gRPC, LDAP, PostgreSQL, Cassandra, Kafka, and Rhai |
-| **Admin UI, API & MCP** | <img src="./evento-asset-library/assets/icons/adaptive/admin-api.svg" width="20" height="20" alt="Admin API" /> | Serves air-gapped `shadcn/ui` dashboard, Run Replay APIs, and MCP SSE/stdio |
+| **Admin UI, API & MCP** | <img src="./evento-asset-library/assets/icons/adaptive/admin-api.svg" width="20" height="20" alt="Admin API" /> | Serves air-gapped `shadcn/ui` dashboard + Cluster view, Run Replay APIs, gRPC Cluster Service, and MCP SSE/stdio |
 
 ---
 
@@ -34,10 +34,10 @@
 │           │                           │                              │
 │           ▼                           ▼                              │
 │  ┌─────────────────┐         ┌──────────────────┐                  │
-│  │  Embedded DB    │         │   Worker Pool    │                  │
-│  │   (DuckDB +     │◀────────│  (Distributed)   │                  │
-│  │     Sled)       │         └──────────────────┘                  │
-│  └─────────────────┘                  │                             │
+│  │ Unified Storage │         │   Worker Pool    │                  │
+│  │   (SQLite or    │◀────────│ (gRPC Workers +  │                  │
+│  │   PostgreSQL)   │         │  Resource Aware) │                  │
+│  └─────────────────┘         └──────────────────┘                  │
 │           │                            │                             │
 │           │                            ▼                             │
 │           │                   ┌──────────────────┐                  │
@@ -139,8 +139,9 @@
 
 **Technology:**
 - Rust: `tokio` for async runtime
-- gRPC: `tonic` crate
-- Job queue: Custom implementation over Sled
+- gRPC: `tonic` + `prost` crate (`proto/evento_cluster.proto`, optional shared `EVENTO_WORKER_TOKEN`)
+- Job queue & shard leases: `ControlPlaneStore` over unified `SqlStore` (`SQLite` local WAL or `PostgreSQL` `FOR UPDATE SKIP LOCKED`)
+- Leader election: DB-backed `cluster_leases` (`scheduler`, `reaper`, `dispatcher`)
 
 ---
 
@@ -215,41 +216,22 @@ trait ProtocolEngine {
 
 ---
 
-### 5. Embedded Database (Hybrid Architecture)
+### 5. Unified Relational Storage (`SQLite` & `PostgreSQL` via `SqlStore`)
 
-**Responsibility:** Persist test definitions, metrics, results, state, plugins.
+**Responsibility:** Persist test definitions, versioned test cases/suites/schedules, AES-256-GCM encrypted profiles/variables, cluster coordination tables, compressed `data_sources` bundles (`run_artifacts`), streaming `RunSummary` aggregates, and bounded step telemetry.
 
-**Strategy: Dual-Database Approach**
+**Strategy: Single Unified `SqlStore` Engine**
+- **Local Single-Node (`SQLite` WAL mode, default):** Zero external dependencies at `<data_dir>/evento.db` using `sqlx` (`SqlitePool`), ideal for local development, CI, and CLI workflows.
+- **Distributed Multi-Manager & Kubernetes (`PostgreSQL` via `DATABASE_URL`):** Shared ACID state across stateless `Manager` replicas with `FOR UPDATE SKIP LOCKED` shard claiming and advisory/table-backed `cluster_leases`.
 
-#### DuckDB: Analytical Workloads
-- **Use cases:** Metrics storage, time-series queries, test results, insights
-- **Strengths:** Fast analytical queries, SQL support, excellent aggregation performance
-- **Schema:**
-  - `test_runs`: Test execution metadata
-  - `metrics`: Time-series metrics (high write throughput)
-  - `insights`: AI-generated insights
-  - `test_scripts`: Test definitions (searchable)
+**Control-Plane & Telemetry Tables:**
+- `runs`, `run_summaries`, `step_results`, `run_artifacts`
+- `profiles`, `variables`, `test_cases`, `test_case_versions`, `suites`, `suite_runs`, `schedules`
+- `cluster_managers`, `cluster_workers`, `cluster_leases`, `run_shards`, `shard_summaries`
 
-#### Sled: Operational State
-- **Use cases:** Job queue, worker registry, distributed locks, runtime context
-- **Strengths:** Pure Rust, high-performance key-value, transactional
-- **Data:**
-  - Job queue (pending, running, completed)
-  - Worker heartbeats and status
-  - Distributed state (shared counters, locks)
-  - Test execution context
-
-**Data Flow:**
-```
-Test Execution → Metrics → DuckDB (time-series)
-              → State → Sled (operational)
-              → Results → DuckDB (analytical)
-```
-
-**Technology:**
-- DuckDB: `duckdb` crate
-- Sled: `sled` crate
-- Migration tools for schema evolution
+**Streaming Collector & Bounded Persistence:**
+- Workers aggregate per-step metrics into a streaming `HDRHistogram` + bounded `BoundedTraceBuffer` inside RAM without holding raw `StepResult` vectors for multi-million-step runs.
+- Persisted `StepResult` rows follow `trace_mode` (`full` default for small functional runs, `failures_only` default for load/duration runs, or `off`) and enforce a `10,000`-row cap (`EVENTO_MAX_STORED_TRACES_PER_RUN`), flagging `step_traces_truncated: true` when reached while preserving exact percentiles and custom metrics.
 
 ---
 
@@ -297,7 +279,7 @@ Test Execution → Metrics → DuckDB (time-series)
 
 **Technology:**
 - Rust statistical libraries
-- DuckDB for analytical queries
+- Streaming `HDRHistogram` & unified `SqlStore` (`SQLite` / `PostgreSQL`) for metric queries
 - Future: Integration with LLM APIs for semantic analysis
 
 ---
@@ -392,18 +374,18 @@ for insight in insights.failures:
 │   (Manager)     │
 └────┬────────────┘
      │
-     │ 3. Queue job
+     │ 3. Enqueue run (Queued -> shard planning)
      ▼
-┌─────────────────┐
-│  Embedded DB    │
-│  (Sled: queue)  │
-└────┬────────────┘
+┌─────────────────────┐
+│  ControlPlaneStore  │
+│ (SQLite / Postgres) │
+└────┬────────────────┘
      │
-     │ 4. Dequeue & assign work
+     │ 4. Workers pull shards & bundle via gRPC (50051)
      ▼
 ┌─────────────────┐
 │  Worker Pool    │
-│ (Distributed)   │
+│ (gRPC Workers)  │
 └────┬────────────┘
      │
      │ 5. Execute steps
@@ -426,19 +408,19 @@ for insight in insights.failures:
 │  Worker Pool    │
 └────┬────────────┘
      │
-     │ 8. Stream results
+     │ 8. Stream HDR summaries + capped traces (gRPC)
      ▼
 ┌─────────────────┐
 │ Test Executor   │
 │   (Manager)     │
 └────┬────────────┘
      │
-     │ 9. Aggregate & store
+     │ 9. Merge shards & persist
      ▼
-┌─────────────────┐
-│  Embedded DB    │
-│ (DuckDB:metrics)│
-└────┬────────────┘
+┌─────────────────────┐
+│  ControlPlaneStore  │
+│ (SQLite / Postgres) │
+└────┬────────────────┘
      │
      │ 10. Analyze
      ▼
@@ -475,39 +457,29 @@ Worker Execution
     ├─→ Business Metrics ─────┤
     │                         │
     │                         ▼
-    │                  ┌─────────────┐
-    │                  │   Manager   │
-    │                  │ Aggregation │
-    │                  └──────┬──────┘
+    │                  ┌─────────────────┐
+    │                  │ Worker & Manager│
+    │                  │  HDRHistogram   │
+    │                  └──────┬──────────┘
     │                         │
     │                         ▼
-    │                  ┌─────────────┐
-    │                  │   DuckDB    │
-    │                  │ Time-Series │
-    │                  └──────┬──────┘
+    │                  ┌─────────────────┐
+    │                  │   SqlStore      │
+    │                  │(SQLite/Postgres)│
+    │                  └──────┬──────────┘
     │                         │
-    │                         ├─→ Real-time dashboard
-    │                         ├─→ Prometheus export
+    │                         ├─→ Admin UI & Cluster Tab
+    │                         ├─→ Prometheus /metrics export
     │                         └─→ Insight Engine
-```
 
 ### State Management
 
 ```
-Test Context State
+Test Context State & Coordination
     │
-    ├─→ Extract: orderId ────────┐
-    ├─→ Extract: authToken ───────┤
-    │                             │
-    │                             ▼
-    │                      ┌────────────┐
-    │                      │    Sled    │
-    │                      │  Key-Value │
-    │                      └─────┬──────┘
-    │                            │
-    │                            │ Shared across workers
-    │                            │
-    └─→ Next Step: use orderId ◄─┘
+    ├─→ Per-VU Context (extract, loop, scripts) ──→ Local Worker RAM (isolated per VU)
+    ├─→ Encrypted Profiles & Data Artifacts ─────→ SqlStore ──(gRPC bundle)──▶ Worker RAM
+    └─→ Shards, Leases & Heartbeats ────────────→ ControlPlaneStore (SQLite / PostgreSQL)
 ```
 
 ---
@@ -561,101 +533,61 @@ Because mocks can be stateful (e.g. sequences of responses, failure injection tr
 
 ## Deployment Architecture
 
-### Single-Node Deployment (Development/Small Tests)
+### Single-Node Deployment (Development / Small Tests)
 
 ```
 ┌─────────────────────────────────────┐
 │    evento server (Single Process)   │
-│                                      │
-│  ┌──────────┐    ┌──────────────┐  │
-│  │ Manager  │◄───│ Worker Pool  │  │
-│  │          │    │  (threads)   │  │
-│  └────┬─────┘    └──────────────┘  │
-│       │                              │
-│  ┌────▼─────┐    ┌──────────────┐  │
-│  │ Postgres │    │    Sled      │  │
-│  │ Metrics  │    │    State     │  │
-│  └──────────┘    └──────────────┘  │
-│                                      │
-│  API/UI/MCP: localhost:8080         │
+│                                     │
+│  ┌──────────┐    ┌───────────────┐  │
+│  │ Manager  │◄───│ Embedded      │  │
+│  │          │    │ WorkerAgent   │  │
+│  └────┬─────┘    └───────────────┘  │
+│       │                             │
+│  ┌────▼──────────────────────────┐  │
+│  │ SqlStore (SQLite WAL default  │  │
+│  │ or PostgreSQL via DATABASE_URL)│  │
+│  └───────────────────────────────┘  │
+│                                     │
+│  API/UI: :8080  gRPC: :50051        │
+│  Sim:    :8081  MCP:  :8090         │
 └─────────────────────────────────────┘
 ```
 
-### Distributed Deployment (Production/Load Testing)
+### Distributed Deployment (Multi-Manager + Zero-Trust Workers)
 
 ```
-┌────────────────────────────────────────────────────┐
-│                  Manager Node                       │
-│                                                     │
-│  ┌──────────────┐    ┌─────────────────────┐     │
-│  │   Manager    │    │  Embedded DB        │     │
-│  │  Orchestrator│◄───│ (DuckDB + Sled)     │     │
-│  └──────┬───────┘    └─────────────────────┘     │
-│         │                                          │
-│         │  API: 0.0.0.0:8080                      │
-└─────────┼──────────────────────────────────────────┘
-          │
-          │ gRPC
-          │
-          ├─────────────┬─────────────┬──────────────┐
-          │             │             │              │
-          ▼             ▼             ▼              ▼
-    ┌──────────┐  ┌──────────┐  ┌──────────┐  ┌──────────┐
-    │ Worker 1 │  │ Worker 2 │  │ Worker 3 │  │ Worker N │
-    │  Node    │  │  Node    │  │  Node    │  │  Node    │
-    └──────────┘  └──────────┘  └──────────┘  └──────────┘
+       Admin UI (:8080) · Cluster Tab · Prometheus /metrics · MCP (:8090)
+                                      │
+          ┌───────────────────────────┴───────────────────────────┐
+          ▼                                                       ▼
+┌───────────────────────────┐                           ┌───────────────────────────┐
+│   Manager Pod (--manager-only)                        │   Manager Pod (--manager-only)
+│   - HTTP/UI/MCP + gRPC (:50051)                       │   - HTTP/UI/MCP + gRPC (:50051)
+│   - Leader Leases (cluster_leases)                    │   - Shard Placement & Reaper
+└─────────────┬─────────────┘                           └─────────────┬─────────────┘
+              │                                                       │
+              └───────────────────────────┬───────────────────────────┘
+                                          ▼
+                             ┌─────────────────────────┐
+                             │       PostgreSQL        │
+                             │  (Shared ACID Store)    │
+                             └─────────────────────────┘
+              ▲                           ▲                           ▲
+              │ gRPC (:50051, Bearer token, resource heartbeats,      │
+              │       dead-man switch, zero DB/master-key access)     │
+   ┌──────────┴──────────┐     ┌──────────┴──────────┐     ┌──────────┴──────────┐
+   │  evento worker 1    │     │  evento worker 2    │     │  evento worker N    │
+   │  (--max-vus N)      │     │  (--max-vus N)      │     │  (--max-vus N)      │
+   └─────────────────────┘     └─────────────────────┘     └─────────────────────┘
 ```
 
-### Kubernetes Deployment (Cloud-Native)
+### Kubernetes Deployment (Cloud-Native, `k8s/`)
 
-```yaml
-# Manager Deployment (StatefulSet for persistent storage)
-apiVersion: apps/v1
-kind: StatefulSet
-metadata:
-  name: evento-manager
-spec:
-  replicas: 1
-  template:
-    spec:
-      containers:
-      - name: manager
-        image: evento/manager:latest
-        volumeMounts:
-        - name: data
-          mountPath: /data
-
-# Worker Deployment (Auto-scaling)
-apiVersion: apps/v1
-kind: Deployment
-metadata:
-  name: evento-workers
-spec:
-  replicas: 10
-  template:
-    spec:
-      containers:
-      - name: worker
-        image: evento/worker:latest
-
-# Horizontal Pod Autoscaler
-apiVersion: autoscaling/v2
-kind: HorizontalPodAutoscaler
-metadata:
-  name: evento-workers-hpa
-spec:
-  scaleTargetRef:
-    name: evento-workers
-  minReplicas: 5
-  maxReplicas: 100
-  metrics:
-  - type: Resource
-    resource:
-      name: cpu
-      target:
-        type: Utilization
-        averageUtilization: 70
-```
+Shipped as Kustomize manifests under `k8s/base/` and `k8s/overlays/kind-local/`:
+- **Stateless `Deployment/evento-manager`** (`replicas: 2+`, `--manager-only --grpc-port 50051`): reads `DATABASE_URL`, `EVENTO_MASTER_KEY`, and `EVENTO_WORKER_TOKEN` from `Secret/evento-secrets`.
+- **Auto-scalable `Deployment/evento-worker`** (`replicas: 3+`, `worker --manager http://evento-manager:50051`): mounts ONLY `EVENTO_WORKER_TOKEN` (never `DATABASE_URL` or `EVENTO_MASTER_KEY`), reports CPU/RAM/VU capacity every 5s, runs resource-aware VU shards, and stops active runs if all Managers become unreachable for >30s (dead-man's switch).
+- **Observability:** Admin UI **Cluster** tab displays Manager cards (`Leader` badge, cluster capacity KPIs) with color-coded Worker availability pills (`Available` green, `Busy` amber, `Saturated` slate/blue, `Offline` red).
 
 ---
 
@@ -667,20 +599,22 @@ spec:
 - **Serialization:** Serde (YAML, JSON)
 
 ### Databases
-- **Operational Hot Path:** Sled (embedded, key-value, Rust-native)
-- **Optional Analytical Sink:** PostgreSQL (`sqlx`, graceful fallback to Sled-only when omitted or offline)
+- **Unified Control-Plane & Telemetry Store (`SqlStore` via `sqlx`):**
+  - **Local Single-Node:** Embedded `SQLite` (`WAL` mode) at `<data_dir>/evento.db`
+  - **Multi-Manager & Kubernetes:** `PostgreSQL` (`DATABASE_URL` / `--database-url`) with `FOR UPDATE SKIP LOCKED` shard claiming
 
 ### Networking & Protocols
 - **HTTP/HTTPS Client:** `reqwest`
 - **Kafka / EventHub:** `rskafka`
 - **PostgreSQL:** `sqlx`
 - **Cassandra:** `scylla`
-- **gRPC / Distributed Workers:** Planned (`tonic`)
+- **LDAP / LDAPS:** `simple-ldap` + `deadpool`
+- **gRPC (SUT & Distributed Manager-Worker Cluster):** `tonic` + `prost` + `prost-reflect` + `protox`
 
 ### APIs & Interfaces
-- **REST API & Admin UI:** Actix-web (`:8080`) + Simulator HTTP server (`:8081`)
-- **AI Agent Interface:** MCP Server (`mcp-core` SSE `:8090` and `stdio`)
-- **CLI:** `clap` (`evento` and `evento-client`)
+- **REST API & Admin UI:** Actix-web (`:8080`) + Simulator HTTP server (`:8081`) + gRPC ClusterService (`:50051`)
+- **AI Agent Interface:** MCP Server (SSE `:8090` and `stdio`, including `get_cluster_status`)
+- **CLI:** `clap` (`evento` with `server`/`worker`, and `evento-client`)
 
 ### Observability
 - **Metrics:** Step-level latency percentiles (`p50`/`p95`/`p99`), error rate, `sysinfo` host telemetry
@@ -751,10 +685,10 @@ spec:
 - Zero-copy optimizations where possible
 - Memory-efficient data structures
 
-**Data Partitioning:**
-- Metrics partitioned by test_run_id
-- DuckDB partitioned tables for large datasets
-- Archive old test runs to cold storage (S3, etc.)
+**Data Partitioning & Bounded Telemetry:**
+- Metrics, shard summaries, and `run_artifacts` partitioned by `run_id`
+- `HDRHistogram` streaming aggregation in Worker RAM with bounded `trace_mode` persistence (`10,000`-row per-run safety cap)
+- Configurable run retention pruning (`EVENTO_RETENTION_TTL`, `EVENTO_RETENTION_MAX_RUNS`)
 
 ---
 
@@ -911,7 +845,7 @@ pub extern "C" fn evento_plugin_register() -> Box<dyn ProtocolPlugin> {
 1. DSL Parser (YAML → Test Plan)
 2. Manager (single-node, in-process workers)
 3. 3 Protocol Engines (HTTP, Kafka, PostgreSQL)
-4. Embedded DB setup (DuckDB + Sled)
+4. Unified SQL storage setup (`SQLite` local WAL / `PostgreSQL` shared)
 5. Basic metrics collection
 6. CLI interface
 
@@ -919,7 +853,7 @@ pub extern "C" fn evento_plugin_register() -> Box<dyn ProtocolPlugin> {
 - Run simple HTTP test
 - Kafka produce/consume test
 - Database query test
-- Store metrics in DuckDB
+- Store streaming `HDRHistogram` summaries and bounded step telemetry in `SqlStore`
 - Query test results
 
 ### Phase 2: Distribution & AI (Month 4-6)
@@ -984,15 +918,12 @@ pub extern "C" fn evento_plugin_register() -> Box<dyn ProtocolPlugin> {
 
 **Alternative Considered:** NATS (more cloud-native, but less typed)
 
-### 2. Embedded Database: DuckDB + Sled
+### 2. Unified Storage: SQLite Local + PostgreSQL Distributed (`SqlStore`)
 
 **Rationale:**
-- **DuckDB:** Best-in-class for analytical queries, perfect for metrics
-- **Sled:** Pure Rust, transactional, perfect for operational state
-- No external dependencies (easy deployment)
-- High performance
-
-**Alternative Considered:** PostgreSQL (external, more complex deployment)
+- **Single-Node Simplicity:** Embedded `SQLite` (`WAL` mode) gives zero-dependency local runs with one shared ACID relational schema
+- **Horizontal Multi-Manager Scaling:** Switching to `PostgreSQL` via `DATABASE_URL` enables stateless multi-manager pods, `FOR UPDATE SKIP LOCKED` shard claiming, `cluster_leases` leader election, and shared `run_artifacts`
+- **Streaming Telemetry:** `HDRHistogram` aggregation on Workers avoids high-volume per-step row writes during load tests unless `trace_mode` explicitly requests traces
 
 ### 3. DSL: YAML
 
@@ -1026,8 +957,8 @@ pub extern "C" fn evento_plugin_register() -> Box<dyn ProtocolPlugin> {
 **Risk:** Protocol plugin API stability
 **Mitigation:** Version plugins, provide migration tools
 
-**Risk:** DuckDB stability with high write throughput
-**Mitigation:** Benchmark early, batch writes, consider write-ahead-log tuning
+**Risk:** High write volume during extreme load tests impacting shared PostgreSQL
+**Mitigation:** Default `trace_mode: failures_only` on load runs, stream `HDRHistogram` buckets once at shard completion (plus periodic heartbeats), and enforce the `10,000`-row per-run step trace cap (`EVENTO_MAX_STORED_TRACES_PER_RUN`)
 
 **Risk:** Insight Engine quality (false positives)
 **Mitigation:** Start conservative (rule-based), add confidence scores, user feedback loop
@@ -1067,7 +998,7 @@ pub extern "C" fn evento_plugin_register() -> Box<dyn ProtocolPlugin> {
 
 1. **Validate Architecture:** Review with potential users and Rust experts
 2. **Prototype Core Components:** DSL Parser, Manager, Single Protocol Engine
-3. **Benchmark DuckDB:** Verify write throughput for metrics workload
+3. **Benchmark & Scale Testing:** Profile PostgreSQL shard write throughput at high VU counts under `k8s/` multi-worker runs
 4. **Design gRPC Protocol:** Define manager-worker protobuf schemas
 5. **Create Detailed Component Specs:** Break down each component into modules
 6. **Set Up Development Environment:** Rust toolchain, CI/CD, testing framework

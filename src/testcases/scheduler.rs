@@ -1,3 +1,5 @@
+use crate::cluster::{LEADER_LEASE_TTL_SECS, LEASE_SCHEDULER};
+use crate::engine::storage::ControlPlaneStore;
 use crate::testcases::models::{
     ScheduleExecutionRecord, ScheduleKind, ScheduleRecord, ScheduleTarget, compute_next_fire_time,
 };
@@ -5,6 +7,8 @@ use crate::testcases::suite_runner::{
     LaunchError, RunTestCaseOptions, TestExecutionContext, launch_suite_run, launch_test_case_run,
 };
 use chrono::{DateTime, Utc};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tracing::warn;
 use uuid::Uuid;
@@ -258,6 +262,52 @@ impl TestScheduler {
             }
         }
         sched.updated_at = now;
+    }
+
+    /// Evaluates one tick when holding the distributed `scheduler` leader lease.
+    pub async fn tick_with_leader_lease(
+        &self,
+        manager_id: &str,
+        leader_flag: &AtomicBool,
+        reconciled: &AtomicBool,
+        now: DateTime<Utc>,
+    ) -> bool {
+        let acquired = match self
+            .ctx
+            .store
+            .try_acquire_lease(LEASE_SCHEDULER, manager_id, LEADER_LEASE_TTL_SECS, now)
+            .await
+        {
+            Ok(flag) => flag,
+            Err(e) => {
+                warn!(manager_id = %manager_id, "scheduler leader lease check failed: {e}");
+                false
+            }
+        };
+        leader_flag.store(acquired, Ordering::SeqCst);
+        if acquired {
+            if !reconciled.swap(true, Ordering::SeqCst) {
+                self.reconcile_on_startup(now);
+            }
+            self.tick_once(now).await;
+        } else {
+            reconciled.store(false, Ordering::SeqCst);
+        }
+        acquired
+    }
+
+    /// Background 1-second tick loop guarded by distributed `scheduler` leader election.
+    pub async fn run_loop_with_lease(&self, manager_id: String, leader_flag: Arc<AtomicBool>) {
+        let reconciled = AtomicBool::new(false);
+        self.tick_with_leader_lease(&manager_id, &leader_flag, &reconciled, Utc::now())
+            .await;
+        let mut interval = tokio::time::interval(Duration::from_secs(1));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            interval.tick().await;
+            self.tick_with_leader_lease(&manager_id, &leader_flag, &reconciled, Utc::now())
+                .await;
+        }
     }
 
     /// Background 1-second tick loop for `evento server`.

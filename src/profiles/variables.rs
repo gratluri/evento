@@ -3,6 +3,7 @@ use crate::profiles::models::{
     VariableProfile, VariableValue,
 };
 use crate::profiles::secrets::CompositeSecretResolver;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// Maximum nesting depth allowed for variable-to-variable `{{other_var}}` references.
@@ -105,7 +106,7 @@ pub fn find_mustache_refs(input: &str) -> Vec<String> {
 }
 
 /// Resolved single global variable with provenance (`env`, `scope`) and secrecy metadata.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ResolvedVariable {
     pub name: String,
     pub value: VariableValue,
@@ -115,7 +116,7 @@ pub struct ResolvedVariable {
 }
 
 /// Full set of effective global variables resolved for a `(env, test_namespace)` target.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ResolvedVariables {
     pub vars: HashMap<String, ResolvedVariable>,
     pub non_secret_snapshot: BTreeMap<String, serde_json::Value>,

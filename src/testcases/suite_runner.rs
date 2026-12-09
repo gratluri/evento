@@ -8,8 +8,7 @@ use crate::engine::compiler::{
 };
 use crate::engine::manager::RunManager;
 use crate::engine::state::RunState;
-use crate::engine::storage::postgres_store::PostgresStore;
-use crate::engine::storage::sled_store::SledStore;
+use crate::engine::storage::sql_store::SqlStore;
 use crate::profiles::{CompositeSecretResolver, ProfileRegistry, SledProfileStore, normalize_env};
 use crate::testcases::models::{
     SuiteRecord, SuiteRunMember, SuiteRunRecord, SuiteRunState, TestCaseError,
@@ -19,7 +18,7 @@ use chrono::Utc;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use tokio::sync::{RwLock, Semaphore};
+use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 use tracing::error;
 use uuid::Uuid;
@@ -27,10 +26,9 @@ use uuid::Uuid;
 /// Shared runtime dependencies needed to execute managed test cases and suites.
 #[derive(Clone)]
 pub struct TestExecutionContext {
-    pub sled: Arc<SledStore>,
+    pub store: Arc<SqlStore>,
     pub profiles: Arc<SledProfileStore>,
     pub testcases: Arc<SledTestCaseStore>,
-    pub postgres: Arc<RwLock<Option<Arc<PostgresStore>>>>,
     pub limiter: Arc<RunLimiter>,
     pub prometheus: Option<Arc<PrometheusMetrics>>,
 }
@@ -229,18 +227,17 @@ pub async fn launch_test_case_run(
     let submitted_state = serde_json::to_string(&RunState::Submitted)
         .map_err(|e| LaunchError::Storage(e.to_string()))?;
 
-    ctx.sled
+    ctx.store
         .store_run(&run_id, &plan_json)
         .map_err(|e| LaunchError::Storage(e.to_string()))?;
-    ctx.sled
+    ctx.store
         .store_run_yaml(&run_id, &yaml_content)
         .map_err(|e| LaunchError::Storage(e.to_string()))?;
-    ctx.sled
+    ctx.store
         .set_run_state(&run_id, &submitted_state)
         .map_err(|e| LaunchError::Storage(e.to_string()))?;
 
-    let sled_clone = Arc::clone(&ctx.sled);
-    let pg_opt = ctx.postgres.read().await.clone();
+    let store_clone = Arc::clone(&ctx.store);
     let prom_clone = ctx.prometheus.clone();
     let tc_store_clone = Arc::clone(&ctx.testcases);
     let tc_id_clone = tc.id.clone();
@@ -249,7 +246,7 @@ pub async fn launch_test_case_run(
 
     let handle = tokio::spawn(async move {
         let _permit = permit;
-        let mut manager = RunManager::with_postgres(exec_plan, Arc::clone(&sled_clone), pg_opt)
+        let mut manager = RunManager::new(exec_plan, Arc::clone(&store_clone))
             .with_profiles(profile_registry)
             .with_resolved_variables(resolved_arc);
         if let Some(prom) = prom_clone {
@@ -258,7 +255,7 @@ pub async fn launch_test_case_run(
         if let Err(e) = manager.execute().await {
             error!(run_id = %run_id_clone, error = %format!("{e:#}"), "managed test case run failed");
         }
-        let terminal_label = read_terminal_state_label(&sled_clone, &run_id_clone);
+        let terminal_label = read_terminal_state_label(&store_clone, &run_id_clone);
         let _ = tc_store_clone.record_last_run(
             &tc_id_clone,
             &run_id_clone,
@@ -277,8 +274,8 @@ pub async fn launch_test_case_run(
     })
 }
 
-fn read_terminal_state_label(sled: &SledStore, run_id: &str) -> String {
-    match sled.get_run_state(run_id) {
+fn read_terminal_state_label(store: &SqlStore, run_id: &str) -> String {
+    match store.get_run_state(run_id) {
         Ok(Some(raw)) => match serde_json::from_str::<RunState>(&raw) {
             Ok(RunState::Completed) => "Completed".to_string(),
             Ok(RunState::Failed(_)) => "Failed".to_string(),

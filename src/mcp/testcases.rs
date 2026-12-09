@@ -618,18 +618,16 @@ async fn handle_run_test_case(
 
     match backend {
         McpBackend::Embedded {
-            sled,
+            store,
             profiles,
             testcases,
-            postgres,
             limiter,
             prometheus,
         } => {
             let ctx = TestExecutionContext {
-                sled: Arc::clone(sled),
+                store: Arc::clone(store),
                 profiles: Arc::clone(profiles),
                 testcases: Arc::clone(testcases),
-                postgres: Arc::clone(postgres),
                 limiter: Arc::clone(limiter),
                 prometheus: prometheus.clone(),
             };
@@ -783,19 +781,17 @@ async fn handle_run_suite(backend: &McpBackend, args: &HashMap<String, Value>) -
 
     match backend {
         McpBackend::Embedded {
-            sled,
+            store,
             profiles,
             testcases,
-            postgres,
             limiter,
             prometheus,
         } => {
             let suite = testcases.get_suite(suite_id)?;
             let ctx = TestExecutionContext {
-                sled: Arc::clone(sled),
+                store: Arc::clone(store),
                 profiles: Arc::clone(profiles),
                 testcases: Arc::clone(testcases),
-                postgres: Arc::clone(postgres),
                 limiter: Arc::clone(limiter),
                 prometheus: prometheus.clone(),
             };

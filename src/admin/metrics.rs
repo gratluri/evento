@@ -107,6 +107,13 @@ pub struct PrometheusMetrics {
     process_cpu_percent_bits: AtomicU64,
     process_memory_used_bytes: AtomicU64,
     process_memory_total_bytes: AtomicU64,
+    cluster_managers_online: AtomicU64,
+    cluster_workers_online: AtomicU64,
+    cluster_vu_capacity: AtomicU64,
+    cluster_active_vus: AtomicU64,
+    cluster_queued_runs: AtomicU64,
+    cluster_queued_vus: AtomicU64,
+    lost_shards_total: AtomicU64,
 }
 
 impl PrometheusMetrics {
@@ -241,6 +248,29 @@ impl PrometheusMetrics {
             .store(mem_used, Ordering::Relaxed);
         self.process_memory_total_bytes
             .store(mem_total, Ordering::Relaxed);
+    }
+
+    /// Updates live cluster gauges from [`crate::cluster::topology::ClusterSummary`].
+    pub fn set_cluster_topology(&self, summary: &crate::cluster::topology::ClusterSummary) {
+        self.cluster_managers_online
+            .store(summary.managers_online as u64, Ordering::Relaxed);
+        self.cluster_workers_online
+            .store(summary.workers_online as u64, Ordering::Relaxed);
+        self.cluster_vu_capacity
+            .store(u64::from(summary.total_vu_capacity), Ordering::Relaxed);
+        self.cluster_active_vus
+            .store(u64::from(summary.active_vus), Ordering::Relaxed);
+        self.cluster_queued_runs
+            .store(summary.queued_runs as u64, Ordering::Relaxed);
+        self.cluster_queued_vus
+            .store(summary.queued_vus, Ordering::Relaxed);
+    }
+
+    /// Increments `evento_lost_shards_total` when expired shard leases are reaped.
+    pub fn record_lost_shards(&self, count: u64) {
+        if count > 0 {
+            self.lost_shards_total.fetch_add(count, Ordering::Relaxed);
+        }
     }
 
     /// Renders all metrics in Prometheus text exposition format (`0.0.4`).
@@ -488,6 +518,53 @@ impl PrometheusMetrics {
                 v
             );
         }
+
+        write_gauge(
+            &mut out,
+            "evento_managers_online",
+            "Number of currently online Evento managers",
+            self.cluster_managers_online.load(Ordering::Relaxed),
+        );
+        write_gauge(
+            &mut out,
+            "evento_workers_online",
+            "Number of currently online Evento workers",
+            self.cluster_workers_online.load(Ordering::Relaxed),
+        );
+        write_gauge(
+            &mut out,
+            "evento_cluster_vu_capacity",
+            "Total non-offline cluster VU capacity across workers",
+            self.cluster_vu_capacity.load(Ordering::Relaxed),
+        );
+        write_gauge(
+            &mut out,
+            "evento_cluster_active_vus",
+            "Current active VUs running across cluster workers",
+            self.cluster_active_vus.load(Ordering::Relaxed),
+        );
+        write_gauge(
+            &mut out,
+            "evento_queued_runs",
+            "Number of runs waiting in the FIFO cluster queue",
+            self.cluster_queued_runs.load(Ordering::Relaxed),
+        );
+        write_gauge(
+            &mut out,
+            "evento_queued_vus",
+            "Total requested VUs across runs waiting in the FIFO cluster queue",
+            self.cluster_queued_vus.load(Ordering::Relaxed),
+        );
+        let _ = writeln!(
+            out,
+            "# HELP evento_lost_shards_total Total shards failed due to expired worker leases"
+        );
+        let _ = writeln!(out, "# TYPE evento_lost_shards_total counter");
+        let _ = writeln!(
+            out,
+            "evento_lost_shards_total {}",
+            self.lost_shards_total.load(Ordering::Relaxed)
+        );
 
         out
     }

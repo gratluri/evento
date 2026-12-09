@@ -1,6 +1,6 @@
 use crate::admin::api::ReplayConfigOverrides;
 use crate::admin::server::AppState;
-use crate::engine::storage::sled_store::RunListFilter;
+use crate::engine::storage::RunListFilter;
 use crate::profiles::ProfileRegistry;
 use crate::testcases::models::{
     CreateScheduleRequest, CreateSuiteRequest, CreateTestCaseRequest, TestCaseError,
@@ -79,10 +79,9 @@ fn launch_error_response(err: LaunchError) -> HttpResponse {
 
 fn exec_ctx(data: &AppState) -> TestExecutionContext {
     TestExecutionContext {
-        sled: Arc::clone(&data.sled),
+        store: Arc::clone(&data.store),
         profiles: Arc::clone(&data.profiles),
         testcases: Arc::clone(&data.testcases),
-        postgres: Arc::clone(&data.postgres),
         limiter: Arc::clone(&data.limiter),
         prometheus: Some(Arc::clone(&data.prometheus)),
     }
@@ -342,7 +341,7 @@ async fn list_testcase_runs(data: web::Data<AppState>, path: web::Path<String>) 
         limit: Some(100),
         ..Default::default()
     };
-    match data.sled.list_runs_paginated(&filter) {
+    match data.store.list_runs_paginated(&filter) {
         Ok(page) => HttpResponse::Ok().json(page),
         Err(e) => HttpResponse::InternalServerError().body(format!("Error listing runs: {e}")),
     }

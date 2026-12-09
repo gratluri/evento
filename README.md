@@ -10,8 +10,8 @@
 - <img src="./evento-asset-library/assets/icons/adaptive/chaos-injection.svg" width="18" height="18" alt="Chaos" /> **Pre-Implementation & Chaos Testing:** Step-level `mock` definitions (`response`, stateful `responses` sequences, `$faker.*`, `$request.body.*`, probabilistic `error_rate` / `timeout_rate`, and latency distributions) allow testing distributed flows before services are built.
 - <img src="./evento-asset-library/assets/icons/adaptive/control-flow-dag.svg" width="18" height="18" alt="Control Flow" /> **Multi-Protocol Orchestration:** Combine `http`/`https` (with query `params`, `expected_status`, `fail_on_http_error`, and `retry.retry_on`), dynamic `grpc` (unary & server-streaming, `.proto`/`descriptor_set`/Server Reflection, `config.grpc` defaults, TLS/mTLS, and `grpc-status-details-bin`), `ldap`/`ldaps` (`simple-ldap` + `deadpool` pooled search, isolated bind auth, `config.ldap`, `ldap://noop`), `postgres`, `cassandra`, `kafka`/`eventhub`, and sandboxed `script` (Rhai with native `typed` values and helpers) steps in a single scenario graph with `on_success`/`on_failure` branching, `loop`, `parallel`, `retry`, non-blocking `delay`, bounded `poll`/`until`, `within` polling, and `async`/`wait_for`.
 - <img src="./evento-asset-library/assets/icons/adaptive/ramp-up-load.svg" width="18" height="18" alt="Load Pacing" /> **Load Pacing, Data Feeds & Business SLAs:** Configure `duration` steady-state VU looping with `linear`/`step`/`normal_distribution` `ramp_up` pacing, RFC-4180 CSV/JSON/Postgres/`faker` `data_sources` (`sequential`/`random`/`shuffle`), `track_metric` dimensions, `validation.business_rules`, compound `validate` expressions (`&&`, `||`, `!`, `=~`/`!~`, `null`), strict YAML key checks, and `strict_variables` / `--strict-vars` pre-dispatch guards.
-- <img src="./evento-asset-library/assets/icons/adaptive/sled-storage.svg" width="18" height="18" alt="Sled" /> **Zero-Dependency Local Operation + Optional Postgres Analytics:** Uses embedded `Sled` by default. If `DATABASE_URL` (or `--postgres-url`) is provided, `evento server` checks Postgres availability and gracefully degrades to `Sled`-only if Postgres is offline.
-- <img src="./evento-asset-library/assets/icons/adaptive/admin-api.svg" width="18" height="18" alt="Admin UI" /> **Built-In Air-Gapped Admin UI, Run Replay, REST API & Simulator:** Single-binary server exposing an embedded `shadcn/ui` Admin Dashboard (`:8080`) with single/batch Run Replay, collapsible navigation, step-level failure gradients, HTTP Mock Simulator (`:8081`), and embedded MCP SSE endpoint (`:8090`). See [WIKI_ICON_INDEX.md](./evento-asset-library/WIKI_ICON_INDEX.md) and [wiki/Home.md](./wiki/Home.md) for documentation and visual assets.
+- <img src="./evento-asset-library/assets/icons/adaptive/sled-storage.svg" width="18" height="18" alt="Storage" /> **Unified SQLite & PostgreSQL Storage + Distributed Workers:** Uses local `SQLite` (`WAL` mode) with zero external setup by default, or `PostgreSQL` (`DATABASE_URL` / `--database-url`) for horizontally scaled Stateless Multi-Manager + gRPC Worker deployments (`evento server --manager-only` and `evento worker`). Uses a streaming `HDRHistogram` collector and configurable `trace_mode` (`full` / `failures_only` / `off`, capped at `10,000` stored step traces per run).
+- <img src="./evento-asset-library/assets/icons/adaptive/admin-api.svg" width="18" height="18" alt="Admin UI" /> **Built-In Air-Gapped Admin UI, Cluster View, Run Replay & Simulator:** Single-binary server exposing an embedded `shadcn/ui` Admin Dashboard (`:8080`) with a live **Cluster** topology view (Manager cards with `Leader` badge and color-coded Worker availability pills), shard breakdowns in RunInspector, single/batch Run Replay, HTTP Mock Simulator (`:8081`), gRPC Cluster Service (`:50051`), and embedded MCP SSE endpoint (`:8090`). See [WIKI_ICON_INDEX.md](./evento-asset-library/WIKI_ICON_INDEX.md) and [wiki/Home.md](./wiki/Home.md) for documentation and visual assets.
 
 ## Installation
 
@@ -73,14 +73,29 @@ evento run --plan cookbook/recipes/06_multi_protocol/03_grpc_unary_metadata_and_
 evento run --plan cookbook/recipes/06_multi_protocol/06_ldap_noop_and_http_identity_enrichment.yaml --format json
 ```
 
-### 2. Start the Persistent Server (`evento server`)
+### 2. Start the Persistent Server (`evento server`) & Distributed Workers (`evento worker`)
 
 ```bash
-# Local Sled-only mode (no Postgres required)
+# Single-node SQLite mode (runs API, UI, MCP, and an embedded Worker)
 evento server --port 8080 --mcp-port 8090
 
-# With an existing Postgres server (auto-falls back to Sled if offline)
-DATABASE_URL="postgres://user:pass@localhost:5432/evento_db" evento server --port 8080 --mcp-port 8090
+# Distributed Multi-Manager + Worker cluster backed by PostgreSQL
+DATABASE_URL="postgres://user:pass@localhost:5432/evento_db" \
+EVENTO_WORKER_TOKEN="change-me" \
+  evento server --manager-only --port 8080 --grpc-port 50051 --mcp-port 8090
+
+# Connect stateless Worker nodes (zero DB credentials or EVENTO_MASTER_KEY required)
+EVENTO_WORKER_TOKEN="change-me" \
+  evento worker --manager http://localhost:50051 --max-vus 100
+```
+
+#### Local Kubernetes Deployment (`k8s/overlays/kind-local`)
+
+Deploy 2 Managers, 3 Workers, PostgreSQL, and an in-cluster HTTP SUT using Kustomize (`k8s/overlays/kind-local`):
+
+```bash
+kubectl apply -k k8s/overlays/kind-local/
+kubectl -n evento port-forward svc/evento-manager 8080:8080
 ```
 
 Open the Admin UI at `http://localhost:8080` and submit plans via `evento-client`:
@@ -134,13 +149,14 @@ Available MCP tools:
 - `get_run_results` — Fetches step results and summary for a `run_id`.
 - `list_runs` — Lists stored runs and their states.
 - `cancel_run` — Cancels an active run.
+- `get_cluster_status` — Returns live Manager cards, color-coded Worker availability pills, cluster VU headroom, and active shards.
 - `create_test_case`, `update_test_case`, `get_test_case`, `list_test_cases`, `delete_test_case`, `run_test_case` — Manage versioned test cases (`draft`/`active`/`archived`), tags, and `story_ref` metadata.
 - `create_suite`, `list_suites`, `run_suite`, `schedule_test_case`, `update_schedule`, `verify_story_tests` — Group suites (`fail_fast`, `concurrency`), create/modify cron and one-time schedules, and gate story acceptance criteria.
 
 ### 4. Managed Test Cases, Suites & Schedules (`evento testcases` / `suites` / `schedules`)
 
 ```bash
-# Import a folder of YAML plans into managed Sled storage
+# Import a folder of YAML plans into persistent SQLite/PostgreSQL storage
 evento testcases --server http://localhost:8080 import cookbook/recipes/04_mocking_chaos --tag smoke --upsert
 
 # Create and run a suite with concurrency and fail-fast options

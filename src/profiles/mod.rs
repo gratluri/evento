@@ -18,8 +18,8 @@ pub use secrets::{
 };
 pub use store::{
     EnvironmentProfilesSection, FileProfileLoader, FileProfilesOverlay, ProfileRegistry,
-    ProfilesFile, SledProfileStore, VariableYamlEntry, VariableYamlObject, VariableYamlScalar,
-    VariableYamlValueField,
+    ProfileStore, ProfilesFile, SledProfileStore, VariableYamlEntry, VariableYamlObject,
+    VariableYamlScalar, VariableYamlValueField,
 };
 pub use tls_validate::{
     ResolvedTlsMaterial, build_reqwest_client_with_tls, split_pem_certificates,
@@ -35,7 +35,7 @@ pub use variables::{
 mod tests {
     use super::*;
     use crate::engine::config::StorageConfig;
-    use crate::engine::storage::sled_store::SledStore;
+    use crate::engine::storage::sql_store::SqlStore;
     use actix_web::{App, HttpRequest, HttpResponse, HttpServer, web};
     use std::net::TcpListener;
     use std::process::Command;
@@ -49,9 +49,9 @@ mod tests {
             data_dir: dir.path().to_path_buf(),
             ..Default::default()
         };
-        let sled = Arc::new(SledStore::new(&cfg).unwrap());
+        let sql = Arc::new(SqlStore::new(&cfg).unwrap());
         let cipher = Arc::new(Aes256GcmCipher::from_key_bytes([0x42u8; 32]));
-        (Arc::new(SledProfileStore::with_cipher(sled, cipher)), dir)
+        (Arc::new(ProfileStore::with_cipher(sql, cipher)), dir)
     }
 
     fn run_openssl(args: &[&str], cwd: &std::path::Path) {
@@ -988,9 +988,9 @@ environments:
             data_dir: dir.path().to_path_buf(),
             ..Default::default()
         };
-        let sled = Arc::new(SledStore::new(&cfg).unwrap());
+        let sled = Arc::new(SqlStore::new(&cfg).unwrap());
         let cipher = Arc::new(Aes256GcmCipher::from_key_bytes([0x55u8; 32]));
-        let store = Arc::new(SledProfileStore::with_cipher(Arc::clone(&sled), cipher));
+        let store = Arc::new(ProfileStore::with_cipher(Arc::clone(&sled), cipher));
 
         let secret_plaintext = "sk_live_top_secret_987654";
         store

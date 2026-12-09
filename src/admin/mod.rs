@@ -1,5 +1,6 @@
 pub mod api;
 pub mod auth;
+pub mod cluster_api;
 pub mod metrics;
 pub mod server;
 pub mod testcases_api;

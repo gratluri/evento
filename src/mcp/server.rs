@@ -8,8 +8,7 @@ use crate::engine::compiler::{
 };
 use crate::engine::manager::RunManager;
 use crate::engine::state::{RunOperationalStats, RunState, StepResult};
-use crate::engine::storage::postgres_store::PostgresStore;
-use crate::engine::storage::sled_store::{RunListFilter, SledStore};
+use crate::engine::storage::{RunListFilter, SqlStore};
 use crate::metrics::summarize_results_with_meta;
 use crate::profiles::{
     AuthProfile, CompositeSecretResolver, ConnectionProfile, ProfileKind, ProfileRegistry,
@@ -128,6 +127,11 @@ fn tool_validate_tls_profile(
 ) -> Pin<Box<dyn Future<Output = CallToolResponse> + Send>> {
     dispatch_tool("validate_tls_profile", req)
 }
+fn tool_get_cluster_status(
+    req: CallToolRequest,
+) -> Pin<Box<dyn Future<Output = CallToolResponse> + Send>> {
+    dispatch_tool("get_cluster_status", req)
+}
 
 pub const DSL_SPEC: &str = include_str!("../../DSL_SPECIFICATION.md");
 
@@ -140,10 +144,9 @@ pub enum McpTransport {
 #[derive(Clone)]
 pub enum McpBackend {
     Embedded {
-        sled: Arc<SledStore>,
+        store: Arc<SqlStore>,
         profiles: Arc<SledProfileStore>,
         testcases: Arc<SledTestCaseStore>,
-        postgres: Arc<RwLock<Option<Arc<PostgresStore>>>>,
         limiter: Arc<RunLimiter>,
         prometheus: Option<Arc<PrometheusMetrics>>,
     },
@@ -242,6 +245,10 @@ impl McpBackend {
                     Err(e) => json!({ "error": e.to_string() }).to_string(),
                 }
             }
+            "get_cluster_status" => match self.get_cluster_status().await {
+                Ok(val) => val.to_string(),
+                Err(e) => json!({ "error": e.to_string() }).to_string(),
+            },
             "list_profiles" => {
                 let env = args.get("env").and_then(|v| v.as_str());
                 let kind = args.get("kind").and_then(|v| v.as_str());
@@ -480,9 +487,8 @@ impl McpBackend {
     ) -> Result<Value> {
         match self {
             McpBackend::Embedded {
-                sled,
+                store,
                 profiles,
-                postgres,
                 limiter,
                 prometheus,
                 ..
@@ -524,18 +530,17 @@ impl McpBackend {
                 let namespace = exec_plan.namespace.clone();
                 let storage_plan = scrub_plan_for_storage(&exec_plan, &resolved_vars.secret_values);
                 let plan_json = serde_json::to_string(&storage_plan)?;
-                sled.store_run(&run_id, &plan_json)?;
-                sled.store_run_yaml(&run_id, yaml_content)?;
-                sled.set_run_state(&run_id, &serde_json::to_string(&RunState::Submitted)?)?;
+                store.store_run(&run_id, &plan_json)?;
+                store.store_run_yaml(&run_id, yaml_content)?;
+                store.set_run_state(&run_id, &serde_json::to_string(&RunState::Submitted)?)?;
 
-                let pg_opt = postgres.read().await.clone();
-                let sled_clone = sled.clone();
+                let store_clone = store.clone();
                 let prom_opt = prometheus.clone();
                 let resolved_arc = Arc::new(resolved_vars);
 
                 if wait {
                     let _permit = permit;
-                    let mut manager = RunManager::with_postgres(exec_plan, sled_clone, pg_opt)
+                    let mut manager = RunManager::new(exec_plan, store_clone)
                         .with_profiles(profile_registry)
                         .with_resolved_variables(resolved_arc);
                     if let Some(prom) = prom_opt {
@@ -547,7 +552,7 @@ impl McpBackend {
                     let run_id_bg = run_id.clone();
                     tokio::spawn(async move {
                         let _permit = permit;
-                        let mut manager = RunManager::with_postgres(exec_plan, sled_clone, pg_opt)
+                        let mut manager = RunManager::new(exec_plan, store_clone)
                             .with_profiles(profile_registry)
                             .with_resolved_variables(resolved_arc);
                         if let Some(prom) = prom_opt {
@@ -627,8 +632,8 @@ impl McpBackend {
 
     async fn get_run_results(&self, run_id: &str) -> Result<Value> {
         match self {
-            McpBackend::Embedded { sled, .. } => {
-                let plan_str = sled
+            McpBackend::Embedded { store, .. } => {
+                let plan_str = store
                     .get_run(run_id)?
                     .ok_or_else(|| anyhow::anyhow!("Run '{}' not found", run_id))?;
                 let plan_val: Value = serde_json::from_str(&plan_str).unwrap_or(Value::Null);
@@ -638,21 +643,28 @@ impl McpBackend {
                     .unwrap_or("")
                     .to_string();
 
-                let state_str = sled
+                let state_str = store
                     .get_run_state(run_id)?
                     .unwrap_or_else(|| "\"Unknown\"".to_string());
                 let state_val: Value =
                     serde_json::from_str(&state_str).unwrap_or(Value::String(state_str));
 
-                let meta_opt: Option<RunOperationalStats> = sled
+                let meta_opt: Option<RunOperationalStats> = store
                     .get_run_meta(run_id)?
                     .and_then(|s| serde_json::from_str(&s).ok());
-                let raw_results = sled.get_run_results(run_id)?;
+                let raw_results = store.get_run_results(run_id)?;
                 let parsed: Vec<StepResult> = raw_results
                     .iter()
                     .filter_map(|r| serde_json::from_str(r).ok())
                     .collect();
-                let summary = summarize_results_with_meta(&parsed, meta_opt.as_ref());
+                let summary: crate::metrics::RunSummary = if let Ok(Some(raw_summary)) =
+                    store.get_run_summary(run_id)
+                    && let Ok(parsed_summary) = serde_json::from_str(&raw_summary)
+                {
+                    parsed_summary
+                } else {
+                    summarize_results_with_meta(&parsed, meta_opt.as_ref())
+                };
 
                 Ok(json!({
                     "run_id": run_id,
@@ -714,9 +726,9 @@ impl McpBackend {
             || filter.env.is_some();
 
         match self {
-            McpBackend::Embedded { sled, .. } => {
+            McpBackend::Embedded { store, .. } => {
                 if has_filter {
-                    let page = sled.list_runs_paginated(filter)?;
+                    let page = store.list_runs_paginated(filter)?;
                     return Ok(json!({
                         "runs": page.items,
                         "items": page.items,
@@ -726,10 +738,10 @@ impl McpBackend {
                     }));
                 }
 
-                let run_ids = sled.list_runs()?;
+                let run_ids = store.list_runs()?;
                 let mut entries = Vec::with_capacity(run_ids.len());
                 for id in run_ids {
-                    let namespace = sled
+                    let namespace = store
                         .get_run(&id)?
                         .and_then(|s| serde_json::from_str::<Value>(&s).ok())
                         .and_then(|v| {
@@ -738,7 +750,7 @@ impl McpBackend {
                                 .map(str::to_string)
                         })
                         .unwrap_or_default();
-                    let state = sled
+                    let state = store
                         .get_run_state(&id)?
                         .and_then(|s| serde_json::from_str::<Value>(&s).ok())
                         .unwrap_or(Value::String("Unknown".to_string()));
@@ -820,11 +832,11 @@ impl McpBackend {
 
     async fn cancel_run(&self, run_id: &str) -> Result<Value> {
         match self {
-            McpBackend::Embedded { sled, .. } => {
-                if sled.get_run(run_id)?.is_none() {
+            McpBackend::Embedded { store, .. } => {
+                if store.get_run(run_id)?.is_none() {
                     anyhow::bail!("Run '{}' not found", run_id);
                 }
-                sled.set_run_state(run_id, &serde_json::to_string(&RunState::Cancelled)?)?;
+                store.set_run_state(run_id, &serde_json::to_string(&RunState::Cancelled)?)?;
                 Ok(json!({
                     "run_id": run_id,
                     "status": "Cancelled"
@@ -842,6 +854,28 @@ impl McpBackend {
                     anyhow::bail!("Failed to cancel run ({}): {}", status, body);
                 }
                 Ok(resp.json().await?)
+            }
+        }
+    }
+
+    async fn get_cluster_status(&self) -> Result<Value> {
+        match self {
+            McpBackend::Embedded { store, .. } => {
+                let topo =
+                    crate::cluster::topology::build_cluster_topology(store, chrono::Utc::now())
+                        .await?;
+                Ok(serde_json::to_value(topo)?)
+            }
+            McpBackend::Remote { server_url, client } => {
+                let base = server_url.trim_end_matches('/');
+                let val = client
+                    .get(format!("{base}/api/v1/cluster/topology"))
+                    .send()
+                    .await?
+                    .error_for_status()?
+                    .json()
+                    .await?;
+                Ok(val)
             }
         }
     }
@@ -2092,6 +2126,19 @@ impl McpServer {
             annotations: None,
         };
 
+        let get_cluster_status_tool = Tool {
+            name: "get_cluster_status".to_string(),
+            description: Some(
+                "Return live Manager and Worker cluster topology, availability states, VU headroom, and active shard leases."
+                    .to_string(),
+            ),
+            input_schema: json!({
+                "type": "object",
+                "properties": {}
+            }),
+            annotations: None,
+        };
+
         *backend_slot().write().await = Some(self.backend.clone());
 
         let mut builder = Server::builder(
@@ -2111,7 +2158,8 @@ impl McpServer {
         .register_tool(run_test_tool, tool_run_test)
         .register_tool(get_run_results_tool, tool_get_run_results)
         .register_tool(list_runs_tool, tool_list_runs)
-        .register_tool(cancel_run_tool, tool_cancel_run);
+        .register_tool(cancel_run_tool, tool_cancel_run)
+        .register_tool(get_cluster_status_tool, tool_get_cluster_status);
         for (tool, handler) in profile_and_variable_tool_registrations() {
             builder = builder.register_tool(tool, handler);
         }

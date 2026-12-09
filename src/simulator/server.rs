@@ -1,12 +1,12 @@
 use crate::engine::state::ExecutionPlan;
-use crate::engine::storage::sled_store::SledStore;
+use crate::engine::storage::sql_store::SqlStore;
 use actix_web::{App, HttpRequest, HttpResponse, HttpServer, Responder, web};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::sleep;
 use tracing::info;
 
-pub async fn run_simulator(port: u16, store: Arc<SledStore>) -> std::io::Result<()> {
+pub async fn run_simulator(port: u16, store: Arc<SqlStore>) -> std::io::Result<()> {
     info!("Starting Target Service Simulator on port {}", port);
 
     let app_state = web::Data::new(store);
@@ -24,7 +24,7 @@ pub async fn run_simulator(port: u16, store: Arc<SledStore>) -> std::io::Result<
 
 async fn handle_mock_request(
     req: HttpRequest,
-    store: web::Data<Arc<SledStore>>,
+    store: web::Data<Arc<SqlStore>>,
     _body: web::Bytes,
 ) -> impl Responder {
     let path = req.path().to_string();

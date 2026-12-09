@@ -1,0 +1,1013 @@
+#![allow(clippy::result_large_err)]
+
+use crate::admin::metrics::PrometheusMetrics;
+use crate::cluster::coordinator::ClusterCoordinator;
+use crate::cluster::placement::{compute_effective_available_vus, compute_headroom_factor};
+use crate::cluster::proto::{
+    ClaimShardRequest, ClaimShardResponse, ClusterService, CompleteShardRequest,
+    CompleteShardResponse, DeregisterWorkerRequest, DeregisterWorkerResponse,
+    HeartbeatAndReportRequest, HeartbeatAndReportResponse, MetricBucketProto,
+    RegisterWorkerRequest, RegisterWorkerResponse, ShardArtifact, ShardCommand, StepTraceProto,
+    verify_worker_token,
+};
+use crate::cluster::{
+    HEARTBEAT_INTERVAL_SECS, SHARD_LEASE_TIMEOUT_SECS, SOFT_AFFINITY_RECLAIM_SECS,
+    WORKER_OVERLOAD_THRESHOLD_PCT,
+};
+use crate::engine::compiler::scrub_plan_for_storage;
+use crate::engine::context::{VuContext, scrub_secret_substrings};
+use crate::engine::state::{
+    ExecutionPlan, ResourceUsageStats, RunOperationalStats, RunState, StepResult, StepStatus,
+    VuStats,
+};
+use crate::engine::storage::{
+    ArtifactStore, ControlPlaneStore, MAX_ARTIFACT_UNCOMPRESSED_BYTES, MetricBucketRecord,
+    MetricsStore, SqlStore, StepTraceRecord, WorkerRecord,
+};
+use crate::metrics::{
+    FailureDetail, MAX_STORED_TRACES_PER_RUN, StepTelemetryCollector, evaluate_business_rules,
+};
+use crate::profiles::{
+    CompositeSecretResolver, ProfileRegistry, ProfilesFile, ResolvedVariables, SledProfileStore,
+};
+use anyhow::{Context, Result, bail};
+use async_trait::async_trait;
+use chrono::{DateTime, Duration as ChronoDuration, TimeZone, Utc};
+use flate2::Compression;
+use flate2::write::GzEncoder;
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::io::Write;
+use std::sync::Arc;
+use tokio::net::TcpListener;
+use tokio_stream::wrappers::TcpListenerStream;
+use tokio_util::sync::CancellationToken;
+use tonic::{Request, Response, Status};
+use tracing::{info, warn};
+
+/// Run-scoped decrypted profile bundle & resolved variables shipped to a Worker claiming a shard.
+///
+/// Never includes `DATABASE_URL` or `EVENTO_MASTER_KEY`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunScopedBundle {
+    pub profiles: ProfilesFile,
+    pub resolved_variables: ResolvedVariables,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct ShardMetaArtifact {
+    #[serde(default)]
+    vu_stats: Vec<VuStats>,
+    #[serde(default)]
+    resources: ResourceUsageStats,
+    #[serde(default)]
+    step_traces_truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hard_error_message: Option<String>,
+}
+
+/// Validates and uploads CSV/JSON `data_sources` (<= 25 MiB each), persists plan/YAML/meta, and queues the run FIFO.
+pub async fn enqueue_distributed_run(
+    store: &SqlStore,
+    exec_plan: &ExecutionPlan,
+    resolved_vars: &ResolvedVariables,
+    raw_yaml: &str,
+    now: DateTime<Utc>,
+) -> Result<()> {
+    let run_id = &exec_plan.run_id;
+
+    // Persist any local file-backed CSV/JSON data sources as compressed artifacts before enqueueing.
+    if !exec_plan.data_sources.is_empty() {
+        let env_ctx = VuContext::new("artifact-uploader".to_string(), 0);
+        for ds in &exec_plan.data_sources {
+            let Some(src_kind) = ds.source.as_deref() else {
+                continue;
+            };
+            let kind_lower = src_kind.trim().to_ascii_lowercase();
+            if kind_lower != "csv" && kind_lower != "json" {
+                continue;
+            }
+            let name = ds.name.trim();
+            let raw_path = ds.path.as_deref().unwrap_or("");
+            let after_globals = resolved_vars
+                .interpolate_str(raw_path, exec_plan.config.strict_variables)
+                .with_context(|| {
+                    format!(
+                        "Unresolved global variable in data_sources.{}.path ({raw_path})",
+                        name
+                    )
+                })?;
+            let path = if exec_plan.config.strict_variables {
+                env_ctx.try_interpolate(&after_globals).with_context(|| {
+                    format!(
+                        "Unresolved variable in data_sources.{}.path ({raw_path})",
+                        name
+                    )
+                })?
+            } else {
+                env_ctx.interpolate(&after_globals)
+            };
+            let bytes = std::fs::read(&path).with_context(|| {
+                format!("Failed to read {kind_lower} data_source '{name}' at '{path}'")
+            })?;
+            if bytes.len() > MAX_ARTIFACT_UNCOMPRESSED_BYTES {
+                bail!(
+                    "Data source '{}' exceeds maximum artifact size of {} bytes (got {} bytes)",
+                    name,
+                    MAX_ARTIFACT_UNCOMPRESSED_BYTES,
+                    bytes.len()
+                );
+            }
+            let content_type = if kind_lower == "csv" {
+                "text/csv"
+            } else {
+                "application/json"
+            };
+            store
+                .put_run_artifact(run_id, &format!("ds:{name}"), content_type, &bytes)
+                .await?;
+        }
+    }
+
+    let storage_plan = scrub_plan_for_storage(exec_plan, &resolved_vars.secret_values);
+    let plan_json = serde_json::to_string(&storage_plan)?;
+    store.store_run_async(run_id, &plan_json).await?;
+    store.store_run_yaml(run_id, raw_yaml)?;
+
+    let initial_vu_stats = (0..exec_plan.config.virtual_users)
+        .map(|vu_id| VuStats {
+            vu_id,
+            state: "Pending".to_string(),
+            started_at: now,
+            completed_at: None,
+            elapsed_ms: 0,
+            steps_passed: 0,
+            steps_failed: 0,
+            avg_latency_ms: 0.0,
+        })
+        .collect();
+    let initial_meta = RunOperationalStats {
+        started_at: now,
+        completed_at: None,
+        elapsed_ms: 0,
+        resources: ResourceUsageStats::default(),
+        vu_stats: initial_vu_stats,
+        business_rules: Vec::new(),
+        replayed_from_run_id: exec_plan.metadata.replayed_from_run_id.clone(),
+        resolved_global_variables: resolved_vars.non_secret_snapshot.clone(),
+        secret_variable_names: resolved_vars.secret_names.clone(),
+        step_traces_truncated: false,
+    };
+    if let Ok(meta_json) = serde_json::to_string(&initial_meta) {
+        let _ = store.set_run_meta(run_id, &meta_json);
+    }
+
+    store.enqueue_run_with_state(run_id, now).await?;
+    Ok(())
+}
+
+/// Manager-side gRPC `ClusterService` implementation backing remote and embedded workers.
+#[derive(Clone)]
+pub struct ManagerGrpcService {
+    pub store: Arc<SqlStore>,
+    pub profiles: Arc<SledProfileStore>,
+    pub coordinator: ClusterCoordinator,
+    pub worker_token: Option<String>,
+    pub prometheus: Option<Arc<PrometheusMetrics>>,
+    pub max_stored_traces: usize,
+}
+
+impl ManagerGrpcService {
+    #[must_use]
+    pub fn new(
+        store: Arc<SqlStore>,
+        profiles: Arc<SledProfileStore>,
+        coordinator: ClusterCoordinator,
+        worker_token: Option<String>,
+        prometheus: Option<Arc<PrometheusMetrics>>,
+    ) -> Self {
+        let max_stored_traces = std::env::var("EVENTO_MAX_STORED_TRACES_PER_RUN")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .unwrap_or(MAX_STORED_TRACES_PER_RUN);
+        Self {
+            store,
+            profiles,
+            coordinator,
+            worker_token: worker_token
+                .map(|t| t.trim().to_string())
+                .filter(|t| !t.is_empty()),
+            prometheus,
+            max_stored_traces,
+        }
+    }
+
+    fn auth<T>(&self, req: &Request<T>) -> Result<(), Status> {
+        verify_worker_token(req.metadata(), self.worker_token.as_deref())
+    }
+
+    async fn persist_telemetry_batch(
+        &self,
+        buckets: &[MetricBucketProto],
+        traces: &[StepTraceProto],
+    ) -> Result<(), Status> {
+        for b in buckets {
+            let bucket_start = Utc
+                .timestamp_millis_opt(b.bucket_start_ms)
+                .single()
+                .unwrap_or_else(Utc::now);
+            let rec = MetricBucketRecord {
+                run_id: b.run_id.clone(),
+                shard_id: b.shard_id.clone(),
+                worker_id: b.worker_id.clone(),
+                bucket_start,
+                step_name: b.step_name.clone(),
+                protocol: b.protocol.clone(),
+                passed_count: b.passed_count,
+                failed_count: b.failed_count,
+                unrecovered_failures: b.unrecovered_failures,
+                min_latency_ms: b.min_latency_ms,
+                max_latency_ms: b.max_latency_ms,
+                sum_latency_ms: b.sum_latency_ms,
+                histogram_bytes: b.histogram_v2_deflate.clone(),
+                custom_metrics_json: b.custom_metrics_json.clone(),
+                vu_stats_json: "[]".to_string(),
+            };
+            self.store
+                .insert_metric_bucket(&rec)
+                .await
+                .map_err(|e| Status::internal(format!("failed to persist metric bucket: {e}")))?;
+        }
+
+        if !traces.is_empty() {
+            // Enforce server-side cap across shards per run_id cleanly.
+            let mut counts: std::collections::HashMap<String, usize> =
+                std::collections::HashMap::new();
+            for t in traces {
+                let existing = match counts.get(&t.run_id) {
+                    Some(&c) => c,
+                    None => {
+                        let c = self
+                            .store
+                            .list_step_traces(&t.run_id)
+                            .await
+                            .map(|v| v.len())
+                            .unwrap_or(0);
+                        counts.insert(t.run_id.clone(), c);
+                        c
+                    }
+                };
+                if existing >= self.max_stored_traces {
+                    continue;
+                }
+                let executed_at = Utc
+                    .timestamp_millis_opt(t.executed_at_ms)
+                    .single()
+                    .unwrap_or_else(Utc::now);
+                let rec = StepTraceRecord {
+                    run_id: t.run_id.clone(),
+                    trace_key: t.trace_key.clone(),
+                    vu_id: t.vu_id,
+                    iteration: t.iteration,
+                    task_id: t.task_id.clone(),
+                    step_name: t.step_name.clone(),
+                    retry_attempt: t.retry_attempt,
+                    status: t.status.clone(),
+                    latency_ms: t.latency_ms,
+                    executed_at,
+                    result_json: t.result_json.clone(),
+                };
+                self.store
+                    .insert_step_trace(&rec)
+                    .await
+                    .map_err(|e| Status::internal(format!("failed to persist step trace: {e}")))?;
+                if let Some(c) = counts.get_mut(&t.run_id) {
+                    *c += 1;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn try_finalize_run(&self, run_id: &str, now: DateTime<Utc>) -> Result<bool, Status> {
+        let shards =
+            self.store.list_run_shards(run_id).await.map_err(|e| {
+                Status::internal(format!("failed to list shards for {run_id}: {e}"))
+            })?;
+        if shards.is_empty()
+            || !shards
+                .iter()
+                .all(|s| matches!(s.status.as_str(), "Completed" | "Failed" | "Cancelled"))
+        {
+            return Ok(false);
+        }
+
+        let lease_key = format!("finalize:{run_id}");
+        let acquired = self
+            .store
+            .try_acquire_lease(&lease_key, &self.coordinator.manager_id, 30, now)
+            .await
+            .map_err(|e| Status::internal(format!("finalize lease check failed: {e}")))?;
+        if !acquired {
+            return Ok(false);
+        }
+
+        // Do not overwrite an already-terminal run state unless it is still Pending/Running/Queued/Submitted.
+        let existing_state = self
+            .store
+            .get_run_state_async(run_id)
+            .await
+            .map_err(|e| Status::internal(format!("failed to read run state: {e}")))?
+            .and_then(|raw| serde_json::from_str::<RunState>(&raw).ok());
+        let is_already_cancelled = matches!(existing_state, Some(RunState::Cancelled));
+        if matches!(
+            existing_state,
+            Some(RunState::Completed | RunState::Failed(_))
+        ) {
+            return Ok(true);
+        }
+
+        let Some(plan_json) = self
+            .store
+            .get_run_async(run_id)
+            .await
+            .map_err(|e| Status::internal(format!("failed to load run plan: {e}")))?
+        else {
+            return Err(Status::not_found(format!("run '{run_id}' plan not found")));
+        };
+        let plan: ExecutionPlan = serde_json::from_str(&plan_json)
+            .map_err(|e| Status::internal(format!("corrupt plan JSON: {e}")))?;
+
+        let existing_meta: Option<RunOperationalStats> = self
+            .store
+            .get_run_meta(run_id)
+            .ok()
+            .flatten()
+            .and_then(|s| serde_json::from_str(&s).ok());
+        let run_started_at = existing_meta.as_ref().map_or(now, |m| m.started_at);
+        let run_elapsed_ms =
+            u64::try_from((now - run_started_at).num_milliseconds().max(0)).unwrap_or(0);
+
+        let buckets = self
+            .store
+            .list_metric_buckets(run_id)
+            .await
+            .map_err(|e| Status::internal(format!("failed to list metric buckets: {e}")))?;
+        let collector = StepTelemetryCollector::new(&plan.config.trace_mode)
+            .with_max_stored_traces(self.max_stored_traces);
+        for b in &buckets {
+            let sb = b
+                .to_serialized_bucket()
+                .map_err(|e| Status::internal(format!("invalid metric bucket payload: {e}")))?;
+            collector
+                .merge_serialized_bucket(&sb)
+                .map_err(|e| Status::internal(format!("failed merging metric bucket: {e}")))?;
+        }
+
+        let artifacts = self
+            .store
+            .list_run_artifacts(run_id)
+            .await
+            .map_err(|e| Status::internal(format!("failed to load shard artifacts: {e}")))?;
+        let mut merged_vu_stats = Vec::new();
+        let mut step_traces_truncated = false;
+        let mut shard_hard_errors = Vec::new();
+        let mut shard_fatal_errors = Vec::new();
+        let mut agg_res = ResourceUsageStats::default();
+        let mut peak_cpu_max = 0.0f64;
+        let mut peak_rss_max = 0.0f64;
+        let mut avg_cpu_weighted = 0.0f64;
+        let mut avg_rss_weighted = 0.0f64;
+        let mut total_samples = 0usize;
+
+        for art in artifacts {
+            if !art.artifact_name.starts_with("shard_meta:") {
+                continue;
+            }
+            if let Ok(meta) = serde_json::from_slice::<ShardMetaArtifact>(&art.bytes) {
+                merged_vu_stats.extend(meta.vu_stats);
+                step_traces_truncated |= meta.step_traces_truncated;
+                if let Some(h) = meta.hard_error_message
+                    && !h.trim().is_empty()
+                {
+                    shard_hard_errors.push(h);
+                }
+                if meta.resources.samples > 0 {
+                    total_samples += meta.resources.samples;
+                    avg_cpu_weighted +=
+                        meta.resources.avg_cpu_pct * (meta.resources.samples as f64);
+                    avg_rss_weighted += meta.resources.avg_rss_mb * (meta.resources.samples as f64);
+                }
+                peak_cpu_max = peak_cpu_max.max(meta.resources.peak_cpu_pct);
+                peak_rss_max = peak_rss_max.max(meta.resources.peak_rss_mb);
+                agg_res.net_rx_bytes = agg_res
+                    .net_rx_bytes
+                    .saturating_add(meta.resources.net_rx_bytes);
+                agg_res.net_tx_bytes = agg_res
+                    .net_tx_bytes
+                    .saturating_add(meta.resources.net_tx_bytes);
+            }
+        }
+        if total_samples > 0 {
+            agg_res.avg_cpu_pct = avg_cpu_weighted / (total_samples as f64);
+            agg_res.avg_rss_mb = avg_rss_weighted / (total_samples as f64);
+            agg_res.peak_cpu_pct = peak_cpu_max;
+            agg_res.peak_rss_mb = peak_rss_max;
+            agg_res.samples = total_samples;
+        }
+        merged_vu_stats.sort_by_key(|v| v.vu_id);
+
+        for s in &shards {
+            if s.status == "Failed" {
+                let msg = s
+                    .error_message
+                    .clone()
+                    .filter(|m| !m.trim().is_empty())
+                    .unwrap_or_else(|| format!("Shard {} failed", s.shard_id));
+                shard_fatal_errors.push(msg);
+            }
+        }
+
+        let traces = self
+            .store
+            .list_step_traces(run_id)
+            .await
+            .map_err(|e| Status::internal(format!("failed to read step traces: {e}")))?;
+        if traces.len() >= self.max_stored_traces {
+            step_traces_truncated = true;
+        }
+        let mut trace_failures = Vec::new();
+        for tr in &traces {
+            if let Ok(sr) = serde_json::from_str::<StepResult>(&tr.result_json)
+                && let StepStatus::Failed(reason) = sr.status
+            {
+                trace_failures.push(FailureDetail {
+                    step_name: sr.step_name,
+                    task_id: sr.task_id,
+                    vu_id: sr.vu_id,
+                    retry_attempt: sr.retry_attempt,
+                    reason,
+                    context_before: sr.context_before,
+                    context_after: sr.context_after,
+                });
+            }
+        }
+
+        let interim_meta = RunOperationalStats {
+            started_at: run_started_at,
+            completed_at: Some(now),
+            elapsed_ms: run_elapsed_ms,
+            resources: agg_res,
+            vu_stats: merged_vu_stats,
+            business_rules: Vec::new(),
+            replayed_from_run_id: plan.metadata.replayed_from_run_id.clone(),
+            resolved_global_variables: existing_meta
+                .as_ref()
+                .map(|m| m.resolved_global_variables.clone())
+                .unwrap_or_default(),
+            secret_variable_names: existing_meta
+                .as_ref()
+                .map(|m| m.secret_variable_names.clone())
+                .unwrap_or_default(),
+            step_traces_truncated,
+        };
+
+        let any_cancelled = is_already_cancelled || shards.iter().any(|s| s.status == "Cancelled");
+        let summary_for_rules = collector.to_run_summary(Some(&interim_meta));
+        let business_rules = if !any_cancelled
+            && let Some(rules) = plan
+                .validation
+                .as_ref()
+                .and_then(|v| v.business_rules.as_ref())
+        {
+            evaluate_business_rules(rules, &summary_for_rules)
+        } else {
+            Vec::new()
+        };
+
+        let failed_rule_msgs: Vec<String> = business_rules
+            .iter()
+            .filter(|r| !r.passed)
+            .map(|r| {
+                if let Some(err) = &r.error {
+                    format!("Business rule '{}' failed: {}", r.name, err)
+                } else {
+                    format!(
+                        "Business rule '{}' failed: actual={} {} threshold={}",
+                        r.name,
+                        r.actual_value
+                            .map_or_else(|| "none".to_string(), |v| format!("{v:.4}")),
+                        r.operator.as_deref().unwrap_or("bool"),
+                        r.threshold
+                            .map_or_else(|| "true".to_string(), |t| format!("{t:.4}"))
+                    )
+                }
+            })
+            .collect();
+
+        let sla_gates_duration =
+            plan.config.run_duration_ms.is_some() && !business_rules.is_empty();
+        let mut combined_errors = if sla_gates_duration {
+            shard_hard_errors
+        } else {
+            shard_fatal_errors
+        };
+        combined_errors.extend(failed_rule_msgs);
+
+        let final_state = if !combined_errors.is_empty() && !is_already_cancelled {
+            let scrubbed = scrub_secret_substrings(&combined_errors.join("; "), &[]);
+            RunState::Failed(scrubbed)
+        } else if any_cancelled {
+            RunState::Cancelled
+        } else {
+            RunState::Completed
+        };
+
+        let state_label = match &final_state {
+            RunState::Completed => "completed",
+            RunState::Cancelled => "cancelled",
+            _ => "failed",
+        };
+        let state_json = serde_json::to_string(&final_state)
+            .map_err(|e| Status::internal(format!("state serialization error: {e}")))?;
+        self.store
+            .set_run_state_async(run_id, &state_json)
+            .await
+            .map_err(|e| Status::internal(format!("failed to persist final run state: {e}")))?;
+
+        let final_meta = RunOperationalStats {
+            business_rules,
+            ..interim_meta
+        };
+        if let Ok(meta_json) = serde_json::to_string(&final_meta) {
+            let _ = self.store.set_run_meta(run_id, &meta_json);
+        }
+        let mut final_summary = collector.to_run_summary(Some(&final_meta));
+        if final_summary.failures.is_empty() && !trace_failures.is_empty() {
+            final_summary.failures = trace_failures;
+        }
+        final_summary.step_traces_truncated |= step_traces_truncated;
+        if let Ok(summary_json) = serde_json::to_string(&final_summary) {
+            let _ = self.store.set_run_summary(run_id, &summary_json);
+        }
+        if let Some(prom) = &self.prometheus {
+            prom.record_run(state_label, &plan.namespace, &plan.config.env);
+        }
+
+        info!(
+            run_id = %run_id,
+            manager_id = %self.coordinator.manager_id,
+            status = state_label,
+            shards = shards.len(),
+            "finalized distributed run across worker shards"
+        );
+        Ok(true)
+    }
+}
+
+#[async_trait]
+impl ClusterService for ManagerGrpcService {
+    async fn register_worker(
+        &self,
+        request: Request<RegisterWorkerRequest>,
+    ) -> Result<Response<RegisterWorkerResponse>, Status> {
+        self.auth(&request)?;
+        let req = request.into_inner();
+        let worker_id = req.worker_id.trim().to_string();
+        if worker_id.is_empty() {
+            return Err(Status::invalid_argument("worker_id must not be empty"));
+        }
+        if req.max_vus == 0 {
+            return Err(Status::invalid_argument("max_vus must be >= 1"));
+        }
+
+        let safe_cpu = sanitize_pct(req.cpu_pct);
+        let safe_mem_used = req.mem_used_mb.max(0.0);
+        let safe_mem_total = req.mem_total_mb.max(0.0);
+        let mem_pct = if safe_mem_total > 0.0 && safe_mem_used.is_finite() {
+            sanitize_pct((safe_mem_used / safe_mem_total) * 100.0)
+        } else {
+            0.0
+        };
+        let accepting_work =
+            safe_cpu < WORKER_OVERLOAD_THRESHOLD_PCT && mem_pct < WORKER_OVERLOAD_THRESHOLD_PCT;
+        let effective_available_vus =
+            compute_effective_available_vus(req.max_vus, safe_cpu, mem_pct, accepting_work);
+        let now = Utc::now();
+        let existing_started = self
+            .store
+            .list_workers()
+            .await
+            .ok()
+            .and_then(|ws| ws.into_iter().find(|w| w.worker_id == worker_id))
+            .map_or(now, |w| w.started_at);
+
+        let record = WorkerRecord {
+            worker_id,
+            manager_id: self.coordinator.manager_id.clone(),
+            hostname: if req.hostname.trim().is_empty() {
+                "unknown".to_string()
+            } else {
+                req.hostname
+            },
+            kind: if req.kind.trim().is_empty() {
+                "remote".to_string()
+            } else {
+                req.kind
+            },
+            version: if req.version.trim().is_empty() {
+                env!("CARGO_PKG_VERSION").to_string()
+            } else {
+                req.version
+            },
+            status: "Online".to_string(),
+            max_vus: req.max_vus,
+            active_vus: 0,
+            available_vus: req.max_vus,
+            effective_available_vus,
+            active_shards: 0,
+            cpu_pct: safe_cpu,
+            mem_used_mb: safe_mem_used,
+            mem_total_mb: safe_mem_total,
+            mem_pct,
+            accepting_work,
+            tags_json: if req.tags_json.trim().is_empty() {
+                "{}".to_string()
+            } else {
+                req.tags_json
+            },
+            started_at: existing_started,
+            last_heartbeat_at: now,
+        };
+        self.store
+            .upsert_worker(&record)
+            .await
+            .map_err(|e| Status::internal(format!("failed to register worker: {e}")))?;
+
+        Ok(Response::new(RegisterWorkerResponse {
+            manager_id: self.coordinator.manager_id.clone(),
+            heartbeat_interval_ms: HEARTBEAT_INTERVAL_SECS * 1000,
+            lease_timeout_ms: u64::try_from(SHARD_LEASE_TIMEOUT_SECS * 1000).unwrap_or(30_000),
+        }))
+    }
+
+    async fn claim_shard(
+        &self,
+        request: Request<ClaimShardRequest>,
+    ) -> Result<Response<ClaimShardResponse>, Status> {
+        self.auth(&request)?;
+        let req = request.into_inner();
+        let worker_id = req.worker_id.trim();
+        if worker_id.is_empty() {
+            return Err(Status::invalid_argument("worker_id must not be empty"));
+        }
+
+        if !req.accepting_work
+            || req.available_vus == 0
+            || !req.cpu_pct.is_finite()
+            || !req.mem_pct.is_finite()
+            || req.cpu_pct >= WORKER_OVERLOAD_THRESHOLD_PCT
+            || req.mem_pct >= WORKER_OVERLOAD_THRESHOLD_PCT
+            || compute_headroom_factor(req.cpu_pct, req.mem_pct) <= 0.0
+        {
+            return Ok(Response::new(ClaimShardResponse {
+                has_shard: false,
+                ..Default::default()
+            }));
+        }
+
+        let now = Utc::now();
+        let lease_expires_at = now + ChronoDuration::seconds(SHARD_LEASE_TIMEOUT_SECS);
+        let soft_affinity_cutoff = now - ChronoDuration::seconds(SOFT_AFFINITY_RECLAIM_SECS);
+        let Some(shard) = self
+            .store
+            .claim_next_shard(
+                worker_id,
+                &self.coordinator.manager_id,
+                req.available_vus,
+                lease_expires_at,
+                soft_affinity_cutoff,
+                now,
+            )
+            .await
+            .map_err(|e| Status::internal(format!("claim_next_shard failed: {e}")))?
+        else {
+            return Ok(Response::new(ClaimShardResponse {
+                has_shard: false,
+                ..Default::default()
+            }));
+        };
+
+        let Some(plan_json) = self
+            .store
+            .get_run_async(&shard.run_id)
+            .await
+            .map_err(|e| Status::internal(format!("failed to load run plan: {e}")))?
+        else {
+            return Err(Status::not_found(format!(
+                "plan for run '{}' not found",
+                shard.run_id
+            )));
+        };
+        let plan: ExecutionPlan = serde_json::from_str(&plan_json)
+            .map_err(|e| Status::internal(format!("corrupt plan JSON: {e}")))?;
+
+        let exported_profiles = self
+            .profiles
+            .export_env_profiles_file(&plan.config.env)
+            .map_err(|e| Status::internal(format!("failed exporting env profiles: {e}")))?;
+        let registry = ProfileRegistry::new(Some(Arc::clone(&self.profiles)), None);
+        let secret_resolver = CompositeSecretResolver::with_defaults();
+        let resolved_variables = registry
+            .resolve_variables(&plan.config.env, Some(&plan.namespace), &secret_resolver)
+            .await
+            .map_err(|e| Status::internal(format!("failed resolving run variables: {e}")))?;
+        let bundle = RunScopedBundle {
+            profiles: exported_profiles,
+            resolved_variables,
+        };
+        let scoped_bundle_json = serde_json::to_string(&bundle)
+            .map_err(|e| Status::internal(format!("failed serializing scoped bundle: {e}")))?;
+
+        let raw_artifacts = self
+            .store
+            .list_run_artifacts(&shard.run_id)
+            .await
+            .map_err(|e| Status::internal(format!("failed loading run artifacts: {e}")))?;
+        let mut artifacts = Vec::new();
+        for art in raw_artifacts {
+            if !art.artifact_name.starts_with("ds:") {
+                continue;
+            }
+            let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+            enc.write_all(&art.bytes)
+                .map_err(|e| Status::internal(format!("artifact compression error: {e}")))?;
+            let compressed = enc.finish().map_err(|e| {
+                Status::internal(format!("artifact compression finalize error: {e}"))
+            })?;
+            artifacts.push(ShardArtifact {
+                artifact_name: art.artifact_name,
+                content_type: art.content_type,
+                compressed_bytes: compressed,
+                uncompressed_size: u64::try_from(art.uncompressed_size).unwrap_or(0),
+            });
+        }
+
+        let run_start_epoch_ms = self
+            .store
+            .get_run_meta(&shard.run_id)
+            .ok()
+            .flatten()
+            .and_then(|s| serde_json::from_str::<RunOperationalStats>(&s).ok())
+            .map_or_else(
+                || now.timestamp_millis(),
+                |m| m.started_at.timestamp_millis(),
+            );
+
+        Ok(Response::new(ClaimShardResponse {
+            has_shard: true,
+            shard_id: shard.shard_id,
+            run_id: shard.run_id,
+            shard_index: shard.shard_index,
+            total_shards: shard.total_shards,
+            vu_start: shard.vu_start,
+            vu_end: shard.vu_end,
+            total_vus: plan.config.virtual_users,
+            run_start_epoch_ms,
+            plan_json,
+            scoped_bundle_json,
+            artifacts,
+            max_stored_traces: u32::try_from(self.max_stored_traces).unwrap_or(u32::MAX),
+        }))
+    }
+
+    async fn heartbeat_and_report(
+        &self,
+        request: Request<HeartbeatAndReportRequest>,
+    ) -> Result<Response<HeartbeatAndReportResponse>, Status> {
+        self.auth(&request)?;
+        let req = request.into_inner();
+        let worker_id = req.worker_id.trim().to_string();
+        if worker_id.is_empty() {
+            return Err(Status::invalid_argument("worker_id must not be empty"));
+        }
+        let now = Utc::now();
+
+        let existing = self
+            .store
+            .list_workers()
+            .await
+            .ok()
+            .and_then(|ws| ws.into_iter().find(|w| w.worker_id == worker_id));
+        let max_vus = existing.as_ref().map_or_else(
+            || req.active_vus.saturating_add(req.available_vus).max(1),
+            |w| w.max_vus,
+        );
+        let safe_cpu = sanitize_pct(req.cpu_pct);
+        let safe_mem_pct = sanitize_pct(req.mem_pct);
+        let eff_vus = compute_effective_available_vus(
+            req.available_vus,
+            safe_cpu,
+            safe_mem_pct,
+            req.accepting_work,
+        );
+        let status = if !req.accepting_work
+            || req.available_vus == 0
+            || safe_cpu >= WORKER_OVERLOAD_THRESHOLD_PCT
+            || safe_mem_pct >= WORKER_OVERLOAD_THRESHOLD_PCT
+        {
+            "Saturated".to_string()
+        } else {
+            "Online".to_string()
+        };
+
+        let record = WorkerRecord {
+            worker_id: worker_id.clone(),
+            manager_id: self.coordinator.manager_id.clone(),
+            hostname: existing
+                .as_ref()
+                .map_or_else(|| "unknown".to_string(), |w| w.hostname.clone()),
+            kind: existing
+                .as_ref()
+                .map_or_else(|| "remote".to_string(), |w| w.kind.clone()),
+            version: existing.as_ref().map_or_else(
+                || env!("CARGO_PKG_VERSION").to_string(),
+                |w| w.version.clone(),
+            ),
+            status,
+            max_vus,
+            active_vus: req.active_vus,
+            available_vus: req.available_vus,
+            effective_available_vus: eff_vus,
+            active_shards: req.active_shards,
+            cpu_pct: safe_cpu,
+            mem_used_mb: req.mem_used_mb.max(0.0),
+            mem_total_mb: req.mem_total_mb.max(0.0),
+            mem_pct: safe_mem_pct,
+            accepting_work: req.accepting_work,
+            tags_json: existing
+                .as_ref()
+                .map_or_else(|| "{}".to_string(), |w| w.tags_json.clone()),
+            started_at: existing.as_ref().map_or(now, |w| w.started_at),
+            last_heartbeat_at: now,
+        };
+        self.store
+            .upsert_worker(&record)
+            .await
+            .map_err(|e| Status::internal(format!("failed to update worker heartbeat: {e}")))?;
+
+        self.persist_telemetry_batch(&req.metric_buckets, &req.step_traces)
+            .await?;
+
+        let lease_expires_at = now + ChronoDuration::seconds(SHARD_LEASE_TIMEOUT_SECS);
+        let decisions = self
+            .store
+            .renew_shard_leases(&worker_id, &req.active_shard_ids, lease_expires_at, now)
+            .await
+            .map_err(|e| Status::internal(format!("renew_shard_leases failed: {e}")))?;
+        let commands = decisions
+            .into_iter()
+            .map(|(shard_id, should_cancel)| ShardCommand {
+                shard_id,
+                should_cancel,
+            })
+            .collect();
+
+        Ok(Response::new(HeartbeatAndReportResponse {
+            manager_id: self.coordinator.manager_id.clone(),
+            server_time_ms: now.timestamp_millis(),
+            commands,
+        }))
+    }
+
+    async fn complete_shard(
+        &self,
+        request: Request<CompleteShardRequest>,
+    ) -> Result<Response<CompleteShardResponse>, Status> {
+        self.auth(&request)?;
+        let req = request.into_inner();
+        let now = Utc::now();
+
+        self.persist_telemetry_batch(&req.final_metric_buckets, &req.final_step_traces)
+            .await?;
+
+        let vu_stats: Vec<VuStats> = if req.vu_stats_json.trim().is_empty() {
+            Vec::new()
+        } else {
+            serde_json::from_str(&req.vu_stats_json).unwrap_or_default()
+        };
+        let resources: ResourceUsageStats = if req.resource_stats_json.trim().is_empty() {
+            ResourceUsageStats::default()
+        } else {
+            serde_json::from_str(&req.resource_stats_json).unwrap_or_default()
+        };
+        let shard_meta = ShardMetaArtifact {
+            vu_stats,
+            resources,
+            step_traces_truncated: req.step_traces_truncated,
+            hard_error_message: (!req.hard_error_message.trim().is_empty())
+                .then_some(req.hard_error_message.clone()),
+        };
+        if let Ok(meta_bytes) = serde_json::to_vec(&shard_meta) {
+            self.store
+                .put_run_artifact(
+                    &req.run_id,
+                    &format!("shard_meta:{}", req.shard_id),
+                    "application/json",
+                    &meta_bytes,
+                )
+                .await
+                .map_err(|e| {
+                    Status::internal(format!("failed storing shard meta artifact: {e}"))
+                })?;
+        }
+
+        let err_opt = (!req.error_message.trim().is_empty()).then_some(req.error_message.as_str());
+        let updated = self
+            .store
+            .complete_shard(
+                &req.shard_id,
+                &req.worker_id,
+                &req.terminal_status,
+                err_opt,
+                now,
+            )
+            .await
+            .map_err(|e| Status::internal(format!("complete_shard failed: {e}")))?;
+
+        let run_finalized = if updated.is_some() {
+            self.try_finalize_run(&req.run_id, now).await?
+        } else {
+            warn!(
+                shard_id = %req.shard_id,
+                worker_id = %req.worker_id,
+                "complete_shard ignored: shard not owned by worker or already absent"
+            );
+            false
+        };
+
+        Ok(Response::new(CompleteShardResponse {
+            acknowledged: updated.is_some(),
+            run_finalized,
+        }))
+    }
+
+    async fn deregister_worker(
+        &self,
+        request: Request<DeregisterWorkerRequest>,
+    ) -> Result<Response<DeregisterWorkerResponse>, Status> {
+        self.auth(&request)?;
+        let req = request.into_inner();
+        let worker_id = req.worker_id.trim();
+        if worker_id.is_empty() {
+            return Err(Status::invalid_argument("worker_id must not be empty"));
+        }
+        let now = Utc::now();
+        if let Ok(workers) = self.store.list_workers().await
+            && let Some(mut w) = workers.into_iter().find(|w| w.worker_id == worker_id)
+        {
+            w.manager_id = self.coordinator.manager_id.clone();
+            w.status = if req.draining {
+                "Draining".to_string()
+            } else {
+                "Offline".to_string()
+            };
+            w.accepting_work = false;
+            w.effective_available_vus = 0;
+            w.last_heartbeat_at = now;
+            let _ = self.store.upsert_worker(&w).await;
+        }
+        Ok(Response::new(DeregisterWorkerResponse {
+            acknowledged: true,
+        }))
+    }
+}
+
+/// Starts the Tonic HTTP/2 gRPC server for `ClusterService` on `listener` until `cancel` triggers.
+pub async fn serve_manager_grpc(
+    listener: TcpListener,
+    service: ManagerGrpcService,
+    cancel: CancellationToken,
+) -> Result<()> {
+    let incoming = TcpListenerStream::new(listener);
+    tonic::transport::Server::builder()
+        .add_service(crate::cluster::proto::ClusterServiceServer::new(service))
+        .serve_with_incoming_shutdown(incoming, cancel.cancelled())
+        .await
+        .context("Cluster gRPC server failed")
+}
+
+fn sanitize_pct(v: f64) -> f64 {
+    if v.is_finite() {
+        v.clamp(0.0, 100.0)
+    } else {
+        0.0
+    }
+}
+
+/// Checks whether a `RunScopedBundle` JSON string contains any forbidden control-plane secrets.
+#[must_use]
+pub fn bundle_contains_forbidden_keys(bundle_json: &str) -> bool {
+    let forbidden: HashSet<&str> = ["DATABASE_URL", "EVENTO_MASTER_KEY"].into_iter().collect();
+    forbidden.iter().any(|k| bundle_json.contains(k))
+}

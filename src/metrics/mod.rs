@@ -1,3 +1,11 @@
+pub mod collector;
+
+pub use collector::{
+    CustomMetricDelta, CustomMetricDimensionDelta, MAX_CUSTOM_METRIC_DIMENSIONS,
+    MAX_FAILURE_SAMPLES_PER_SIGNATURE, MAX_STORED_TRACES_PER_RUN, SerializedMetricBucket,
+    StepTelemetryCollector, TraceMode,
+};
+
 use crate::dsl::dsl_parser::BusinessRule;
 use crate::engine::state::{
     BusinessRuleResult, CustomMetricDimensionSummary, CustomMetricSummary, ResourceUsageStats,
@@ -54,6 +62,8 @@ pub struct RunSummary {
     pub resolved_global_variables: BTreeMap<String, serde_json::Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub secret_variable_names: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub step_traces_truncated: bool,
 }
 
 /// Computes step latency/error metrics without run-level operational metadata.
@@ -82,6 +92,7 @@ pub fn summarize_results_with_meta(
     let secret_variable_names = meta
         .map(|m| m.secret_variable_names.clone())
         .unwrap_or_default();
+    let step_traces_truncated = meta.is_some_and(|m| m.step_traces_truncated);
     let throughput_steps_per_sec = meta.map(|m| {
         if total_steps == 0 {
             0.0
@@ -115,6 +126,7 @@ pub fn summarize_results_with_meta(
             replayed_from_run_id,
             resolved_global_variables,
             secret_variable_names,
+            step_traces_truncated,
         };
     }
 
@@ -211,19 +223,20 @@ pub fn summarize_results_with_meta(
         replayed_from_run_id,
         resolved_global_variables,
         secret_variable_names,
+        step_traces_truncated,
     }
 }
 
-#[derive(Default)]
-struct ScalarStats {
-    count: usize,
-    sum: f64,
-    min: f64,
-    max: f64,
+#[derive(Default, Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub(crate) struct ScalarStats {
+    pub count: usize,
+    pub sum: f64,
+    pub min: f64,
+    pub max: f64,
 }
 
 impl ScalarStats {
-    fn record(&mut self, value: f64) {
+    pub fn record(&mut self, value: f64) {
         if self.count == 0 {
             self.min = value;
             self.max = value;
@@ -235,7 +248,21 @@ impl ScalarStats {
         self.count += 1;
     }
 
-    fn avg(&self) -> f64 {
+    pub fn merge(&mut self, other: &ScalarStats) {
+        if other.count == 0 {
+            return;
+        }
+        if self.count == 0 {
+            *self = other.clone();
+        } else {
+            self.min = self.min.min(other.min);
+            self.max = self.max.max(other.max);
+            self.sum += other.sum;
+            self.count += other.count;
+        }
+    }
+
+    pub fn avg(&self) -> f64 {
         if self.count == 0 {
             0.0
         } else {
@@ -244,14 +271,15 @@ impl ScalarStats {
     }
 }
 
-struct MetricAcc {
-    all_boolean: bool,
-    overall: ScalarStats,
-    by_dim: BTreeMap<BTreeMap<String, String>, ScalarStats>,
+#[derive(Clone, Debug)]
+pub(crate) struct MetricAcc {
+    pub all_boolean: bool,
+    pub overall: ScalarStats,
+    pub by_dim: BTreeMap<BTreeMap<String, String>, ScalarStats>,
 }
 
 impl MetricAcc {
-    fn new(is_boolean: bool) -> Self {
+    pub fn new(is_boolean: bool) -> Self {
         Self {
             all_boolean: is_boolean,
             overall: ScalarStats::default(),
@@ -259,7 +287,7 @@ impl MetricAcc {
         }
     }
 
-    fn record(&mut self, value: f64, is_boolean: bool, dimensions: &HashMap<String, String>) {
+    pub fn record(&mut self, value: f64, is_boolean: bool, dimensions: &HashMap<String, String>) {
         self.all_boolean &= is_boolean;
         self.overall.record(value);
         if !dimensions.is_empty() {
@@ -267,11 +295,43 @@ impl MetricAcc {
                 .iter()
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect();
-            self.by_dim.entry(sorted_key).or_default().record(value);
+            self.record_sorted_dim(sorted_key, value);
         }
     }
 
-    fn finish(self, name: String) -> CustomMetricSummary {
+    pub fn record_sorted_dim(&mut self, sorted_key: BTreeMap<String, String>, value: f64) {
+        if sorted_key.is_empty() {
+            return;
+        }
+        if self.by_dim.contains_key(&sorted_key) || self.by_dim.len() < MAX_CUSTOM_METRIC_DIMENSIONS
+        {
+            self.by_dim.entry(sorted_key).or_default().record(value);
+        } else {
+            let other_key = BTreeMap::from([(
+                collector::OTHER_DIMENSION_KEY.to_string(),
+                "true".to_string(),
+            )]);
+            self.by_dim.entry(other_key).or_default().record(value);
+        }
+    }
+
+    pub fn merge_dim_stats(&mut self, sorted_key: BTreeMap<String, String>, stats: &ScalarStats) {
+        if sorted_key.is_empty() || stats.count == 0 {
+            return;
+        }
+        if self.by_dim.contains_key(&sorted_key) || self.by_dim.len() < MAX_CUSTOM_METRIC_DIMENSIONS
+        {
+            self.by_dim.entry(sorted_key).or_default().merge(stats);
+        } else {
+            let other_key = BTreeMap::from([(
+                collector::OTHER_DIMENSION_KEY.to_string(),
+                "true".to_string(),
+            )]);
+            self.by_dim.entry(other_key).or_default().merge(stats);
+        }
+    }
+
+    pub fn finish(self, name: String) -> CustomMetricSummary {
         let overall_avg = self.overall.avg();
         let all_boolean = self.all_boolean;
         let by_dimension = self
@@ -625,6 +685,7 @@ mod tests {
             replayed_from_run_id: None,
             resolved_global_variables: BTreeMap::new(),
             secret_variable_names: Vec::new(),
+            step_traces_truncated: false,
         };
 
         let empty_summary = summarize_results_with_meta(&[], Some(&meta));

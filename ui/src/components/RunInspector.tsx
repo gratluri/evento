@@ -2,6 +2,7 @@ import * as React from 'react';
 import yaml from 'js-yaml';
 import {
   AlertCircle,
+  AlertTriangle,
   Ban,
   Check,
   Copy,
@@ -10,8 +11,8 @@ import {
   SlidersHorizontal,
   X,
 } from 'lucide-react';
-import { cancelRun, fetchRunResults, fetchRunSummary } from '@/api/client';
-import type { RunDetail, RunSummary, StepResult } from '@/api/types';
+import { cancelRun, fetchRunResults, fetchRunShards, fetchRunSummary } from '@/api/client';
+import type { RunDetail, RunShardRecord, RunSummary, StepResult } from '@/api/types';
 import {
   LatencyPercentileIcon,
   ReplayTrafficIcon,
@@ -81,6 +82,7 @@ export function RunInspector({
 }: RunInspectorProps) {
   const [summary, setSummary] = React.useState<RunSummary | null>(null);
   const [results, setResults] = React.useState<StepResult[]>([]);
+  const [shards, setShards] = React.useState<RunShardRecord[]>([]);
   const [loadingResults, setLoadingResults] = React.useState(false);
   const [resultsError, setResultsError] = React.useState<string | null>(null);
   const [selectedVuId, setSelectedVuId] = React.useState<number | null>(null);
@@ -96,6 +98,7 @@ export function RunInspector({
     const controller = new AbortController();
     setSummary(null);
     setResults([]);
+    setShards([]);
     setResultsError(null);
     setLoadingResults(true);
     setCancelError(null);
@@ -123,6 +126,18 @@ export function RunInspector({
         if (!controller.signal.aborted) {
           setResultsError(err instanceof Error ? err.message : 'Failed to load results');
           setLoadingResults(false);
+        }
+      });
+
+    fetchRunShards(run.run_id, controller.signal)
+      .then((list) => {
+        if (!controller.signal.aborted) {
+          setShards(list);
+        }
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) {
+          setShards([]);
         }
       });
 
@@ -424,6 +439,17 @@ export function RunInspector({
             </AlertDescription>
           </Alert>
         )}
+
+        {(summary?.step_traces_truncated || run.step_traces_truncated) && (
+          <Alert id="run-traces-truncated-alert" variant="warning">
+            <AlertTriangle className="size-4" />
+            <AlertTitle>Step Trace Cap Reached (10,000 Rows)</AlertTitle>
+            <AlertDescription>
+              Persisted step traces were capped for this run. Full HDRHistogram latencies and
+              custom metrics remain accurate.
+            </AlertDescription>
+          </Alert>
+        )}
       </CardHeader>
 
       <CardContent className="pt-4 space-y-5">
@@ -565,6 +591,62 @@ export function RunInspector({
             </div>
           );
         })()}
+
+        {/* Per-Worker Shard Breakdown */}
+        {shards.length > 0 && (
+          <div
+            id="run-shards-breakdown"
+            className="rounded-lg border border-border bg-muted/30 p-3.5 space-y-2"
+          >
+            <div className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+              Worker Shard Breakdown ({shards.length})
+            </div>
+            <div className="rounded-md border border-border overflow-hidden bg-background">
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>Shard</TableHead>
+                    <TableHead>Worker</TableHead>
+                    <TableHead>VU Range</TableHead>
+                    <TableHead>Status</TableHead>
+                    <TableHead>Details</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {shards.map((shard) => (
+                    <TableRow key={shard.shard_id}>
+                      <TableCell className="font-mono text-xs tabular-nums">
+                        #{shard.shard_index} / {shard.total_shards}
+                      </TableCell>
+                      <TableCell className="font-mono text-xs">
+                        {shard.worker_id ?? shard.target_worker_id ?? 'unassigned'}
+                      </TableCell>
+                      <TableCell className="font-mono text-xs tabular-nums">
+                        {shard.vu_start}..{shard.vu_end}
+                      </TableCell>
+                      <TableCell>
+                        <Badge
+                          variant={
+                            shard.status === 'Completed'
+                              ? 'success'
+                              : shard.status === 'Failed'
+                                ? 'destructive'
+                                : 'outline'
+                          }
+                        >
+                          {shard.status}
+                        </Badge>
+                      </TableCell>
+                      <TableCell className="text-xs text-muted-foreground font-mono">
+                        {shard.error_message ?? '—'}
+                      </TableCell>
+                    </TableRow>
+                  ))}
+                </TableBody>
+              </Table>
+            </div>
+          </div>
+        )}
 
         {/* Tabbed Inspector */}
         <Tabs defaultValue="timeline">

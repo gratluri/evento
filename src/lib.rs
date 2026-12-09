@@ -1,5 +1,6 @@
 pub mod admin;
 pub mod cli;
+pub mod cluster;
 pub mod dsl;
 pub mod engine;
 pub mod mcp;

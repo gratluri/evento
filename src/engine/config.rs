@@ -57,17 +57,12 @@ pub fn parse_retention_ttl(s: &str) -> Result<Option<Duration>, String> {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StorageConfig {
-    /// Root directory for all persistent data. Default: ~/.evento/data
+    /// Root directory for all persistent data (SQLite DB + master.key). Default: ~/.evento/data
     pub data_dir: PathBuf,
 
-    /// Sled cache capacity in bytes (default: 1GB = 1024 * 1024 * 1024)
-    pub sled_cache_capacity: u64,
-
-    /// Sled flush interval in milliseconds (default: 2000)
-    pub sled_flush_interval_ms: u64,
-
-    /// Optional external Postgres URL for analytics data (set via DATABASE_URL or --postgres-url)
-    pub postgres_url: Option<String>,
+    /// Optional SQL connection URL (`postgres://...` for PostgreSQL or `sqlite://...`; defaults to local SQLite)
+    #[serde(alias = "postgres_url")]
+    pub database_url: Option<String>,
 
     /// Interval in milliseconds to run background health checks (default: 60000)
     pub health_check_interval_ms: u64,
@@ -78,13 +73,13 @@ pub struct StorageConfig {
     /// Maximum total active Virtual Users permitted concurrently
     pub max_active_vus: u32,
 
-    /// Retention TTL for terminal runs in Sled (`None` disables TTL pruning; default: 30d)
+    /// Retention TTL for terminal runs (`None` disables TTL pruning; default: 30d)
     pub retention_ttl: Option<Duration>,
 
-    /// Optional maximum completed run count retained in Sled
+    /// Optional maximum completed run count retained
     pub retention_max_runs: Option<usize>,
 
-    /// Background Sled retention sweep interval (default: 10m)
+    /// Background retention sweep interval (default: 10m)
     pub retention_sweep_interval: Duration,
 }
 
@@ -94,7 +89,7 @@ impl Default for StorageConfig {
         data_dir.push(".evento");
         data_dir.push("data");
 
-        let postgres_url = std::env::var("DATABASE_URL")
+        let database_url = std::env::var("DATABASE_URL")
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
@@ -129,10 +124,8 @@ impl Default for StorageConfig {
 
         Self {
             data_dir,
-            sled_cache_capacity: 1024 * 1024 * 1024,
-            sled_flush_interval_ms: 2000,
             health_check_interval_ms: 60_000,
-            postgres_url,
+            database_url,
             max_concurrent_runs,
             max_active_vus,
             retention_ttl,
@@ -144,8 +137,8 @@ impl Default for StorageConfig {
 
 impl StorageConfig {
     #[must_use]
-    pub fn sled_dir(&self) -> PathBuf {
-        self.data_dir.join("sled")
+    pub fn sqlite_path(&self) -> PathBuf {
+        self.data_dir.join("evento.db")
     }
 }
 
@@ -156,9 +149,9 @@ mod tests {
     #[test]
     fn test_default_paths() {
         let config = StorageConfig::default();
-        let sled = config.sled_dir();
+        let sqlite = config.sqlite_path();
 
-        assert!(sled.ends_with("sled"));
+        assert!(sqlite.ends_with("evento.db"));
         assert_eq!(config.max_concurrent_runs, 10);
         assert_eq!(config.max_active_vus, 500);
     }

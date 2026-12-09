@@ -4,7 +4,7 @@ use evento::engine::compiler::Compiler;
 use evento::engine::config::StorageConfig;
 use evento::engine::manager::RunManager;
 use evento::engine::state::{RunState, StepResult};
-use evento::engine::storage::sled_store::SledStore;
+use evento::engine::storage::SqlStore;
 use evento::profiles::{FileProfileLoader, ProfileRegistry, SledProfileStore};
 use serde_json::json;
 use std::net::TcpListener;
@@ -13,14 +13,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use tempfile::tempdir;
 use tokio::time::{Duration, sleep};
 
-fn make_store() -> (Arc<SledStore>, tempfile::TempDir) {
+fn make_store() -> (Arc<SqlStore>, tempfile::TempDir) {
     let dir = tempdir().unwrap();
     let cfg = StorageConfig {
         data_dir: dir.path().to_path_buf(),
         ..Default::default()
     };
-    let sled = Arc::new(SledStore::new(&cfg).unwrap());
-    (sled, dir)
+    let store = Arc::new(SqlStore::new(&cfg).unwrap());
+    (store, dir)
 }
 
 #[tokio::test]
@@ -377,6 +377,7 @@ config:
   connection: capped_http
   mock_strategy: disabled
   virtual_users: 8
+  trace_mode: full
 scenario:
   - name: seed_vu
     protocol: script

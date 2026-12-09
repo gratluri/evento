@@ -5,7 +5,7 @@ use evento::admin::server::{
     AppState, RunLimiter, SystemMetricSnapshot, SystemStatus, configure_admin_routes,
 };
 use evento::engine::config::StorageConfig;
-use evento::engine::storage::sled_store::SledStore;
+use evento::engine::storage::SqlStore;
 use scraper::{Html, Selector};
 use serde_json::Value;
 use std::collections::VecDeque;
@@ -24,32 +24,36 @@ fn create_mock_state_with_auth(
         data_dir: temp.path().to_path_buf(),
         ..Default::default()
     };
-    let sled_store = Arc::new(SledStore::new(&config).unwrap());
-    let profile_store =
-        Arc::new(evento::profiles::SledProfileStore::new(sled_store.clone()).unwrap());
+    let store = Arc::new(SqlStore::new(&config).unwrap());
+    let profile_store = Arc::new(evento::profiles::SledProfileStore::new(store.clone()).unwrap());
     let testcase_store = Arc::new(evento::testcases::store::SledTestCaseStore::new(
-        sled_store.clone(),
+        store.clone(),
     ));
 
     let state = web::Data::new(AppState {
         status: Arc::new(RwLock::new(SystemStatus {
             evento_core: "Active".to_string(),
+            storage_backend: "sqlite".to_string(),
+            storage_status: "Green".to_string(),
+            cluster_mode: "standalone".to_string(),
+            managers_online: 1,
+            workers_online: 1,
             sled_store: "Green".to_string(),
-            postgres_store: "Disabled (Sled-only)".to_string(),
+            postgres_store: "Disabled (SQLite-only)".to_string(),
             mcp_server: "Green (:8090)".to_string(),
             uptime_seconds: 42,
             version: env!("CARGO_PKG_VERSION").to_string(),
         })),
         metrics_history: Arc::new(RwLock::new(VecDeque::<SystemMetricSnapshot>::new())),
-        sled: sled_store,
+        store,
         profiles: profile_store,
         testcases: testcase_store,
-        postgres: Arc::new(RwLock::new(None)),
         limiter: Arc::new(RunLimiter::new(max_concurrent_runs, max_active_vus)),
         auth: Arc::new(auth),
         prometheus: Arc::new(PrometheusMetrics::new()),
         retention_ttl: config.retention_ttl,
         retention_max_runs: config.retention_max_runs,
+        distributed_dispatch: false,
     });
     (state, temp)
 }
@@ -214,6 +218,8 @@ async fn test_admin_api_status() {
     let json: Value = serde_json::from_slice(&body).expect("Response is not valid JSON");
 
     assert!(json.get("evento_core").is_some());
+    assert!(json.get("storage_backend").is_some());
+    assert!(json.get("storage_status").is_some());
     assert!(json.get("sled_store").is_some());
     assert!(json.get("postgres_store").is_some());
     assert!(json.get("mcp_server").is_some());
@@ -966,11 +972,11 @@ async fn test_admin_api_replay_failure_states_missing_legacy_invalid_and_limiter
         }
     });
     state
-        .sled
+        .store
         .store_run("legacy-run-1", &legacy_plan.to_string())
         .unwrap();
     state
-        .sled
+        .store
         .set_run_state("legacy-run-1", "\"Completed\"")
         .unwrap();
 
@@ -1091,11 +1097,11 @@ async fn test_admin_api_batch_replay_success_partial_failure_and_limiter() {
         "metadata": { "submitted_at": "2026-12-04T00:00:00Z" }
     });
     state
-        .sled
+        .store
         .store_run("legacy-batch-1", &legacy_plan.to_string())
         .unwrap();
     state
-        .sled
+        .store
         .set_run_state("legacy-batch-1", "\"Completed\"")
         .unwrap();
 
@@ -1435,10 +1441,9 @@ async fn test_admin_api_and_mcp_profiles_crud_conflict_validate_tls_and_env_repl
 
     // Create stage connection via MCP tool and replay into `stage`
     let backend = McpBackend::Embedded {
-        sled: state.sled.clone(),
+        store: state.store.clone(),
         profiles: state.profiles.clone(),
         testcases: state.testcases.clone(),
-        postgres: state.postgres.clone(),
         limiter: state.limiter.clone(),
         prometheus: Some(state.prometheus.clone()),
     };
@@ -1533,7 +1538,7 @@ fn replay_resp_id(v: &Value) -> String {
 }
 
 fn seed_run_record(
-    sled: &SledStore,
+    store: &SqlStore,
     run_id: &str,
     namespace: &str,
     env: &str,
@@ -1548,16 +1553,16 @@ fn seed_run_record(
         "metadata": { "submitted_at": started_at.to_rfc3339() }
     })
     .to_string();
-    sled.store_run(run_id, &plan_json).unwrap();
-    sled.set_run_state(run_id, state_json).unwrap();
+    store.store_run(run_id, &plan_json).unwrap();
+    store.set_run_state(run_id, state_json).unwrap();
     let meta_json = serde_json::json!({
         "started_at": started_at.to_rfc3339(),
         "completed_at": completed_at.map(|t| t.to_rfc3339()),
         "elapsed_ms": 15
     })
     .to_string();
-    sled.set_run_meta(run_id, &meta_json).unwrap();
-    sled.store_run_yaml(run_id, "test: seeded.plan\n").unwrap();
+    store.set_run_meta(run_id, &meta_json).unwrap();
+    store.store_run_yaml(run_id, "test: seeded.plan\n").unwrap();
 }
 
 #[actix_web::test]
@@ -1803,10 +1808,9 @@ async fn test_mcp_sse_auth_proxy_rejects_unauth_and_streams_valid_bearer() {
 
     let (state, _tmp) = create_mock_state(4, 20);
     let backend = McpBackend::Embedded {
-        sled: state.sled.clone(),
+        store: state.store.clone(),
         profiles: state.profiles.clone(),
         testcases: state.testcases.clone(),
-        postgres: state.postgres.clone(),
         limiter: state.limiter.clone(),
         prometheus: Some(state.prometheus.clone()),
     };
@@ -1894,7 +1898,7 @@ async fn test_runs_pagination_filtering_and_backwards_compat() {
     let sec = chrono::Duration::seconds(1);
 
     seed_run_record(
-        &state.sled,
+        &state.store,
         "run-1",
         "orders/create",
         "dev",
@@ -1903,7 +1907,7 @@ async fn test_runs_pagination_filtering_and_backwards_compat() {
         Some(now),
     );
     seed_run_record(
-        &state.sled,
+        &state.store,
         "run-2",
         "orders/update",
         "stage",
@@ -1912,7 +1916,7 @@ async fn test_runs_pagination_filtering_and_backwards_compat() {
         Some(now + sec * 10),
     );
     seed_run_record(
-        &state.sled,
+        &state.store,
         "run-3",
         "payments/charge",
         "stage",
@@ -1921,7 +1925,7 @@ async fn test_runs_pagination_filtering_and_backwards_compat() {
         Some(now + sec * 20),
     );
     seed_run_record(
-        &state.sled,
+        &state.store,
         "run-4",
         "orders/cancel",
         "dev",
@@ -2000,10 +2004,9 @@ async fn test_runs_pagination_filtering_and_backwards_compat() {
 
     // MCP list_runs with pagination & filters
     let backend = McpBackend::Embedded {
-        sled: state.sled.clone(),
+        store: state.store.clone(),
         profiles: state.profiles.clone(),
         testcases: state.testcases.clone(),
-        postgres: state.postgres.clone(),
         limiter: state.limiter.clone(),
         prometheus: Some(state.prometheus.clone()),
     };
@@ -2029,7 +2032,7 @@ async fn test_retention_prune_endpoint_protects_active_runs_and_profiles() {
     let day = chrono::Duration::days(1);
 
     seed_run_record(
-        &state.sled,
+        &state.store,
         "old-done",
         "orders/read",
         "dev",
@@ -2038,7 +2041,7 @@ async fn test_retention_prune_endpoint_protects_active_runs_and_profiles() {
         Some(now - day * 45),
     );
     seed_run_record(
-        &state.sled,
+        &state.store,
         "recent-done",
         "orders/read",
         "dev",
@@ -2047,7 +2050,7 @@ async fn test_retention_prune_endpoint_protects_active_runs_and_profiles() {
         Some(now - day * 2),
     );
     seed_run_record(
-        &state.sled,
+        &state.store,
         "old-running",
         "orders/read",
         "dev",
@@ -2056,7 +2059,7 @@ async fn test_retention_prune_endpoint_protects_active_runs_and_profiles() {
         None,
     );
     seed_run_record(
-        &state.sled,
+        &state.store,
         "old-submitted",
         "orders/read",
         "dev",
@@ -2109,10 +2112,10 @@ async fn test_retention_prune_endpoint_protects_active_runs_and_profiles() {
     assert_eq!(report["deleted"], 1);
     assert_eq!(report["skipped_active"], 2);
 
-    assert!(state.sled.get_run("old-done").unwrap().is_none());
-    assert!(state.sled.get_run("recent-done").unwrap().is_some());
-    assert!(state.sled.get_run("old-running").unwrap().is_some());
-    assert!(state.sled.get_run("old-submitted").unwrap().is_some());
+    assert!(state.store.get_run("old-done").unwrap().is_none());
+    assert!(state.store.get_run("recent-done").unwrap().is_some());
+    assert!(state.store.get_run("old-running").unwrap().is_some());
+    assert!(state.store.get_run("old-submitted").unwrap().is_some());
     assert!(
         state
             .profiles
@@ -2827,7 +2830,7 @@ scenario:
     assert!(!dev_detail_str.contains("dev_super_secret_xyz"));
 
     // Raw uninterpolated placeholders preserved in Sled YAML for replay
-    let stored_raw_yaml = state.sled.get_run_yaml(&dev_run_id).unwrap().unwrap();
+    let stored_raw_yaml = state.store.get_run_yaml(&dev_run_id).unwrap().unwrap();
     assert!(stored_raw_yaml.contains("{{load_vus}}"));
     assert!(stored_raw_yaml.contains("{{env_tag}}"));
 
@@ -2900,10 +2903,9 @@ scenario:
 
     // 5. MCP tools end-to-end (create_profile, list_profiles, update_profile, validate_dsl, run_test, delete_profile)
     let backend = McpBackend::Embedded {
-        sled: Arc::clone(&state.sled),
+        store: Arc::clone(&state.store),
         profiles: Arc::clone(&state.profiles),
         testcases: Arc::clone(&state.testcases),
-        postgres: Arc::clone(&state.postgres),
         limiter: Arc::clone(&state.limiter),
         prometheus: Some(Arc::clone(&state.prometheus)),
     };
@@ -3259,10 +3261,9 @@ async fn test_mcp_dedicated_variable_tools_embedded_and_remote_live_wire() {
     // 2. Embedded backend tests
     let (state, _temp) = create_mock_state(10, 500);
     let embedded = McpBackend::Embedded {
-        sled: Arc::clone(&state.sled),
+        store: Arc::clone(&state.store),
         profiles: Arc::clone(&state.profiles),
         testcases: Arc::clone(&state.testcases),
-        postgres: Arc::clone(&state.postgres),
         limiter: Arc::clone(&state.limiter),
         prometheus: Some(Arc::clone(&state.prometheus)),
     };

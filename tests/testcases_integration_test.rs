@@ -8,8 +8,7 @@ use evento::admin::server::{
 use evento::cli::parser::TestcaseCommands;
 use evento::cli::testcases::handle_testcases_cli;
 use evento::engine::config::StorageConfig;
-use evento::engine::storage::postgres_store::PostgresStore;
-use evento::engine::storage::sled_store::SledStore;
+use evento::engine::storage::SqlStore;
 use evento::mcp::server::McpBackend;
 use evento::profiles::SledProfileStore;
 use evento::testcases::models::{CreateScheduleRequest, ScheduleKind, ScheduleTarget};
@@ -33,28 +32,33 @@ fn make_app_state(
         data_dir: temp.path().to_path_buf(),
         ..Default::default()
     };
-    let sled = Arc::new(SledStore::new(&cfg).unwrap());
-    let profiles = Arc::new(SledProfileStore::new(sled.clone()).unwrap());
-    let testcases = Arc::new(SledTestCaseStore::new(sled.clone()));
+    let store = Arc::new(SqlStore::new(&cfg).unwrap());
+    let profiles = Arc::new(SledProfileStore::new(store.clone()).unwrap());
+    let testcases = Arc::new(SledTestCaseStore::new(store.clone()));
     let state = web::Data::new(AppState {
         status: Arc::new(RwLock::new(SystemStatus {
             evento_core: "Active".to_string(),
+            storage_backend: "sqlite".to_string(),
+            storage_status: "Green".to_string(),
+            cluster_mode: "standalone".to_string(),
+            managers_online: 1,
+            workers_online: 1,
             sled_store: "Green".to_string(),
-            postgres_store: "Disabled (Sled-only)".to_string(),
+            postgres_store: "Disabled (SQLite-only)".to_string(),
             mcp_server: "Disabled".to_string(),
             uptime_seconds: 1,
             version: env!("CARGO_PKG_VERSION").to_string(),
         })),
         metrics_history: Arc::new(RwLock::new(VecDeque::<SystemMetricSnapshot>::new())),
-        sled,
+        store,
         profiles,
         testcases,
-        postgres: Arc::new(RwLock::new(None)),
         limiter: Arc::new(RunLimiter::new(max_concurrent_runs, max_active_vus)),
         auth: Arc::new(ServerAuthConfig::disabled()),
         prometheus: Arc::new(PrometheusMetrics::new()),
         retention_ttl: None,
         retention_max_runs: None,
+        distributed_dispatch: false,
     });
     (state, temp)
 }
@@ -508,10 +512,9 @@ scenario:
     let tc_id = tc["id"].as_str().unwrap().to_string();
 
     let ctx = TestExecutionContext {
-        sled: Arc::clone(&state.sled),
+        store: Arc::clone(&state.store),
         profiles: Arc::clone(&state.profiles),
         testcases: Arc::clone(&state.testcases),
-        postgres: Arc::clone(&state.postgres),
         limiter: Arc::clone(&state.limiter),
         prometheus: Some(Arc::clone(&state.prometheus)),
     };
@@ -603,10 +606,9 @@ scenario:
 
     // 4. Saturated limiter records throttled
     let saturated_ctx = TestExecutionContext {
-        sled: Arc::clone(&state.sled),
+        store: Arc::clone(&state.store),
         profiles: Arc::clone(&state.profiles),
         testcases: Arc::clone(&state.testcases),
-        postgres: Arc::new(RwLock::new(None)),
         limiter: Arc::new(RunLimiter::new(0, 0)),
         prometheus: Some(Arc::clone(&state.prometheus)),
     };
@@ -680,10 +682,9 @@ async fn test_mcp_agentic_tdd_story_verification_and_cli_import_export() {
     let (wire_base, wire_handle) = spawn_wire_server();
     let (state, _tmp) = make_app_state(10, 100);
     let backend = McpBackend::Embedded {
-        sled: Arc::clone(&state.sled),
+        store: Arc::clone(&state.store),
         profiles: Arc::clone(&state.profiles),
         testcases: Arc::clone(&state.testcases),
-        postgres: Arc::new(RwLock::new(None::<Arc<PostgresStore>>)),
         limiter: Arc::clone(&state.limiter),
         prometheus: Some(Arc::clone(&state.prometheus)),
     };

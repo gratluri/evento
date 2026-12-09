@@ -242,10 +242,10 @@ config:
     *   Use `$${literal}` to emit a literal `${literal}` string without triggering an unresolved-variable error.
     *   Defined context variables or JSON fields whose value is `""` (empty string) or `null` count as resolved and do not trigger an error.
     *   Strict unresolved-variable step failures fail fast without consuming `retry` attempts while still honoring `on_failure` branching.
-*   `trace_mode` (enum): Controls per-step `request`/`response` payload capture in results.
-    *   `full` (default when `virtual_users <= 5` and `config.duration` is omitted): Captures redacted request/response headers and bodies (masking sensitive JSON keys as `"[REDACTED]"`).
-    *   `failures_only` (default when `virtual_users > 5` or `config.duration` is set): Captures request/response payloads only on failed steps.
-    *   `off`: Omits request/response payloads from step results.
+*   `trace_mode` (enum): Controls per-step trace persistence and `request`/`response` payload capture in results. All modes (both local and distributed across Worker shards) use a streaming `HDRHistogram` collector so full step counts, latency percentiles (`min`/`avg`/`p50`/`p95`/`p99`/`max`), `vu_stats`, `custom_metrics`, and `validation.business_rules` are merged into `RunSummary` without holding raw step vectors in RAM.
+    *   `full` (default when `virtual_users <= 5` and `config.duration` is omitted): Persists full `StepResult` rows including redacted request/response headers and bodies (masking sensitive JSON keys as `"[REDACTED]"`), up to a safety cap of `10,000` stored rows per run (`EVENTO_MAX_STORED_TRACES_PER_RUN`), setting `step_traces_truncated: true` if exceeded while continuing metric aggregation.
+    *   `failures_only` (default when `virtual_users > 5` or `config.duration` is set): Persists zero passing `StepResult` rows and stores up to `5` sampled failure traces (with request/response payloads) per `(step_name, error_signature)`, bounded by the `10,000`-row per-run cap (`step_traces_truncated: true` if exceeded).
+    *   `off`: Persists zero `StepResult` rows (`results` is empty) and retains only the streaming `HDRHistogram` run summary and operational metadata.
 
 ### 3.6 gRPC Defaults (`config.grpc`)
 
@@ -295,7 +295,7 @@ CAUTION: Never enable `no_tls_verify: true` outside isolated local proxy or cont
 
 ### 3.8 Environment-Namespaced Auth, TLS & Connection Profiles
 
-Reusable credentials, TLS/mTLS certificates, and protocol connection pools MAY be defined centrally in `~/.evento/profiles.yaml`, `--profiles <file>`, Sled (`evento profiles ...`), REST API (`/api/v1/environments/...`), MCP tools, or the Admin UI under named **Environment** namespaces (`default`, `dev`, `stage`, `prod`, etc.). Resolution checks `(env, name)` first and falls back to `("default", name)`.
+Reusable credentials, TLS/mTLS certificates, and protocol connection pools MAY be defined centrally in `~/.evento/profiles.yaml`, `--profiles <file>`, persistent storage (`evento profiles ...` backed by SQLite or PostgreSQL), REST API (`/api/v1/environments/...`), MCP tools, or the Admin UI under named **Environment** namespaces (`default`, `dev`, `stage`, `prod`, etc.). Resolution checks `(env, name)` first and falls back to `("default", name)`. In distributed runs, the Manager decrypts and bundles only run-scoped profiles and compressed `data_sources` artifacts to claiming Workers over gRPC without granting Workers direct database or `EVENTO_MASTER_KEY` access.
 
 *   **Plan-Level Controls (`config`):**
     *   `env` (optional string, default `"default"`): Active environment namespace; overridable via CLI `--env <name>`, REST `POST /api/v1/tests/run` (`env`), Replay (`config.env`), and MCP `run_test`/`validate_dsl`.
@@ -330,7 +330,7 @@ scenario:
 
 ### 3.9 Namespaced Scoped Global Variables
 
-Global variables MAY be stored per environment and dotted test namespace scope (`*` for environment-global, or prefix such as `payments` / `payments.checkout`) under `ProfileKind::Variables` in Sled, `profiles.yaml` (`variables:`), REST (`/api/v1/environments/{env}/variables`), CLI (`evento profiles ... --kind variables`), MCP (`list_variables`, `set_variable`, `bulk_set_variables`, `delete_variable`, or `list_profiles`/`create_profile`/`update_profile`/`delete_profile` with `kind: "variables"`), or the Admin UI **Variables** tab. Each variable carries a typed `VariableValue` (`string`, `integer`, `float`, `bool`), optional `secret: true` (AES-256-GCM encrypted at rest and masked as `"[REDACTED]"`), and optional `description`.
+Global variables MAY be stored per environment and dotted test namespace scope (`*` for environment-global, or prefix such as `payments` / `payments.checkout`) under `ProfileKind::Variables` in SQLite/PostgreSQL storage, `profiles.yaml` (`variables:`), REST (`/api/v1/environments/{env}/variables`), CLI (`evento profiles ... --kind variables`), MCP (`list_variables`, `set_variable`, `bulk_set_variables`, `delete_variable`, or `list_profiles`/`create_profile`/`update_profile`/`delete_profile` with `kind: "variables"`), or the Admin UI **Variables** tab. Each variable carries a typed `VariableValue` (`string`, `integer`, `float`, `bool`), optional `secret: true` (AES-256-GCM encrypted at rest and masked as `"[REDACTED]"`), and optional `description`.
 
 *   **Two-Dimensional Resolution Order (`env` × `test_namespace`):** For a run with environment `env` and dotted test identifier `test: payments.checkout.smoke`, resolution walks most-specific to least-specific scope in `env`, then falls back to the same scope chain in `"default"`:
     `(env, payments.checkout.smoke) -> (env, payments.checkout) -> (env, payments) -> (env, *) -> (default, payments.checkout.smoke) -> (default, payments.checkout) -> (default, payments) -> (default, *)`.
@@ -511,7 +511,7 @@ Steps MAY pause non-blockingly using Tokio async timers (`tokio::time::sleep`) w
 
 For asynchronous state-machine workflows (such as waiting for a Temporal workflow state transition before sending a signal), steps MAY define a bounded `poll` block. Polling executes non-blocking async sleeps between attempts and evaluates `poll.until` expressions after extraction.
 
-> **CAUTION:** `poll` enforces a mandatory `interval >= 100ms` floor, a non-zero `within` ceiling, and a `max_attempts >= 1` hard cap so stalled workflows cannot exhaust Sled storage, target connections, or `RunLimiter` VU permits.
+> **CAUTION:** `poll` enforces a mandatory `interval >= 100ms` floor, a non-zero `within` ceiling, and a `max_attempts >= 1` hard cap so stalled workflows cannot exhaust database storage, target connections, or `RunLimiter` VU permits.
 
 ```yaml
 - name: wait_for_payment_completed
@@ -532,7 +532,7 @@ For asynchronous state-machine workflows (such as waiting for a Temporal workflo
 ```
 
 *   **Transient Poll Continuation:** Non-2xx HTTP statuses and transient transport errors continue polling until `poll.until` is satisfied or `within` / `max_attempts` expires. Deterministic strict-variable or `poll.until` expression/regex errors fail fast immediately.
-*   **Final-Result-Only Sled Persistence:** Only the final `StepResult` (either the winning satisfied attempt or the exhausted final attempt, with `retry_attempt` set to the total attempts executed and `latency_ms` equal to total elapsed poll duration) is written to Sled. Both `poll` and `delay` honor cancellation and `config.duration` deadlines promptly.
+*   **Final-Result-Only Storage Persistence:** Only the final `StepResult` (either the winning satisfied attempt or the exhausted final attempt, with `retry_attempt` set to the total attempts executed and `latency_ms` equal to total elapsed poll duration) is persisted to SQLite/PostgreSQL storage (subject to `trace_mode` and the per-run trace cap). Both `poll` and `delay` honor cancellation and `config.duration` deadlines promptly.
 
 ## 6. State and Context Management
 
@@ -1156,7 +1156,8 @@ When running `evento server`, `GET /metrics` exposes live Prometheus `0.0.4` tex
 *   **Run & VU Concurrency Gauges:** `evento_active_runs`, `evento_active_vus`, `evento_max_concurrent_runs`, `evento_max_active_vus`.
 *   **Test Lifecycle Counters:** `evento_runs_total{state,namespace,env}` (where `namespace` is derived from `test` by replacing `.` with `/`).
 *   **Live Per-Step Counters & Histograms:** Recorded immediately as each VU finishes a step (`evento_steps_total{protocol,status,namespace,step,env}` and `evento_step_duration_seconds_{bucket,sum,count}{protocol,namespace,step,env}`), enabling real-time moving quantile graphs in Grafana during load tests.
-*   **Admin HTTP, Storage & Process Telemetry:** `evento_http_requests_total{route,status}`, `evento_sled_runs_stored`, `evento_retention_pruned_runs_total`, `evento_process_cpu_percent`, `evento_process_memory_used_bytes` (process RSS), and `evento_process_memory_total_bytes` (host RAM).
+*   **Admin HTTP, Storage & Process Telemetry:** `evento_http_requests_total{route,status}`, `evento_sled_runs_stored` (stored runs gauge retained for dashboard compatibility), `evento_retention_pruned_runs_total`, `evento_process_cpu_percent`, `evento_process_memory_used_bytes` (process RSS), and `evento_process_memory_total_bytes` (host RAM).
+*   **Distributed Cluster & Queue Telemetry:** `evento_managers_online`, `evento_workers_online`, `evento_cluster_vu_capacity`, `evento_cluster_active_vus`, `evento_queued_runs`, `evento_queued_vus`, and `evento_lost_shards_total`.
 *   **Managed Test Cases, Suites & Scheduler Telemetry:** `evento_test_cases_total{status}`, `evento_suites_total`, `evento_schedules_enabled`, `evento_scheduled_runs_total{target_type,outcome}`, and `evento_suite_runs_total{suite,state}`.
 
 ### 10.2 Custom Business Metrics (`track_metric`)
@@ -1284,7 +1285,7 @@ Due to the powerful nature of eDSL (capable of arbitrary code execution via scri
 
 ### 13.1 Secrets Management
 
-eDSL files MUST NOT contain hardcoded credentials. The engine evaluates environment variables within context strings using `${ENV_VAR}` syntax, and named profiles (§3.8) support `env://VAR_NAME` / `${VAR_NAME}` secret references via a pluggable `SecretResolver`. When stored in Sled, sensitive profile fields (`token`, `password`, `client_secret`, `key`, `client_key_pem`) are encrypted at rest with AES-256-GCM (`enc:v1:...` envelopes using `EVENTO_MASTER_KEY` or a `0600` `<data_dir>/master.key`), masked as `"[REDACTED]"` on REST/MCP/UI reads, and never written in plaintext into `run:<id>:yaml` or step traces.
+eDSL files MUST NOT contain hardcoded credentials. The engine evaluates environment variables within context strings using `${ENV_VAR}` syntax, and named profiles (§3.8) support `env://VAR_NAME` / `${VAR_NAME}` secret references via a pluggable `SecretResolver`. When stored in SQLite/PostgreSQL, sensitive profile fields (`token`, `password`, `client_secret`, `key`, `client_key_pem`) are encrypted at rest with AES-256-GCM (`enc:v1:...` envelopes using `EVENTO_MASTER_KEY` or a `0600` `<data_dir>/master.key`), masked as `"[REDACTED]"` on REST/MCP/UI reads, and never written in plaintext into persisted run plans or step traces.
 
 ```yaml
 headers:

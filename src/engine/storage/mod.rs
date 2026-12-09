@@ -1,19 +1,244 @@
-pub mod postgres_store;
-pub mod sled_store;
+pub mod sql_store;
 
+pub use sql_store::{
+    MAX_ARTIFACT_UNCOMPRESSED_BYTES, PaginatedRuns, RetentionPruneReport, RunListFilter,
+    RunListItem, SqlStore, StorageBackendKind,
+};
+
+use crate::metrics::SerializedMetricBucket;
 use anyhow::Result;
 use async_trait::async_trait;
-use uuid::Uuid;
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::time::Duration;
 
+/// Leased VU-range execution shard assigned to a worker (`vu_start..vu_end`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RunShardRecord {
+    pub shard_id: String,
+    pub run_id: String,
+    pub shard_index: u32,
+    pub total_shards: u32,
+    pub vu_start: u32,
+    pub vu_end: u32,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_worker_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manager_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_expires_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_message: Option<String>,
+    pub created_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_at: Option<DateTime<Utc>>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Live Manager node record persisted for cluster topology and liveness reporting.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ManagerRecord {
+    pub manager_id: String,
+    pub hostname: String,
+    pub http_addr: String,
+    pub grpc_addr: String,
+    pub mode: String,
+    pub version: String,
+    pub is_scheduler_leader: bool,
+    pub cpu_pct: f64,
+    pub rss_mb: f64,
+    pub started_at: DateTime<Utc>,
+    pub last_heartbeat_at: DateTime<Utc>,
+}
+
+/// Live Worker node record linked to its reporting Manager and current resource headroom.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct WorkerRecord {
+    pub worker_id: String,
+    pub manager_id: String,
+    pub hostname: String,
+    pub kind: String,
+    pub version: String,
+    pub status: String,
+    pub max_vus: u32,
+    pub active_vus: u32,
+    pub available_vus: u32,
+    pub effective_available_vus: u32,
+    pub active_shards: u32,
+    pub cpu_pct: f64,
+    pub mem_used_mb: f64,
+    pub mem_total_mb: f64,
+    pub mem_pct: f64,
+    pub accepting_work: bool,
+    pub tags_json: String,
+    pub started_at: DateTime<Utc>,
+    pub last_heartbeat_at: DateTime<Utc>,
+}
+
+/// Time-bucketed worker metric delta persisted off the VU hot path.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct MetricBucketRecord {
+    pub run_id: String,
+    pub shard_id: String,
+    pub worker_id: String,
+    pub bucket_start: DateTime<Utc>,
+    pub step_name: String,
+    pub protocol: String,
+    pub passed_count: u64,
+    pub failed_count: u64,
+    pub unrecovered_failures: u64,
+    pub min_latency_ms: u64,
+    pub max_latency_ms: u64,
+    pub sum_latency_ms: u64,
+    pub histogram_bytes: Vec<u8>,
+    pub custom_metrics_json: String,
+    pub vu_stats_json: String,
+}
+
+impl MetricBucketRecord {
+    /// Converts this persisted row back into a [`SerializedMetricBucket`] for `HDRHistogram` merging.
+    pub fn to_serialized_bucket(&self) -> Result<SerializedMetricBucket> {
+        let custom_metrics = if self.custom_metrics_json.trim().is_empty() {
+            Vec::new()
+        } else {
+            serde_json::from_str(&self.custom_metrics_json)?
+        };
+        Ok(SerializedMetricBucket {
+            shard_id: self.shard_id.clone(),
+            worker_id: self.worker_id.clone(),
+            step_name: self.step_name.clone(),
+            protocol: self.protocol.clone(),
+            passed_count: self.passed_count,
+            failed_count: self.failed_count,
+            unrecovered_failures: self.unrecovered_failures,
+            min_latency_ms: self.min_latency_ms,
+            max_latency_ms: self.max_latency_ms,
+            sum_latency_ms: self.sum_latency_ms,
+            histogram_v2_deflate: self.histogram_bytes.clone(),
+            custom_metrics,
+        })
+    }
+}
+
+/// Persisted step trace row inside `step_traces`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct StepTraceRecord {
+    pub run_id: String,
+    pub trace_key: String,
+    pub vu_id: u32,
+    pub iteration: u64,
+    pub task_id: String,
+    pub step_name: String,
+    pub retry_attempt: u32,
+    pub status: String,
+    pub latency_ms: u64,
+    pub executed_at: DateTime<Utc>,
+    pub result_json: String,
+}
+
+/// Compressed run artifact payload (e.g., CSV/JSON data sources).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RunArtifactRecord {
+    pub run_id: String,
+    pub artifact_name: String,
+    pub content_type: String,
+    pub bytes: Vec<u8>,
+    pub uncompressed_size: usize,
+}
+
+/// Authoritative control-plane persistence contract (runs, shards, leases, node liveness).
 #[async_trait]
-pub trait AnalyticsStore: Send + Sync {
-    async fn insert_run(&self, run_id: Uuid, name: &str, status: &str) -> Result<()>;
-    async fn update_run_status(&self, run_id: Uuid, status: &str) -> Result<()>;
-    async fn insert_metric(
+pub trait ControlPlaneStore: Send + Sync {
+    async fn store_run_async(&self, run_id: &str, plan_json: &str) -> Result<()>;
+    async fn get_run_async(&self, run_id: &str) -> Result<Option<String>>;
+    async fn set_run_state_async(&self, run_id: &str, state_json: &str) -> Result<()>;
+    async fn get_run_state_async(&self, run_id: &str) -> Result<Option<String>>;
+    async fn list_runs_paginated_async(&self, filter: &RunListFilter) -> Result<PaginatedRuns>;
+    async fn delete_run_async(&self, run_id: &str) -> Result<bool>;
+    async fn prune_runs_async(
         &self,
-        run_id: Uuid,
-        step_name: &str,
-        metric_type: &str,
-        value: f64,
+        ttl: Option<Duration>,
+        max_runs: Option<usize>,
+        now: DateTime<Utc>,
+    ) -> Result<RetentionPruneReport>;
+    async fn try_acquire_lease(
+        &self,
+        lease_name: &str,
+        holder_id: &str,
+        ttl_secs: i64,
+        now: DateTime<Utc>,
+    ) -> Result<bool>;
+    async fn upsert_manager(&self, manager: &ManagerRecord) -> Result<()>;
+    async fn list_managers(&self) -> Result<Vec<ManagerRecord>>;
+    async fn upsert_worker(&self, worker: &WorkerRecord) -> Result<()>;
+    async fn list_workers(&self) -> Result<Vec<WorkerRecord>>;
+    async fn create_shards(&self, shards: &[RunShardRecord]) -> Result<()>;
+    async fn list_run_shards(&self, run_id: &str) -> Result<Vec<RunShardRecord>>;
+    async fn list_active_shards(&self) -> Result<Vec<RunShardRecord>>;
+    async fn enqueue_run_with_state(&self, run_id: &str, now: DateTime<Utc>) -> Result<()>;
+    async fn list_queued_runs_fifo(&self, limit: usize) -> Result<Vec<(String, u32)>>;
+    async fn transition_queued_run_to_pending_with_shards(
+        &self,
+        run_id: &str,
+        shards: &[RunShardRecord],
+        now: DateTime<Utc>,
+    ) -> Result<bool>;
+    async fn claim_next_shard(
+        &self,
+        worker_id: &str,
+        manager_id: &str,
+        available_vus: u32,
+        lease_expires_at: DateTime<Utc>,
+        soft_affinity_cutoff: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Result<Option<RunShardRecord>>;
+    async fn renew_shard_leases(
+        &self,
+        worker_id: &str,
+        shard_ids: &[String],
+        lease_expires_at: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<(String, bool)>>;
+    async fn complete_shard(
+        &self,
+        shard_id: &str,
+        worker_id: &str,
+        status: &str,
+        error_message: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<Option<RunShardRecord>>;
+    async fn reap_expired_shards(&self, now: DateTime<Utc>) -> Result<Vec<RunShardRecord>>;
+    async fn mark_stale_workers_offline(&self, offline_before: DateTime<Utc>) -> Result<usize>;
+}
+
+/// Streaming telemetry and bounded trace persistence contract.
+#[async_trait]
+pub trait MetricsStore: Send + Sync {
+    async fn insert_metric_bucket(&self, bucket: &MetricBucketRecord) -> Result<()>;
+    async fn list_metric_buckets(&self, run_id: &str) -> Result<Vec<MetricBucketRecord>>;
+    async fn insert_step_trace(&self, trace: &StepTraceRecord) -> Result<()>;
+    async fn list_step_traces(&self, run_id: &str) -> Result<Vec<StepTraceRecord>>;
+}
+
+/// Run-scoped binary artifact contract (data sources, plans, future Parquet blobs).
+#[async_trait]
+pub trait ArtifactStore: Send + Sync {
+    async fn put_run_artifact(
+        &self,
+        run_id: &str,
+        artifact_name: &str,
+        content_type: &str,
+        bytes: &[u8],
     ) -> Result<()>;
+    async fn get_run_artifact(
+        &self,
+        run_id: &str,
+        artifact_name: &str,
+    ) -> Result<Option<RunArtifactRecord>>;
+    async fn list_run_artifacts(&self, run_id: &str) -> Result<Vec<RunArtifactRecord>>;
 }

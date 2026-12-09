@@ -11,6 +11,7 @@ FROM rust:bookworm AS builder
 WORKDIR /app
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
+COPY proto ./proto
 COPY DSL_SPECIFICATION.md ./DSL_SPECIFICATION.md
 COPY --from=ui-builder /ui/dist ./ui/dist
 
@@ -33,7 +34,7 @@ COPY --from=builder /app/target/release/evento-client /usr/local/bin/evento-clie
 RUN mkdir -p /home/evento/.evento/data
 VOLUME /home/evento/.evento/data
 
-EXPOSE 8080 8081 8090
+EXPOSE 8080 8081 8090 50051
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
     CMD curl -fsS http://127.0.0.1:8080/api/status || exit 1

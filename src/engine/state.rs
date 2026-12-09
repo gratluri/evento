@@ -122,6 +122,7 @@ pub enum RunState {
     Submitted,
     Compiling,
     Pending,
+    Queued,
     Running,
     Completed,
     Failed(String),
@@ -308,4 +309,6 @@ pub struct RunOperationalStats {
     pub resolved_global_variables: BTreeMap<String, serde_json::Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub secret_variable_names: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub step_traces_truncated: bool,
 }
